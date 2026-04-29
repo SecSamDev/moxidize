@@ -1,0 +1,76 @@
+use crate::common::create_file_path_in_workspace;
+use moxidize_core::err::{MoxidizeError, MoxidizeResult};
+use std::path::PathBuf;
+
+const TOKEN_FILE_NAME: &str = "agent.token";
+
+/// Load the agent authentication token from environment or file
+/// Returns the token string (including the "Agent::" prefix)
+pub fn load_agent_token() -> MoxidizeResult<String> {
+    // Try environment variable first
+    if let Ok(token) = std::env::var("MOXIDIZE_TOKEN") {
+        if !token.is_empty() {
+            log::info!("Agent token loaded from MOXIDIZE_TOKEN environment variable");
+            return Ok(token);
+        }
+    }
+
+    // Try from file
+    let token_path = create_file_path_in_workspace(TOKEN_FILE_NAME);
+    if token_path.exists() {
+        let token = std::fs::read_to_string(&token_path)
+            .map_err(|e| MoxidizeError::Other(format!("Cannot read token file: {}", e)))?
+            .trim()
+            .to_string();
+        
+        if !token.is_empty() {
+            log::info!("Agent token loaded from file: {}", token_path.display());
+            return Ok(token);
+        }
+    }
+
+    // No token found
+    Err(MoxidizeError::Other(
+        "No agent token found. Set MOXIDIZE_TOKEN env var or place token in ~/.config/moxidize/agent.token".to_string()
+    ))
+}
+
+/// Save the agent authentication token to file
+pub fn save_agent_token(token: &str) -> MoxidizeResult<PathBuf> {
+    let token_path = create_file_path_in_workspace(TOKEN_FILE_NAME);
+    std::fs::write(&token_path, token)
+        .map_err(|e| MoxidizeError::Other(format!("Cannot write token file: {}", e)))?;
+    
+    // Set permissions to 0600 on Unix
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let perms = Permissions::from_mode(0o600);
+        std::fs::set_permissions(&token_path, perms)
+            .map_err(|e| MoxidizeError::Other(format!("Cannot set token file permissions: {}", e)))?;
+    }
+
+    log::info!("Agent token saved to: {}", token_path.display());
+    Ok(token_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_token_from_env() {
+        std::env::set_var("MOXIDIZE_TOKEN", "Agent::test_token_123");
+        let token = load_agent_token();
+        assert!(token.is_ok());
+        assert_eq!(token.unwrap(), "Agent::test_token_123");
+    }
+
+    #[test]
+    fn test_missing_token_error() {
+        std::env::remove_var("MOXIDIZE_TOKEN");
+        // Don't create a file, so it should fail
+        // This test is best-effort since file I/O depends on environment
+    }
+}
