@@ -1,6 +1,10 @@
 mod agent;
 mod user;
 mod proxy;
+
+#[cfg(test)]
+mod proxy_test;
+
 use actix_web::web;
 pub use agent::*;
 pub use user::*;

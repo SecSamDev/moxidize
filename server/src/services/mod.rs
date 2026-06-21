@@ -38,6 +38,12 @@ pub trait ServerServices {
     /// Queues a scenario for testing; returns the new run_id
     fn execute_testing_scenario(&self, id : String) -> MoxidizeResult<String>;
 
+    /// Queues a scenario for testing with a specific lab; returns the new run_id
+    fn start_scenario_with_lab(&self, id : String, lab_id: Option<String>) -> MoxidizeResult<String>;
+
+    /// Queues a scenario for testing with all labs; returns the run_ids
+    fn start_scenario_all_labs(&self, id : String) -> MoxidizeResult<Vec<String>>;
+
     /// Stop a specific run by run_id
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()>;
 

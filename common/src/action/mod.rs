@@ -14,6 +14,7 @@ use self::names::TASK_TIMEOUT;
 
 pub mod install;
 pub mod names;
+pub mod network;
 pub mod service;
 pub mod wait;
 pub mod watchlog;
@@ -70,6 +71,10 @@ pub enum TestActionType {
     StopMetricsForService,
     /// Requests a vm-spawner agent to provision a VM for testing
     SpawnVm,
+    /// Starts a network disruption (NIC disable or firewall block)
+    DisruptNetworkStart,
+    /// Stops a previously started network disruption and restores connectivity
+    DisruptNetworkStop,
     #[default]
     Null,
     Custom(String),
@@ -116,6 +121,8 @@ impl<'a> From<&'a TestActionType> for &'a str {
             TestActionType::StartMetricsForService => "StartMetricsForService",
             TestActionType::StopMetricsForService => "StopMetricsForService",
             TestActionType::SpawnVm => "SpawnVm",
+            TestActionType::DisruptNetworkStart => "DisruptNetworkStart",
+            TestActionType::DisruptNetworkStop => "DisruptNetworkStop",
             TestActionType::Custom(v) => v.as_str(),
         }
     }
@@ -176,6 +183,8 @@ impl From<&str> for TestActionType {
             "StartMetricsForService"  => TestActionType::StartMetricsForService,
             "StopMetricsForService" =>   TestActionType::StopMetricsForService,
             "SpawnVm" => TestActionType::SpawnVm,
+            "DisruptNetworkStart" => TestActionType::DisruptNetworkStart,
+            "DisruptNetworkStop" => TestActionType::DisruptNetworkStop,
             "Download" => TestActionType::Download,
             "Null" => TestActionType::Null,
             "Wait" => TestActionType::Wait,

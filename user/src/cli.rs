@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use moxidize_core::api::user_actions::{CreateScenario, LogSubscription, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{CreateScenario, LogSubscription, StartScenario, UserAction, UserActionResponse};
 
 use crate::{
     output::{persist_report, result_to_string},
@@ -33,6 +33,12 @@ pub enum Commands {
     ListScenarios,
     ListTestScenarios,
     StartScenario {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        lab: Option<String>,
+    },
+    StartScenarioAllLabs {
         #[arg(long)]
         id: String,
     },
@@ -107,8 +113,11 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
         Commands::ListTestScenarios => {
             run_single_action(client, UserAction::EnumerateTestingScenarios, as_json)
         }
-        Commands::StartScenario { id } => {
-            run_single_action(client, UserAction::StartScenario(id), as_json)
+        Commands::StartScenario { id, lab } => {
+            run_single_action(client, UserAction::StartScenario(StartScenario { id, lab }), as_json)
+        }
+        Commands::StartScenarioAllLabs { id } => {
+            run_single_action(client, UserAction::StartScenarioAllLabs(id), as_json)
         }
         Commands::StopScenario => run_single_action(client, UserAction::StopScenario, as_json),
         Commands::CreateScenario { id, base_id } => run_single_action(
@@ -295,6 +304,15 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::BackupDB(v) => println!("Server Backup status {}", result_to_string(v)),
         UserActionResponse::StartScenario(v) => match v {
             Ok(run_id) => println!("Start scenario OK (run_id={run_id})"),
+            Err(e) => println!("Start scenario ERR: {e}"),
+        },
+        UserActionResponse::StartScenarioAllLabs(v) => match v {
+            Ok(run_ids) => {
+                println!("Start scenario OK ({} runs)", run_ids.len());
+                for run_id in run_ids {
+                    println!("  run_id={run_id}");
+                }
+            }
             Err(e) => println!("Start scenario ERR: {e}"),
         },
         UserActionResponse::StopScenario(v) => println!("Stop scenario {}", result_to_string(v)),

@@ -7,6 +7,7 @@ use crate::{common::{now_milliseconds, AgentTaskInternal}, state::AgentState};
 pub mod installation;
 pub mod service;
 pub mod machine;
+pub mod network;
 pub mod workspace;
 pub mod watchlog;
 pub mod upload;
@@ -79,6 +80,8 @@ pub fn execute_action(origin_action : TestActionType, state : &mut AgentState, t
         TestActionType::StartMetricsForService => metrics::start_metric_for_service(&parameters),
         TestActionType::StopMetricsForService => Ok(()),
         TestActionType::SpawnVm => spawn::spawn_vm(&parameters, state),
+        TestActionType::DisruptNetworkStart => network::disrupt_network_start(&parameters),
+        TestActionType::DisruptNetworkStop => network::disrupt_network_stop(&parameters),
     };
     task.result = Some(res);
     task.end = Some(now_milliseconds());

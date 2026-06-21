@@ -14,7 +14,8 @@ pub enum UserAction {
     AppLogs(LogSubscription),
     StopAppLogs,
     NoLogs,
-    StartScenario(String),
+    StartScenario(StartScenario),
+    StartScenarioAllLabs(String),
     StopScenario,
     StopRun(String),
     ListRuns,
@@ -34,6 +35,13 @@ pub struct CreateScenario {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartScenario {
+    pub id : String,
+    #[serde(default)]
+    pub lab : Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LogSubscription {
     pub agent : String
 }
@@ -45,6 +53,7 @@ pub enum UserActionResponse {
     AppLogs(AppLog),
     BackupDB(MoxidizeResult<()>),
     StartScenario(MoxidizeResult<String>),
+    StartScenarioAllLabs(MoxidizeResult<Vec<String>>),
     StopScenario(MoxidizeResult<()>),
     StopRun(MoxidizeResult<()>),
     ListRuns(Vec<String>),

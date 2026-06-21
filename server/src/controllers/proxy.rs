@@ -4,6 +4,7 @@ use actix_web::{http::Uri, web::{self, Data}, HttpMessage, HttpRequest, HttpResp
 use moxidize_core::{action::TestActionType, err::MoxidizeError, tasks::AgentTaskResult};
 use reqwest::RequestBuilder;
 use rhai::Scope;
+use serde_json::Value;
 
 use crate::{state::ServerState, utils::now_milliseconds};
 
@@ -32,28 +33,16 @@ async fn proxy_request(
                 Some(v) => v.try_into().unwrap_or_default(),
                 None => ""
             };
-            let engine = rhai::Engine::new();
-            let mut scope = Scope::new();
-            if content_type == "application/json" {
-                let body : serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-                scope.set_value("body", body);
-            }
             let mut headers = BTreeMap::new();
             for (n, v) in req.headers() {
                 headers.insert(n.to_string(), v.to_str().unwrap_or_default().to_string());
             }
-            scope.set_value("headers", headers);
-            let result = match engine.eval_with_scope(&mut scope, script) {
-                Ok(v) => {
-                    let v : bool = v;
-                    if v {
-                        Ok(())
-                    }else {
-                        Err(MoxidizeError::Other("Script execution failed. Must return a boolean value.".into()))
-                    }
-                },
-                Err(e) => Err(MoxidizeError::Other(e.to_string()))
+            let body = if content_type == "application/json" {
+                Some(serde_json::from_slice(&bytes).unwrap_or_default())
+            } else {
+                None
             };
+            let result = evaluate_request_script(&script, headers, body);
             state.services.set_task_as_executed(AgentTaskResult {
                 scene_id : task.scene_id,
                 id : task.id,
@@ -91,40 +80,35 @@ async fn proxy_request(
     };
     let mut ret = HttpResponseBuilder::new(response.status());
     let content_type = response.headers().get("Content-Type").map(|v| v.to_str().unwrap_or_default()).unwrap_or_default().to_string();
-    let engine = rhai::Engine::new();
-    let mut scope = Scope::new();
     
     let mut headers = BTreeMap::new();
     for (n, v) in req.headers() {
         headers.insert(n.to_string(), v.to_str().unwrap_or_default().to_string());
         ret.insert_header((n.as_str(), v.to_str().unwrap_or_default()));
     }
-    scope.set_value("headers", headers);
-    scope.set_value("status_code", response.status().as_u16());
+
     let bytes = response.bytes().await.unwrap_or_default().as_ref().to_vec();
-    if content_type == "application/json" {
-        let body : serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        scope.set_value("body", body);
-    }
+    let body = if content_type == "application/json" {
+        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+    } else {
+        None
+    };
+
     if let Some(task) = state.services.get_next_task_for_agent(&agent.id){
         if let TestActionType::HttpResponse = task.action {
             let script = match task.parameters.get("script") {
                 Some(v) => v.try_into().unwrap_or_default(),
                 None => ""
             };
-            let result = match engine.eval_with_scope(&mut scope, script) {
-                Ok(v) => {
-                    let v : bool = v;
-                    if v {
-                        Ok(())
-                    }else {
-                        Err(MoxidizeError::Other("Script execution failed. Must return a boolean value.".into()))
-                    }
-                },
-                Err(e) => Err(MoxidizeError::Other(e.to_string()))
-            };
+            let result = evaluate_response_script(
+                script,
+                headers,
+                response.status().as_u16(),
+                body
+            );
+
             state.services.set_task_as_executed(AgentTaskResult {
-                scene_id : task.id,
+                scene_id : task.scene_id,
                 id : task.id,
                 action : task.action,
                 agent : agent.id.clone(),
@@ -137,6 +121,56 @@ async fn proxy_request(
         }
     }
     ret
+}
+
+pub(crate) fn evaluate_request_script(
+    script: &str,
+    headers: BTreeMap<String, String>,
+    body: Option<Value>,
+) -> Result<(), MoxidizeError> {
+    let engine = rhai::Engine::new();
+    let mut scope = Scope::new();
+    scope.set_value("headers", headers);
+    if let Some(body) = body {
+        scope.set_value("body", body);
+    }
+    match engine.eval_with_scope(&mut scope, script) {
+        Ok(v) => {
+            let v: bool = v;
+            if v {
+                Ok(())
+            } else {
+                Err(MoxidizeError::Other("Script execution failed. Must return a boolean value.".into()))
+            }
+        }
+        Err(e) => Err(MoxidizeError::Other(e.to_string())),
+    }
+}
+
+pub(crate) fn evaluate_response_script(
+    script: &str,
+    headers: BTreeMap<String, String>,
+    status_code: u16,
+    body: Option<Value>,
+) -> Result<(), MoxidizeError> {
+    let engine = rhai::Engine::new();
+    let mut scope = Scope::new();
+    scope.set_value("headers", headers);
+    scope.set_value("status_code", status_code);
+    if let Some(body) = body {
+        scope.set_value("body", body);
+    }
+    match engine.eval_with_scope(&mut scope, script) {
+        Ok(v) => {
+            let v: bool = v;
+            if v {
+                Ok(())
+            } else {
+                Err(MoxidizeError::Other("Script execution failed. Must return a boolean value.".into()))
+            }
+        }
+        Err(e) => Err(MoxidizeError::Other(e.to_string())),
+    }
 }
 
 fn generate_client(req : &HttpRequest, state : &ServerState) -> RequestBuilder {

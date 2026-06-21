@@ -1,35 +1,39 @@
 use std::collections::BTreeMap;
 
-use moxidize_core::{action::TestActionType, api::agent::AgentRole, parameters::{TestParameters, REMOTE_SERVER}, scenario::{SceneExecutionStrategy, ScenePreparationActions, TestScenario, TestScene}, tasks::{AgentTask, NO_PHASE_INDEX}};
+use moxidize_core::{action::TestActionType, api::agent::AgentRole, parameters::{TestParameters, REMOTE_SERVER}, scenario::{LaboratoryConfig, SceneExecutionStrategy, ScenePreparationActions, TestScenario, TestScene}, tasks::{AgentTask, NO_PHASE_INDEX}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CalculatedScenario {
-    /// Name of the scenario and identificator
     pub name : String,
     pub remote_server : Option<String>,
     pub scenes : BTreeMap<u32, String>,
     pub tasks : Vec<AgentTask>,
-    pub scenario : TestScenario
+    pub scenario : TestScenario,
+    #[serde(default)]
+    pub lab_id: Option<String>,
+    #[serde(default)]
+    pub lab: Option<LaboratoryConfig>,
 }
 
-impl From<&TestScenario> for CalculatedScenario {
-    fn from(test: &TestScenario) -> Self {
-        let remote_server : Option<String> = match test.parameters.global.get(REMOTE_SERVER) {
+impl CalculatedScenario {
+    pub fn from_scenario(scenario: &TestScenario, lab: Option<&LaboratoryConfig>) -> Self {
+        let remote_server : Option<String> = match scenario.parameters.global.get(REMOTE_SERVER) {
             Some(v) =>  Some(v.try_into().unwrap_or_default()),
             None => None
         };
-        let mut tasks = Vec::with_capacity(test.scenes.len() * 32);
+        let lab_id = lab.map(|l| l.id.clone());
+        let mut tasks = Vec::with_capacity(scenario.scenes.len() * 32);
         let mut scenes = BTreeMap::new();
         let mut i = 0;
-        for scene in &test.scenes {
+        for scene in &scenario.scenes {
             scenes.insert(i, scene.name.clone());
-            scene_to_tasks(scene, i, test, &mut tasks);
+            scene_to_tasks(scene, i, scenario, &mut tasks);
             i += 1;
         }
-        for action in &test.scene_preparation.cleanup.actions {
+        for action in &scenario.scene_preparation.cleanup.actions {
             tasks.push(AgentTask {
-                scene_id : test.scenes.len() as u32 - 1,
+                scene_id : scenario.scenes.len() as u32 - 1,
                 phase_index : NO_PHASE_INDEX,
                 run_id : String::new(),
                 action : action.clone(),
@@ -39,21 +43,29 @@ impl From<&TestScenario> for CalculatedScenario {
                 required_role : AgentRole::RunExecutor,
                 required_os : None,
                 required_agent_id : None,
-                binding_key : format!("scene:{}", test.scenes.len() as u32 - 1),
+                binding_key : format!("scene:{}", scenario.scenes.len() as u32 - 1),
                 execution_strategy : SceneExecutionStrategy::Singleton,
                 target_environments : Vec::new(),
                 requires_fresh_machine : false,
-                limit : test.scene_preparation.phase_timeout.as_millis() as i64,
+                limit : scenario.scene_preparation.phase_timeout.as_millis() as i64,
                 parameters : TestParameters::new()
             })
         }
         Self {
             scenes,
-            scenario : test.clone(),
-            name : test.name.to_string(),
+            scenario : scenario.clone(),
+            name : scenario.name.to_string(),
             remote_server,
-            tasks
+            tasks,
+            lab_id,
+            lab: lab.cloned(),
         }
+    }
+}
+
+impl From<&TestScenario> for CalculatedScenario {
+    fn from(test: &TestScenario) -> Self {
+        Self::from_scenario(test, None)
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Serialize, Deserialize};
 
-use crate::{api::agent::{native_arch_str, Arch, Os}, common::deserialize_null_default, parameters::TestParameter};
+use crate::{api::agent::{native_arch_str, Os}, common::deserialize_null_default, parameters::TestParameter};
 
 pub const ARCH_VAR : &str = "arch";
 pub const OS_VAR : &str = "os";
@@ -49,6 +49,24 @@ impl TestVariables {
     }
     pub fn contains_key(&self, name: &str) -> bool {
         self.0.contains_key(name)
+    }
+}
+
+impl ScenarioVariables {
+    pub fn merge_with(&self, overrides: &ScenarioVariables) -> ScenarioVariables {
+        let mut merged = self.clone();
+        for (k, v) in &overrides.global.0 {
+            merged.global.insert(k, v.clone());
+        }
+        #[cfg(target_os="windows")]
+        for (k, v) in &overrides.windows.0 {
+            merged.windows.insert(k, v.clone());
+        }
+        #[cfg(target_os="linux")]
+        for (k, v) in &overrides.linux.0 {
+            merged.linux.insert(k, v.clone());
+        }
+        merged
     }
 }
 

@@ -101,6 +101,44 @@ scene_preparation:
       - ResetEnvVars
       - CloseUserSession
 
+laboratories:
+  - id: staging
+    description: "Staging lab on Windows 11"
+    overrides:
+      app_version: "1.2.0-staging"
+      windows:
+        service_name: superprogram
+        install_parameters:
+          SERVER: staging.internal:443
+          API_KEY: staging-key
+    variables:
+      windows:
+        application_folder: C:\Program Files\program-staging
+    files:
+      installer: "Superprogram staging.exe"
+    agents:
+      - role: RunExecutor
+        os: Windows
+        tags: ["staging"]
+        required: true
+
+  - id: production
+    description: "Production lab"
+    overrides:
+      app_version: "1.2.0"
+      windows:
+        service_name: superprogram
+        install_parameters:
+          SERVER: prod.internal:443
+          API_KEY: prod-key
+    files:
+      installer: "Superprogram file.exe"
+    agents:
+      - role: RunExecutor
+        os: Windows
+        tags: ["production"]
+        required: true
+
 scenes:
   - name: Simple Install/Uninstall
     description: La aplicación se debe instalar y desinstalar

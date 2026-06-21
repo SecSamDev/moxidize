@@ -23,7 +23,7 @@ rustls-pemfile = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-service = "0.6.0"
-windows-erg = "0.1"
+windows-erg = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.58"

@@ -10,19 +10,20 @@ static USER_BINARIES : [&'static str; 1] = ["moxidize-cli.exe"];
 
 
 pub fn build_full(params : BuildParameters) {
+    let resolved = super::target_dir(&params);
     let mut a_params = params.clone();
-    a_params.target_dir = PathBuf::from(&params.target_dir).join("Agent").to_string_lossy().to_string();
+    a_params.target_dir = Some(PathBuf::from(&resolved).join("Agent").to_string_lossy().to_string());
     build_agent(a_params);
     let mut s_params = params.clone();
-    s_params.target_dir = PathBuf::from(&params.target_dir).join("Server").to_string_lossy().to_string();
+    s_params.target_dir = Some(PathBuf::from(&resolved).join("Server").to_string_lossy().to_string());
     build_server(s_params.clone());
     let mut u_params = params.clone();
-    u_params.target_dir = PathBuf::from(&params.target_dir).join("User").to_string_lossy().to_string();
+    u_params.target_dir = Some(PathBuf::from(&resolved).join("User").to_string_lossy().to_string());
     build_user(u_params.clone());
 }
 
 pub fn build_server(params : BuildParameters) {
-    let target_dir = std::path::PathBuf::from(&params.target_dir);
+    let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
@@ -57,7 +58,7 @@ pub fn build_server(params : BuildParameters) {
 }
 
 pub fn build_installer(params : BuildParameters) {
-    let target_dir = std::path::PathBuf::from(&params.target_dir);
+    let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
@@ -102,7 +103,7 @@ pub fn build_installer(params : BuildParameters) {
 }
 
 pub fn build_agent(params : BuildParameters) {
-    let target_dir = std::path::PathBuf::from(&params.target_dir);
+    let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
@@ -137,7 +138,7 @@ pub fn build_agent(params : BuildParameters) {
 }
 
 pub fn build_user(params : BuildParameters) {
-    let target_dir = std::path::PathBuf::from(&params.target_dir);
+    let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
@@ -198,9 +199,10 @@ fn server_args(params : &BuildParameters) -> Vec<String> {
 }
 
 pub fn out_directories(params : &BuildParameters) -> (PathBuf, PathBuf, PathBuf) {
-    let x64 = PathBuf::from(&params.target_dir).join("x64");
-    let x86 = PathBuf::from(&params.target_dir).join("x86");
-    let arm64: PathBuf = PathBuf::from(&params.target_dir).join("arm64");
+    let resolved = super::target_dir(params);
+    let x64 = PathBuf::from(&resolved).join("x64");
+    let x86 = PathBuf::from(&resolved).join("x86");
+    let arm64: PathBuf = PathBuf::from(&resolved).join("arm64");
     (x86, x64, arm64)
 }
 

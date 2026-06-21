@@ -12,7 +12,7 @@ use moxidize_core::{
     common::hash_params_and_actions,
     err::{MoxidizeError, MoxidizeResult},
     parameters::{TestParameter, TestParameters},
-    scenario::{EnvironmentSelector, SceneExecutionStrategy, SceneMachineEnvironment, TestScenario},
+    scenario::{EnvironmentSelector, LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, TestScenario},
     tasks::{AgentTask, AgentTaskResult},
 };
 
@@ -40,7 +40,7 @@ impl ProductionService {
             .any(|state| state.results.contains_key(&task_id))
     }
 
-    fn matches_task_requirements(agent: &ConnectAgent, task: &AgentTask) -> bool {
+    fn matches_task_requirements(agent: &ConnectAgent, task: &AgentTask, lab_agent_slots: &[LaboratoryAgentSlot]) -> bool {
         if task.required_role != agent.role {
             return false;
         }
@@ -51,12 +51,35 @@ impl ProductionService {
             Some(os) => os == &agent.os,
             None => true,
         };
-        os_matches
-            && (task.target_environments.is_empty()
-                || task
-                    .target_environments
-                    .iter()
-                    .any(|environment| Self::matches_machine_environment(agent, environment)))
+        if !os_matches {
+            return false;
+        }
+        if !task.target_environments.is_empty()
+            && !task.target_environments.iter().any(|environment| Self::matches_machine_environment(agent, environment))
+        {
+            return false;
+        }
+        if !lab_agent_slots.is_empty()
+            && !lab_agent_slots.iter().any(|slot| Self::matches_agent_slot(agent, slot))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matches_agent_slot(agent: &ConnectAgent, slot: &LaboratoryAgentSlot) -> bool {
+        if agent.role != slot.role {
+            return false;
+        }
+        if slot.os.as_ref().is_some_and(|os| os != &agent.os) {
+            return false;
+        }
+        if slot.arch.as_ref().is_some_and(|arch| arch != &agent.arch) {
+            return false;
+        }
+        slot.tags.iter().all(|tag| {
+            agent.tags.iter().any(|agent_tag| agent_tag.eq_ignore_ascii_case(tag))
+        })
     }
 
     fn matches_machine_environment(agent: &ConnectAgent, environment: &SceneMachineEnvironment) -> bool {
@@ -123,6 +146,10 @@ impl ProductionService {
             None => return,
         };
 
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.scenario.lab.as_ref()
+            .map(|l| l.agents.clone())
+            .unwrap_or_default();
+
         let mut queues: BTreeMap<String, VecDeque<u32>> = db
             .agents
             .keys()
@@ -151,7 +178,7 @@ impl ProductionService {
                 if !Self::task_binding_allows_agent(run, task, agent) {
                     continue;
                 }
-                if !Self::matches_task_requirements(agent, task) {
+                if !Self::matches_task_requirements(agent, task, &lab_agent_slots) {
                     continue;
                 }
                 if let Some(queue) = queues.get_mut(agent_id) {
@@ -187,6 +214,9 @@ impl ProductionService {
             }?;
 
             let run = db.runs.get(run_id)?;
+            let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.scenario.lab.as_ref()
+                .map(|l| l.agents.clone())
+                .unwrap_or_default();
             let task = run
                 .scenario
                 .tasks
@@ -209,7 +239,7 @@ impl ProductionService {
             if !Self::task_binding_allows_agent(run, task, agent) {
                 continue;
             }
-            if !Self::matches_task_requirements(agent, task) {
+            if !Self::matches_task_requirements(agent, task, &lab_agent_slots) {
                 continue;
             }
             let mut task = task.clone();
@@ -222,6 +252,9 @@ impl ProductionService {
         calculated: &mut crate::domains::scenario::CalculatedScenario,
         agents: &BTreeMap<String, ConnectAgent>,
     ) {
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = calculated.lab.as_ref()
+            .map(|l| l.agents.clone())
+            .unwrap_or_default();
         let original_tasks = std::mem::take(&mut calculated.tasks);
         let mut expanded = Vec::with_capacity(original_tasks.len());
 
@@ -232,7 +265,7 @@ impl ProductionService {
                 {
                     let mut matching_agents: Vec<&ConnectAgent> = agents
                         .values()
-                        .filter(|agent| Self::matches_task_requirements(agent, &task))
+                        .filter(|agent| Self::matches_task_requirements(agent, &task, &lab_agent_slots))
                         .collect();
                     matching_agents.sort_by(|left, right| left.id.cmp(&right.id));
 
@@ -261,8 +294,10 @@ impl ProductionService {
     fn build_calculated_scenario(
         scenario: &TestScenario,
         agents: &BTreeMap<String, ConnectAgent>,
+        lab_id: Option<&str>,
     ) -> crate::domains::scenario::CalculatedScenario {
-        let mut calculated: crate::domains::scenario::CalculatedScenario = scenario.into();
+        let lab = lab_id.and_then(|id| scenario.get_laboratory(id));
+        let mut calculated = crate::domains::scenario::CalculatedScenario::from_scenario(scenario, lab);
         Self::expand_agent_targeted_tasks(&mut calculated, agents);
         calculated
     }
@@ -281,11 +316,14 @@ impl ProductionService {
         if task.requires_fresh_machine {
             return false;
         }
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.scenario.lab.as_ref()
+            .map(|l| l.agents.clone())
+            .unwrap_or_default();
         db.agents.values().any(|agent| {
             if !agent.role.is_executor() {
                 return false;
             }
-            Self::matches_task_requirements(agent, task)
+            Self::matches_task_requirements(agent, task, &lab_agent_slots)
         })
     }
 
@@ -530,6 +568,9 @@ impl ProductionService {
         agent: &ConnectAgent,
     ) -> Option<AgentTask> {
         let run = db.runs.get(run_id)?;
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.scenario.lab.as_ref()
+            .map(|l| l.agents.clone())
+            .unwrap_or_default();
         for task in &run.scenario.tasks {
             if Self::is_server_action(&task.action) {
                 continue;
@@ -547,7 +588,7 @@ impl ProductionService {
             if !Self::task_binding_allows_agent(run, task, agent) {
                 continue;
             }
-            if !Self::matches_task_requirements(agent, task) {
+            if !Self::matches_task_requirements(agent, task, &lab_agent_slots) {
                 continue;
             }
             let mut t = task.clone();
@@ -660,7 +701,7 @@ impl ProductionService {
                 return;
             }
         };
-        let mut calculated = Self::build_calculated_scenario(&scenario, &db.agents);
+        let mut calculated = Self::build_calculated_scenario(&scenario, &db.agents, None);
         for task in calculated.tasks.iter_mut() {
             if Self::is_server_action(&task.action) {
                 continue;
@@ -1019,10 +1060,18 @@ impl ServerServices for ProductionService {
     }
 
     fn execute_testing_scenario(&self, scenario: String) -> MoxidizeResult<String> {
+        self.start_scenario_with_lab(scenario, None)
+    }
+
+    fn start_scenario_with_lab(&self, scenario: String, lab_id: Option<String>) -> MoxidizeResult<String> {
         let mut db = self.repo.db.lock().unwrap();
         let scenario_def = db.scenarios.get(&scenario).ok_or(MoxidizeError::Unknown)?.clone();
-        let run_id = format!("run-{}", now_milliseconds());
-        let calculated = Self::build_calculated_scenario(&scenario_def, &db.agents);
+        let lab_id_str = lab_id.as_deref();
+        if lab_id_str.is_some() && scenario_def.get_laboratory(lab_id_str.unwrap()).is_none() {
+            return Err(MoxidizeError::Other(format!("Laboratory '{}' not found in scenario '{}'", lab_id_str.unwrap(), scenario)));
+        }
+        let run_id = format!("run-{}-{}", scenario, lab_id.as_deref().unwrap_or("default"));
+        let calculated = Self::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
         db.runs.insert(
             run_id.clone(),
             ActiveRun {
@@ -1034,6 +1083,20 @@ impl ServerServices for ProductionService {
         );
         Self::rebuild_agent_queues_for_run(&mut db, &run_id);
         Ok(run_id)
+    }
+
+    fn start_scenario_all_labs(&self, scenario: String) -> MoxidizeResult<Vec<String>> {
+        let db = self.repo.db.lock().unwrap();
+        let scenario_def = db.scenarios.get(&scenario).ok_or(MoxidizeError::Unknown)?;
+        let lab_ids: Vec<String> = scenario_def.laboratories.iter().map(|l| l.id.clone()).collect();
+        drop(db);
+
+        let mut run_ids = Vec::new();
+        for lab_id in lab_ids {
+            let run_id = self.start_scenario_with_lab(scenario.clone(), Some(lab_id))?;
+            run_ids.push(run_id);
+        }
+        Ok(run_ids)
     }
 
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()> {

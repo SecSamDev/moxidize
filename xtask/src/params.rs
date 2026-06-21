@@ -85,7 +85,7 @@ pub struct BuildParameters {
     #[clap(long)]
     pub version : Option<String>,
     #[clap(long)]
-    pub target_dir : String,
+    pub target_dir : Option<String>,
     #[clap(default_value = "es", long)]
     pub language : String,
     /// No windows service

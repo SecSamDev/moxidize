@@ -105,17 +105,22 @@ pub fn build_rustflags(params : &BuildParameters) -> String {
     rustflags.join(" ")
 }
 
+pub fn target_dir(params : &BuildParameters) -> String {
+    params.target_dir.clone().unwrap_or_else(|| "./target".to_string())
+}
+
 pub fn cargo_command(params : &BuildParameters, dir : &PathBuf, args: &[String]) -> ExitStatus {
     let rust_toolchain = rust_toolchain(&params);
     let cargo_target = cargo_target(&params);
     let package_version = agent_version(&params);
     let rustflags = build_rustflags(&params);
+    let target_dir = target_dir(&params);
     let mut cmd = std::process::Command::new("cargo");
     cmd.current_dir(&dir);
     cmd.env("CARGO_PKG_VERSION",&package_version);
     cmd.env("RUSTUP_TOOLCHAIN", &rust_toolchain);
     cmd.env("CARGO_BUILD_TARGET", &cargo_target);
-    cmd.env("CARGO_TARGET_DIR", &params.target_dir);
+    cmd.env("CARGO_TARGET_DIR", &target_dir);
     cmd.env("RUSTFLAGS", &rustflags);
     cmd.args(args);
     cmd.status().expect("Failed to run cargo command")
@@ -131,8 +136,8 @@ pub fn server_dir() -> PathBuf {
 }
 
 pub fn executable_path(exec : &str, params : &BuildParameters) -> PathBuf {
-    PathBuf::from(&params.target_dir).join(cargo_target(params)).join("release").join(exec)
+    PathBuf::from(target_dir(params)).join(cargo_target(params)).join("release").join(exec)
 }
 pub fn executable_path_release(exec : &str, params : &BuildParameters) -> PathBuf {
-    PathBuf::from(&params.target_dir).join("release").join(exec)
+    PathBuf::from(target_dir(params)).join("release").join(exec)
 }

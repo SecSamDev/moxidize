@@ -1,6 +1,6 @@
 use actix::{Actor, Addr, AsyncContext, Handler, StreamHandler};
 use actix_web_actors::ws;
-use moxidize_core::api::user_actions::{CreateScenario, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{CreateScenario, StartScenario, UserAction, UserActionResponse};
 
 use crate::{domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog, ConnectAppLog, ConnectAppLogById, ConnectLog, ConnectLogByAgent, DisconnectLog}, state::ServerState};
 
@@ -118,6 +118,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             UserAction::Report => generate_report(&self.state),
             UserAction::BackupDB(v) => backup_db(v, &self.state),
             UserAction::StartScenario(v) => start_scenario(v, &self.state),
+            UserAction::StartScenarioAllLabs(v) => start_scenario_all_labs(v, &self.state),
             UserAction::StopScenario => stop_scenario(&self.state),
             UserAction::StopRun(run_id) => stop_run(run_id, &self.state),
             UserAction::ListRuns => list_runs(&self.state),
@@ -156,9 +157,13 @@ fn stop_scenario(state : &ServerState) -> Option<UserActionResponse> {
     let res = state.services.stop_testing_scenario();
     Some(UserActionResponse::StopScenario(res))
 }
-fn start_scenario(scenario : String, state : &ServerState) -> Option<UserActionResponse> {
-    let res = state.services.execute_testing_scenario(scenario);
+fn start_scenario(scenario : StartScenario, state : &ServerState) -> Option<UserActionResponse> {
+    let res = state.services.start_scenario_with_lab(scenario.id, scenario.lab);
     Some(UserActionResponse::StartScenario(res))
+}
+fn start_scenario_all_labs(scenario : String, state : &ServerState) -> Option<UserActionResponse> {
+    let res = state.services.start_scenario_all_labs(scenario);
+    Some(UserActionResponse::StartScenarioAllLabs(res))
 }
 fn list_scenarios(state : &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_scenarios();

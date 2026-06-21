@@ -146,7 +146,45 @@ pub struct TestScenario {
     pub files : Vec<String>,
     /// Optional trigger definitions used to auto-start this scenario when software versions are reported.
     #[serde(default)]
-    pub triggers: Vec<VersionTrigger>
+    pub triggers: Vec<VersionTrigger>,
+    /// Optional laboratory configurations for parameterized testing environments.
+    #[serde(default)]
+    pub laboratories: Vec<LaboratoryConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LaboratoryAgentSlot {
+    #[serde(default)]
+    pub role: AgentRole,
+    #[serde(default, deserialize_with = "deserialize_vec_or_single")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub os: Option<Os>,
+    #[serde(default)]
+    pub arch: Option<Arch>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LaboratoryConfig {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(default)]
+    pub overrides: ScenarioParameters,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub variables: ScenarioVariables,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub agents: Vec<LaboratoryAgentSlot>,
+}
+
+impl LaboratoryConfig {
+    pub fn resolve_file(&self, key: &str) -> Option<&String> {
+        self.files.get(key)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -204,6 +242,24 @@ pub struct ScenePreparationActions {
 }
 
 impl TestScenario {
+    pub fn get_laboratory(&self, id: &str) -> Option<&LaboratoryConfig> {
+        self.laboratories.iter().find(|l| l.id == id)
+    }
+
+    pub fn merge_parameters_with_lab(&self, lab: Option<&LaboratoryConfig>) -> ScenarioParameters {
+        match lab {
+            Some(l) => self.parameters.merge_with(&l.overrides),
+            None => self.parameters.clone(),
+        }
+    }
+
+    pub fn merge_variables_with_lab(&self, lab: Option<&LaboratoryConfig>) -> ScenarioVariables {
+        match lab {
+            Some(l) => self.variables.merge_with(&l.variables),
+            None => self.variables.clone(),
+        }
+    }
+
     pub fn resolve_scene_machine_targets(&self, scene: &TestScene) -> Option<SceneMachineTargetSpec> {
         let targets = scene.execution.targets.as_ref()?;
 
