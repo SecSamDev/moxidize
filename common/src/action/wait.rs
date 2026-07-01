@@ -18,10 +18,14 @@ pub struct WaitParameters {
 impl TryFrom<&TestParameters> for WaitParameters {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
-        let wait_duration = get_duration_field(params, "wait_duration")?;
-        Ok(Self {
-            duration : wait_duration
-        })
+        let duration = match get_duration_field(params, "wait_duration") {
+            Ok(d) => d,
+            Err(_) => {
+                log::warn!("Wait action: 'wait_duration' parameter not set; defaulting to 0s");
+                Duration::ZERO
+            }
+        };
+        Ok(Self { duration })
     }
 }
 

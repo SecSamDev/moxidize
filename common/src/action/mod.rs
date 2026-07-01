@@ -12,6 +12,7 @@ use crate::{
 
 use self::names::TASK_TIMEOUT;
 
+pub mod execute;
 pub mod install;
 pub mod names;
 pub mod network;
@@ -19,6 +20,7 @@ pub mod service;
 pub mod wait;
 pub mod watchlog;
 pub mod upload;
+pub mod download;
 pub mod metrics;
 
 #[derive(Clone, Debug, Default, PartialEq, Hash)]
@@ -75,6 +77,14 @@ pub enum TestActionType {
     DisruptNetworkStart,
     /// Stops a previously started network disruption and restores connectivity
     DisruptNetworkStop,
+    /// Poll a command until it exits 0 or the timeout elapses
+    WaitForCondition,
+    /// Verify that a file exists, does not exist, or contains a value
+    AssertFile,
+    /// Execute an inline script body written directly in the scenario YAML
+    RunScript,
+    /// Set or delete a Windows registry value
+    SetRegistryKey,
     #[default]
     Null,
     Custom(String),
@@ -123,6 +133,10 @@ impl<'a> From<&'a TestActionType> for &'a str {
             TestActionType::SpawnVm => "SpawnVm",
             TestActionType::DisruptNetworkStart => "DisruptNetworkStart",
             TestActionType::DisruptNetworkStop => "DisruptNetworkStop",
+            TestActionType::WaitForCondition => "WaitForCondition",
+            TestActionType::AssertFile => "AssertFile",
+            TestActionType::RunScript => "RunScript",
+            TestActionType::SetRegistryKey => "SetRegistryKey",
             TestActionType::Custom(v) => v.as_str(),
         }
     }
@@ -185,6 +199,10 @@ impl From<&str> for TestActionType {
             "SpawnVm" => TestActionType::SpawnVm,
             "DisruptNetworkStart" => TestActionType::DisruptNetworkStart,
             "DisruptNetworkStop" => TestActionType::DisruptNetworkStop,
+            "WaitForCondition" => TestActionType::WaitForCondition,
+            "AssertFile" => TestActionType::AssertFile,
+            "RunScript" => TestActionType::RunScript,
+            "SetRegistryKey" => TestActionType::SetRegistryKey,
             "Download" => TestActionType::Download,
             "Null" => TestActionType::Null,
             "Wait" => TestActionType::Wait,
@@ -235,7 +253,7 @@ pub fn get_u64_field(parameters: &TestParameters, field: &str) -> MoxidizeResult
         .get(field)
         .ok_or(format!("Parameter {:?} not found", field))?
         .try_into()
-        .map_err(|_| "Invalid parameter type, expected String".to_string())?)
+        .map_err(|_| "Invalid parameter type, expected u64".to_string())?)
 }
 
 pub fn get_f32_field(parameters: &TestParameters, field: &str) -> MoxidizeResult<f32> {
@@ -243,5 +261,5 @@ pub fn get_f32_field(parameters: &TestParameters, field: &str) -> MoxidizeResult
         .get(field)
         .ok_or(format!("Parameter {:?} not found", field))?
         .try_into()
-        .map_err(|_| "Invalid parameter type, expected String".to_string())?)
+        .map_err(|_| "Invalid parameter type, expected f32".to_string())?)
 }

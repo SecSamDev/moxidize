@@ -1,0 +1,109 @@
+name: Performance Baseline
+description: >
+  Establishes CPU and RAM baselines for the application service under idle and
+  loaded conditions. A scene fails automatically if the measured average exceeds
+  the configured thresholds. Run this scenario against each release to catch
+  resource regressions early.
+
+parameters:
+  # Metric thresholds — tune these to match your application's known-good profile.
+  # metric_max_avg_cpu: average CPU cores consumed (e.g. 0.5 = half a core)
+  # metric_max_avg_ram: peak RAM in bytes (e.g. 524288000 = 500 MB)
+  metric_sample_freq: 1s
+  metric_max_avg_cpu: 0.5
+  metric_max_avg_ram: 524288000   # 500 MB
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+
+variables:
+  windows:
+    app_folder: C:\Program Files\myapp
+  linux:
+    app_folder: /opt/myapp
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  # Simulate a realistic workload by invoking a built-in CLI tool or script.
+  # Replace this with whatever drives meaningful activity in your application.
+  - name: RunWorkload
+    action: Execute
+    parameters:
+      windows:
+        command: "${app_folder}\\myapp-cli.exe"
+        args: ["--benchmark", "--duration", "30s"]
+        expected_exit: 0
+        $timeout: 60s
+      linux:
+        command: "${app_folder}/myapp-cli"
+        args: ["--benchmark", "--duration", "30s"]
+        expected_exit: 0
+        $timeout: 60s
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  after_phase:
+    actions:
+      - UploadArtifact   # upload any artefacts produced by workload phases
+  cleanup:
+    actions:
+      - StopMetricsForService  # ensure metrics are always stopped even on failure
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+scenes:
+  - name: Install
+    description: Install the application and confirm the service is running
+    phases:
+      - Install
+      - ServiceIsRunning
+
+  - name: Idle baseline
+    description: >
+      Measure CPU and RAM while the service is idle. No external load is applied.
+      This establishes the floor for resource usage.
+    phases:
+      - StartMetricsForService
+      - Wait                    # idle for 30 s — configure wait_duration in parameters
+      - StopMetricsForService   # asserts against metric_max_avg_cpu / metric_max_avg_ram
+    phase_timeout: 90s
+
+  - name: Loaded baseline
+    description: >
+      Measure CPU and RAM while the application processes a synthetic workload.
+      Configure RunWorkload to exercise the code path that matters most for your product.
+    phases:
+      - StartMetricsForService
+      - RunWorkload
+      - StopMetricsForService
+    phase_timeout: 120s
+
+  - name: Uninstall
+    description: Remove the application after baseline collection
+    phases:
+      - Uninstall

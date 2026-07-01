@@ -8,11 +8,27 @@ use actix_web_actors::ws;
 use moxidize_core::api::auth::{AuthError, PrincipalRole, Token, TokenMetadata, TokenType};
 use serde::{Deserialize, Serialize};
 
+use moxidize_core::api::user_actions::QuickRunConfig;
+
 use crate::{actors::user::UserConnection, state::ServerState};
 
 pub fn user_config(cfg: &mut web::ServiceConfig) {
+    cfg.service(web::resource("/_health").route(web::get().to(health_check)));
     cfg.service(web::resource("/_user/connect").route(web::get().to(connect_user)));
     cfg.service(web::resource("/_user/auth").route(web::post().to(authenticate_user)));
+    cfg.service(web::resource("/_user/run").route(web::post().to(quick_run)));
+    cfg.service(web::resource("/_user/reload").route(web::post().to(reload_scenarios)));
+    cfg.service(web::resource("/_user/apikey").route(web::post().to(create_api_key)));
+    // REST query API
+    cfg.service(web::resource("/_user/runs").route(web::get().to(list_runs)));
+    cfg.service(web::resource("/_user/runs/{run_id}").route(web::get().to(get_run)));
+    cfg.service(web::resource("/_user/runs/{run_id}/tasks").route(web::get().to(get_run_tasks)));
+    cfg.service(web::resource("/_user/runs/{run_id}/stop").route(web::post().to(stop_run)));
+    cfg.service(web::resource("/_user/agents").route(web::get().to(list_agents)));
+}
+
+async fn health_check() -> impl Responder {
+    HttpResponse::Ok().json(serde_json::json!({ "status": "ok" }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,8 +59,10 @@ async fn connect_user(req: HttpRequest, stream: web::Payload, state: Data<Server
         &req,
         stream,
     )
+    .unwrap_or_else(|_| HttpResponse::InternalServerError().finish())
 }
 
+#[tracing::instrument(skip_all, fields(username = %req.username))]
 async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) -> impl Responder {
     let credentials = state.credentials.read().unwrap();
     if let Err(e) = credentials.verify_credentials(&req.username, &req.password) {
@@ -71,11 +89,12 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
         .as_secs() as i64;
     let expires_in = 24 * 60 * 60;
 
+    let role = if state.is_admin_user(&req.username) { PrincipalRole::Admin } else { PrincipalRole::Tester };
     let metadata = TokenMetadata {
         token_type: TokenType::Session,
         agent_id: None,
         user_id: Some(req.username.clone()),
-        role: PrincipalRole::Tester,
+        role,
         created_at: now,
         expires_at: Some(now + expires_in),
     };
@@ -94,25 +113,215 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
     })
 }
 
+async fn reload_scenarios(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
+        log::warn!("reload_scenarios auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match state.services.reload_file_scenarios() {
+        Ok(count) => HttpResponse::Ok().json(serde_json::json!({ "loaded": count })),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[tracing::instrument(skip_all, fields(scenario_id = ?body.scenario_id))]
+async fn quick_run(req: HttpRequest, body: Json<QuickRunConfig>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("quick_run auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match state.services.quick_run(body.into_inner()) {
+        Ok(run_id) => {
+            push_to_idle_agents(state.as_ref());
+            HttpResponse::Ok().json(serde_json::json!({ "run_id": run_id }))
+        }
+        Err(e) => HttpResponse::BadRequest().json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRunsQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_runs(req: HttpRequest, query: web::Query<ListRunsQuery>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("list_runs auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    let run_ids = state.services.list_runs();
+    let total = run_ids.len();
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit;
+    let summaries: Vec<_> = run_ids.iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .filter_map(|id| state.services.get_run_summary(id))
+        .collect();
+    HttpResponse::Ok().json(serde_json::json!({
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": summaries,
+    }))
+}
+
+async fn get_run(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("get_run auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match state.services.get_run_summary(&run_id) {
+        Some(summary) => HttpResponse::Ok().json(summary),
+        None => HttpResponse::NotFound().json(serde_json::json!({ "error": "run not found" })),
+    }
+}
+
+async fn get_run_tasks(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("get_run_tasks auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match state.services.get_run_tasks(&run_id) {
+        Some(tasks) => HttpResponse::Ok().json(tasks),
+        None => HttpResponse::NotFound().json(serde_json::json!({ "error": "run not found" })),
+    }
+}
+
+async fn stop_run(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("stop_run auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match state.services.stop_run(&run_id) {
+        Ok(()) => HttpResponse::Ok().json(serde_json::json!({ "stopped": run_id.as_str() })),
+        Err(_) => HttpResponse::NotFound().json(serde_json::json!({ "error": "run not found" })),
+    }
+}
+
+async fn list_agents(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("list_agents auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    let agents = state.services.list_agent_info();
+    HttpResponse::Ok().json(agents)
+}
+
+fn push_to_idle_agents(state: &crate::state::ServerState) {
+    let idle_ids = state.services.get_idle_executor_agent_ids();
+    if idle_ids.is_empty() {
+        return;
+    }
+    let registry = state.agent_registry.lock().unwrap_or_else(|p| p.into_inner());
+    for id in &idle_ids {
+        if let Some(sender) = registry.get(id) {
+            sender.send();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateApiKeyRequest {
+    label: String,
+    /// Optional role for the key: "tester" (default), "admin", "builder", "vm_spawner", "version_detector"
+    #[serde(default)]
+    role: Option<String>,
+}
+
+async fn create_api_key(req: HttpRequest, body: Json<CreateApiKeyRequest>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
+        log::warn!("create_api_key auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let role = match body.role.as_deref() {
+        Some("admin") => PrincipalRole::Admin,
+        Some("builder") => PrincipalRole::Builder,
+        Some("vm_spawner") => PrincipalRole::VmSpawner,
+        Some("version_detector") => PrincipalRole::VersionDetector,
+        _ => PrincipalRole::Tester,
+    };
+
+    let key_str = format!("ApiKey::{:x}::{}", now, body.label.replace(' ', "_"));
+    let token = Token::ApiKey(key_str.clone());
+    let metadata = TokenMetadata {
+        token_type: TokenType::ApiKey,
+        agent_id: None,
+        user_id: Some(body.label.clone()),
+        role,
+        created_at: now,
+        expires_at: None,
+    };
+
+    if let Err(e) = state.token_store.add_token(token, metadata).await {
+        log::error!("Failed to create API key: {}", e);
+        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create API key" }));
+    }
+
+    let role_str: &str = role.into();
+    HttpResponse::Ok().json(serde_json::json!({ "api_key": key_str, "role": role_str }))
+}
+
+
+/// Validate token and require the principal to satisfy `required_role`.
+async fn validate_user_token_role(req: &HttpRequest, state: &ServerState, required_role: PrincipalRole) -> Result<String, AuthError> {
+    let token_str = extract_bearer_token(req)?;
+    let metadata = state.token_store.validate_token(token_str).await?;
+    match metadata.token_type {
+        TokenType::Session | TokenType::ApiKey => {}
+        _ => return Err(AuthError::PermissionDenied {
+            reason: "expected Session or ApiKey token".to_string(),
+        }),
+    }
+    if !metadata.role.satisfies(required_role) {
+        return Err(AuthError::PermissionDenied {
+            reason: format!("required role {:?}, token has {:?}", required_role, metadata.role),
+        });
+    }
+    metadata.user_id.ok_or(AuthError::PermissionDenied {
+        reason: "token missing user_id".to_string(),
+    })
+}
+
 async fn validate_user_session(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .ok_or(AuthError::TokenNotFound)?;
-
-    let token_str = auth_header
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| AuthError::InvalidFormat("expected Bearer token".to_string()))?;
-
+    let token_str = extract_bearer_token(req)?;
     let metadata = state.token_store.validate_token(token_str).await?;
     if metadata.token_type != TokenType::Session {
         return Err(AuthError::PermissionDenied {
             reason: "token is not a session token".to_string(),
         });
     }
-
     metadata.user_id.ok_or(AuthError::PermissionDenied {
         reason: "session token missing user_id".to_string(),
     })
+}
+
+/// Accepts both Session tokens (interactive users) and ApiKey tokens (CI/CD).
+async fn validate_user_token(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
+    let token_str = extract_bearer_token(req)?;
+    let metadata = state.token_store.validate_token(token_str).await?;
+    match metadata.token_type {
+        TokenType::Session | TokenType::ApiKey => {}
+        _ => return Err(AuthError::PermissionDenied {
+            reason: "expected Session or ApiKey token".to_string(),
+        }),
+    }
+    metadata.user_id.ok_or(AuthError::PermissionDenied {
+        reason: "token missing user_id".to_string(),
+    })
+}
+
+fn extract_bearer_token(req: &HttpRequest) -> Result<&str, AuthError> {
+    req.headers()
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(AuthError::TokenNotFound)
 }

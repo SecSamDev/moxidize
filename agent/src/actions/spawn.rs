@@ -7,9 +7,35 @@ use crate::state::AgentState;
 const SPAWN_COMMANDS_ENV: &str = "AGENT_VM_SPAWN_COMMANDS";
 
 pub fn spawn_vm(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+    let configured = load_spawn_commands(state);
+    spawn_vm_with_commands(parameters, configured)
+}
+
+/// Spawn a VM using pre-loaded spawn commands (suitable for running on a background thread
+/// where `AgentState` is not accessible).
+pub fn spawn_vm_with_commands(parameters: &TestParameters, configured_commands: BTreeMap<String, String>) -> MoxidizeResult<()> {
     let template_id = get_string_parameter(parameters, "template_id")?;
     let requested_os = get_string_parameter(parameters, "requested_os").unwrap_or_default();
-    let commands = load_spawn_commands(state);
+
+    // Prefer the abstract Hypervisor interface when available
+    match crate::hypervisor::detect_hypervisor() {
+        Ok(hv) => {
+            log::info!("Using hypervisor to provision template='{}'", template_id);
+            let vm = hv.provision(&template_id)?;
+            log::info!("Provisioned VM id='{}' status={:?}", vm.id, vm.status);
+            return Ok(());
+        }
+        Err(e) => {
+            log::debug!("Hypervisor unavailable ({}), falling back to shell command", e);
+        }
+    }
+
+    // Fallback: shell command from role config or environment variable
+    let commands = if configured_commands.is_empty() {
+        parse_spawn_commands(&std::env::var(SPAWN_COMMANDS_ENV).unwrap_or_default())
+    } else {
+        configured_commands
+    };
     let command_template = commands.get(&template_id).ok_or_else(|| {
         MoxidizeError::Other(format!(
             "No VM spawn command configured for template '{}' in {}",

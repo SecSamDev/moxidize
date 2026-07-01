@@ -21,12 +21,19 @@ pub enum Architecture {
     ARM64
 }
 
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TargetOs {
-    #[default]
     Windows,
     Linux,
     MacOS
+}
+
+impl Default for TargetOs {
+    fn default() -> Self {
+        #[cfg(target_os = "windows")] { TargetOs::Windows }
+        #[cfg(target_os = "linux")]   { TargetOs::Linux   }
+        #[cfg(target_os = "macos")]   { TargetOs::MacOS   }
+    }
 }
 
 impl std::str::FromStr for Architecture {
@@ -80,7 +87,7 @@ impl std::fmt::Display for TargetOs {
 pub struct BuildParameters {
     #[clap(default_value = "x64", long)]
     pub architecture : Architecture,
-    #[clap(default_value = "windows", long)]
+    #[clap(long, default_value_t = TargetOs::default())]
     pub target_os : TargetOs,
     #[clap(long)]
     pub version : Option<String>,

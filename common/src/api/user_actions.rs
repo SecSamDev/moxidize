@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Serialize, Deserialize};
 
 use crate::err::MoxidizeResult;
@@ -16,6 +18,7 @@ pub enum UserAction {
     NoLogs,
     StartScenario(StartScenario),
     StartScenarioAllLabs(String),
+    QuickRun(QuickRunConfig),
     StopScenario,
     StopRun(String),
     ListRuns,
@@ -24,7 +27,9 @@ pub enum UserAction {
     EnumerateTestingScenarios,
     EnumerateAgents,
     RemoveAgent(String),
-    Report,
+    Report(Option<String>),
+    /// Hot-reload scenario YAML files from the scenarios/ directory
+    ReloadScenarios,
     #[default]
     None
 }
@@ -42,6 +47,24 @@ pub struct StartScenario {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuickRunConfig {
+    #[serde(default)]
+    pub scenario_id: Option<String>,
+    #[serde(default)]
+    pub inline_scenario: Option<String>,
+    #[serde(default)]
+    pub lab: Option<String>,
+    #[serde(default)]
+    pub parameter_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub variable_overrides: BTreeMap<String, String>,
+    /// Override the remote proxy target for this run only. Takes precedence over
+    /// the scenario-level `remote_server` and the `REMOTE_SERVER` environment variable.
+    #[serde(default)]
+    pub remote_server_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LogSubscription {
     pub agent : String
 }
@@ -54,6 +77,7 @@ pub enum UserActionResponse {
     BackupDB(MoxidizeResult<()>),
     StartScenario(MoxidizeResult<String>),
     StartScenarioAllLabs(MoxidizeResult<Vec<String>>),
+    QuickRunStarted(MoxidizeResult<String>),
     StopScenario(MoxidizeResult<()>),
     StopRun(MoxidizeResult<()>),
     ListRuns(Vec<String>),
@@ -69,8 +93,7 @@ pub enum UserActionResponse {
 #[test]
 #[ignore]
 fn should_serialize_and_deserialize() {
-    let action = UserAction::StartScenario("scenario 1".into());
+    let action = UserAction::StartScenario(StartScenario { id: "scenario 1".into(), lab: None });
     let txt = serde_json::to_string(&action).unwrap();
     println!("{}",txt);
-    // {"TestScenario":"scenario 1"}
 }

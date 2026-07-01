@@ -1,6 +1,26 @@
-use crate::{action::TestActionType, api::agent::{AgentRole, Os}, err::MoxidizeError, parameters::TestParameters, scenario::{SceneExecutionStrategy, SceneMachineEnvironment}};
+use crate::{action::{CustomAction, TestActionType}, api::agent::{AgentRole, Os}, err::MoxidizeError, parameters::{ScenarioParameters, TestParameters}, scenario::{SceneExecutionStrategy, SceneMachineEnvironment}, variables::ScenarioVariables};
 
 use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TaskState {
+    #[default]
+    Pending,
+    Dispatched,
+    Completed,
+    Failed,
+    TimedOut,
+}
+
+/// Resolved scenario context embedded in every dispatched task so the agent
+/// has the correct parameters/variables/custom-actions for its run without
+/// any additional round-trips.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskScenarioContext {
+    pub parameters: ScenarioParameters,
+    pub variables: ScenarioVariables,
+    pub custom_actions: Vec<CustomAction>,
+}
 
 pub const NO_PHASE_INDEX: u32 = u32::MAX;
 
@@ -12,7 +32,14 @@ pub const fn default_phase_index() -> u32 {
 pub struct AgentTask {
     pub id : u32,
     #[serde(default)]
+    pub state: TaskState,
+    #[serde(default)]
     pub run_id : String,
+    /// Opaque trace identifier shared by all tasks in the same run.
+    /// Carried from server scheduling through agent execution so log lines
+    /// across both processes can be correlated without timestamp heuristics.
+    #[serde(default)]
+    pub trace_id: String,
     pub scene_id : u32,
     #[serde(default = "default_phase_index")]
     pub phase_index : u32,
@@ -33,8 +60,16 @@ pub struct AgentTask {
     pub target_environments : Vec<SceneMachineEnvironment>,
     #[serde(default)]
     pub requires_fresh_machine : bool,
+    /// If true, the run is aborted immediately when this task fails.
+    #[serde(default)]
+    pub critical: bool,
     pub action : TestActionType,
-    pub parameters : TestParameters
+    pub parameters : TestParameters,
+    /// Resolved scenario context for the run this task belongs to.
+    /// Applied by the agent immediately on receipt so every task executes
+    /// with the correct parameters regardless of which run it came from.
+    #[serde(default)]
+    pub scenario_context: Option<TaskScenarioContext>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

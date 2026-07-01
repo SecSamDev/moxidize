@@ -1,136 +1,192 @@
-use moxidize_core::{action::metrics::{StartMetricsForService, StopMetricsForService}, err::MoxidizeResult, parameters::TestParameters};
-use windows::Win32::{Foundation::FILETIME, System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX}, SystemInformation::{GetSystemInfo, GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO}, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION}}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+use windows::Win32::{
+    Foundation::{CloseHandle, FILETIME},
+    System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        SystemInformation::GetSystemTimeAsFileTime,
+        Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION},
     },
 };
 
-use crate::actions::service::get_service_process_id;
+use moxidize_core::{
+    action::metrics::{StartMetricsForProcess, StartMetricsForService},
+    err::MoxidizeResult,
+    parameters::TestParameters,
+};
 
-thread_local! {
-    pub static SERVICE_THREADS: RefCell<BTreeMap<String, (Arc<AtomicBool>, MetricCalculator)>> = RefCell::new(BTreeMap::new());
-}
+use crate::{actions::service::get_service_process_id, common::MetricCalculator, state::AgentState};
+use super::{MetricsReader, SampleResult, run_metrics_loop};
 
-
-pub fn start_metric_for_service(parameters: &TestParameters) -> MoxidizeResult<()> {
+pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
     let parameters: StartMetricsForService = parameters.try_into()?;
     let stopper = Arc::new(AtomicBool::new(true));
     let service_name = parameters.service_name.clone();
-    let stpr = stopper.clone();
-    std::thread::spawn(move || {
-        let mut kernel_time = unsafe { GetSystemTimeAsFileTime() }; 
-        let mut user_time = kernel_time;
-        let mut last_check = kernel_time;
-        loop {
-            if !stopper.load(Ordering::Relaxed) {
-                break;
-            }
-            let service_pid = match get_pid_of_service(&parameters.service_name) {
-                Some(v) => v,
-                None => return
-            };
-            let (ram, cpu, lc, kt, ut) = get_cpu_and_memory_usage(service_pid, last_check, kernel_time, user_time);
-            kernel_time = kt;
-            user_time = ut;
-            last_check = lc;
-            add_metric(&parameters.service_name, (ram, cpu));
-            std::thread::sleep(parameters.sampling_frequency);
-        }
-    });
-    SERVICE_THREADS.with_borrow_mut(|v| {
-        v.insert(service_name, (stpr, MetricCalculator::new()));
+    let calc = Arc::new(Mutex::new(MetricCalculator::new()));
+
+    let is_new = !state.service_metrics.contains_key(&service_name);
+    let total = state.service_metrics.len() + state.process_metrics.len();
+    if is_new && total >= crate::state::MAX_METRIC_THREADS {
+        return Err(moxidize_core::err::MoxidizeError::Other(format!(
+            "Metrics thread limit ({}) reached: cannot start metrics for service {}",
+            crate::state::MAX_METRIC_THREADS,
+            service_name
+        )));
+    }
+
+    if let Some((old, _)) = state.service_metrics.get(&service_name) {
+        old.store(false, Ordering::Relaxed);
+    }
+    state.service_metrics.insert(service_name.clone(), (stopper.clone(), calc.clone()));
+
+    run_metrics_loop(stopper, calc, parameters.sampling_frequency, WindowsServiceReader {
+        service_name,
+        last_wall: unsafe { GetSystemTimeAsFileTime() },
+        last_kernel: FILETIME::default(),
+        last_user: FILETIME::default(),
     });
     Ok(())
 }
 
-fn stop_metric_for_service(parameters: &TestParameters) -> MoxidizeResult<()> {
-    let parameters: StopMetricsForService = parameters.try_into()?;
-    let metric = SERVICE_THREADS.with_borrow_mut(|v| {
-        v.get(&parameters.service_name).map(|v| v.0.store(false, Ordering::Relaxed));
-        v.remove(&parameters.service_name).unwrap()
+pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+    let params: StartMetricsForProcess = parameters.try_into()?;
+    let pid = params.pid;
+    let stopper = Arc::new(AtomicBool::new(true));
+    let calc = Arc::new(Mutex::new(MetricCalculator::new()));
+
+    let is_new = !state.process_metrics.contains_key(&pid);
+    let total = state.service_metrics.len() + state.process_metrics.len();
+    if is_new && total >= crate::state::MAX_METRIC_THREADS {
+        return Err(moxidize_core::err::MoxidizeError::Other(format!(
+            "Metrics thread limit ({}) reached: cannot start metrics for PID {}",
+            crate::state::MAX_METRIC_THREADS,
+            pid
+        )));
+    }
+
+    if let Some((old, _)) = state.process_metrics.get(&pid) {
+        old.store(false, Ordering::Relaxed);
+    }
+    state.process_metrics.insert(pid, (stopper.clone(), calc.clone()));
+
+    run_metrics_loop(stopper, calc, params.sampling_frequency, WindowsProcessReader {
+        pid,
+        last_wall: unsafe { GetSystemTimeAsFileTime() },
+        last_kernel: FILETIME::default(),
+        last_user: FILETIME::default(),
     });
-    let avg_metrics = metric.1.calculate();
-    if avg_metrics.0 > parameters.max_average_ram {
-        return Err(moxidize_core::err::MoxidizeError::Other(format!("Average RAM usage larger than expected: {} vs {}", avg_metrics.0, parameters.max_average_ram)));
-    }
-    if avg_metrics.1 > parameters.max_average_cpu {
-        return Err(moxidize_core::err::MoxidizeError::Other(format!("Average CPU usage larger than expected: {} vs {}", avg_metrics.1, parameters.max_average_cpu)));
-    }
     Ok(())
 }
 
-fn add_metric(service_name: &str, metrics : (u64, f32)) {
-    SERVICE_THREADS.with_borrow_mut(|v| {
-        v.get_mut(service_name).map(|v| {
-            v.1.add(metrics.0, metrics.1);
-        })
-    });
+struct WindowsServiceReader {
+    service_name: String,
+    last_wall: FILETIME,
+    last_kernel: FILETIME,
+    last_user: FILETIME,
 }
 
-fn get_cpu_and_memory_usage(pid : u32, _last_check : FILETIME, _last_kernel_time : FILETIME, _last_user_time : FILETIME) -> (u64, f32, FILETIME, FILETIME, FILETIME){
-    let mut mem_info : MEMORYSTATUSEX = MEMORYSTATUSEX::default();
-    mem_info.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    unsafe { GlobalMemoryStatusEx(&mut mem_info).unwrap() };
-    let mut process_memory : PROCESS_MEMORY_COUNTERS_EX = PROCESS_MEMORY_COUNTERS_EX::default();
+impl MetricsReader for WindowsServiceReader {
+    fn read(&mut self) -> SampleResult {
+        let pid = match get_service_process_id(&self.service_name).ok() {
+            Some(p) => p,
+            None => return SampleResult::Stop,
+        };
+        let (ram, cpu, lw, lk, lu) =
+            get_cpu_and_memory_usage(pid, self.last_wall, self.last_kernel, self.last_user);
+        self.last_wall = lw;
+        self.last_kernel = lk;
+        self.last_user = lu;
+        SampleResult::Ok(ram, cpu)
+    }
+}
+
+struct WindowsProcessReader {
+    pid: u32,
+    last_wall: FILETIME,
+    last_kernel: FILETIME,
+    last_user: FILETIME,
+}
+
+impl MetricsReader for WindowsProcessReader {
+    fn read(&mut self) -> SampleResult {
+        let (ram, cpu, lw, lk, lu) =
+            get_cpu_and_memory_usage(self.pid, self.last_wall, self.last_kernel, self.last_user);
+        self.last_wall = lw;
+        self.last_kernel = lk;
+        self.last_user = lu;
+        SampleResult::Ok(ram, cpu)
+    }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+}
+
+/// Returns (ram_bytes, cpu_fraction_per_core, wall_time, kernel_time, user_time).
+/// cpu_fraction is delta process time / delta wall time in [0.0, 1.0+] per core.
+/// Times are passed back so the caller can use them as the baseline for the next sample.
+fn get_cpu_and_memory_usage(
+    pid: u32,
+    last_wall: FILETIME,
+    last_kernel: FILETIME,
+    last_user: FILETIME,
+) -> (u64, f32, FILETIME, FILETIME, FILETIME) {
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(_) => return (0, 0.0, last_wall, last_kernel, last_user),
+    };
+
+    // RAM: working set size of the process.
+    let mut process_memory = PROCESS_MEMORY_COUNTERS_EX::default();
     let pmp = std::ptr::addr_of_mut!(process_memory);
-    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid).unwrap() };
-    unsafe { GetProcessMemoryInfo(process, pmp as _, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).unwrap() };
-    let ram_used = process_memory.WorkingSetSize;
-    let mut sys_info = SYSTEM_INFO::default();
-    unsafe { GetSystemInfo(&mut sys_info) };
+    let ram_used = if unsafe {
+        GetProcessMemoryInfo(
+            process,
+            pmp as _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        process_memory.WorkingSetSize as u64
+    } else {
+        0
+    };
+
+    // CPU: (delta kernel + delta user) / delta wall time, all in 100-ns units.
+    let wall_time = unsafe { GetSystemTimeAsFileTime() };
     let mut creation_time = FILETIME::default();
     let mut exit_time = FILETIME::default();
     let mut kernel_time = FILETIME::default();
     let mut user_time = FILETIME::default();
-    let syst = unsafe { GetSystemTimeAsFileTime() };
-
-    unsafe { GetProcessTimes(process, &mut creation_time, &mut exit_time,&mut kernel_time, &mut user_time).unwrap() };
-
-    (ram_used as u64, 0.0, syst, kernel_time, user_time)
-}
-
-fn get_pid_of_service(name: &str) -> Option<u32> {
-    get_service_process_id(name).ok()
-}
-
-struct MetricCalculator {
-    pub cpu_sum : f64,
-    pub ram_sum : u64,
-    pub samples : usize,
-}
-
-impl MetricCalculator {
-    pub fn new() -> Self {
-        Self {
-            cpu_sum : 0.0,
-            ram_sum : 0,
-            samples : 0
+    let cpu = if unsafe {
+        GetProcessTimes(
+            process,
+            &mut creation_time,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    }
+    .is_ok()
+    {
+        let delta_wall = filetime_to_u64(wall_time).saturating_sub(filetime_to_u64(last_wall));
+        let delta_process = filetime_to_u64(kernel_time)
+            .saturating_sub(filetime_to_u64(last_kernel))
+            + filetime_to_u64(user_time).saturating_sub(filetime_to_u64(last_user));
+        if delta_wall > 0 {
+            delta_process as f32 / delta_wall as f32
+        } else {
+            0.0
         }
-    }
-    pub fn add(&mut self, ram : u64, cpu : f32) {
-        let (cpu, ram, samples) = match self.ram_sum.checked_add(ram) {
-            Some(v) => {
-                (self.cpu_sum + cpu as f64, v, self.samples + 1)
-            },
-            None => {
-                let avg_cpu = self.cpu_sum / (self.samples as f64);
-                let avg_ram = self.ram_sum / (self.samples as u64);
-                (avg_cpu + cpu as f64, avg_ram + ram, 2)
-            }
-        };
-        self.samples = samples;
-        self.cpu_sum = cpu;
-        self.ram_sum = ram;
-    }
+    } else {
+        0.0
+    };
 
-    pub fn calculate(&self) -> (u64, f32) {
-        let avg_cpu = self.cpu_sum / (self.samples as f64);
-        let avg_ram = self.ram_sum / (self.samples as u64);
-        (avg_ram, avg_cpu as f32)
-    }
+    unsafe { let _ = CloseHandle(process); }
+
+    (ram_used, cpu, wall_time, kernel_time, user_time)
 }

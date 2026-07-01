@@ -1,6 +1,10 @@
 use std::time::Duration;
 
-use moxidize_core::{action::{wait::WaitParameters, TestActionType}, err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
+use moxidize_core::{
+    action::{names::{ENV_VAR_NAME, ENV_VARS_MAP}, wait::WaitParameters, TestActionType},
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::{TestParameter, TestParameters},
+};
 
 use crate::{common::{now_milliseconds, AgentTaskInternal}, state::AgentState};
 
@@ -11,83 +15,238 @@ pub mod network;
 pub mod workspace;
 pub mod watchlog;
 pub mod upload;
+pub mod download;
+pub mod execute;
 pub mod metrics;
 pub mod spawn;
+pub mod build;
+pub mod condition;
+pub mod assert_file;
+pub mod script;
+pub mod registry;
 
-/// Ejecutar una acción que viene desde el servidor, la idea es que esto produzca un TaskResult que se pueda enviar de vuelta al servidor
-/// Además es necesario guardar el estado de la operación en una bbdd local, así como también la sobreescritura de acciones.
-pub fn execute_action(origin_action : TestActionType, state : &mut AgentState, task : &mut AgentTaskInternal) -> MoxidizeResult<()> {
+/// Returned by `execute_action` to let the caller distinguish an in-progress
+/// async action from a synchronously completed one.
+pub enum ActionResult {
+    /// The action has produced a result (success or error).
+    /// The caller is responsible for recording `task.result` / `task.end`.
+    Completed(MoxidizeResult<()>),
+    /// The action is still running on a background thread.
+    /// The caller should save the task and call `execute_action` again on the
+    /// next loop iteration.
+    Pending,
+}
+
+/// Execute an action dispatched from the server.
+///
+/// Long-running actions (Wait, Install, Download, Execute, SpawnVm) are
+/// offloaded to a background thread so the main WebSocket loop remains
+/// responsive.  On re-entry the function polls the thread and returns
+/// `Pending` again if it is still running, or `Completed` when it finishes.
+pub fn execute_action(
+    origin_action: TestActionType,
+    state: &mut AgentState,
+    task: &mut AgentTaskInternal,
+) -> ActionResult {
+    // Drain any state effects (managed files, installer names) sent from a
+    // previously spawned action thread before doing anything else.
+    state.drain_state_effects();
+
+    // If a background thread is already running for this task, poll it.
+    if state.has_pending_action() {
+        return match state.poll_pending_action() {
+            Some(result) => ActionResult::Completed(result),
+            None => ActionResult::Pending,
+        };
+    }
+
+    // Resolve custom action and build merged parameters.
     let global_parameters = state.db.get_global_parameters();
     let commands = state.db.get_commands();
     let mut parameters: TestParameters = global_parameters.into();
     let mut action = origin_action.clone();
-    if let TestActionType::Custom(ca) = origin_action {
+    if let TestActionType::Custom(ref ca) = origin_action {
+        let ca = ca.clone();
         for command in commands {
             if command.name == ca {
                 action = command.action.to_owned();
-                // Override parameters with the ones from custom action
-                let cmd_params : TestParameters = (&command.parameters).into();
+                let cmd_params: TestParameters = (&command.parameters).into();
                 for (name, value) in cmd_params.inner() {
                     parameters.insert(name, value.clone());
                 }
-                break
+                break;
             }
-        };
+        }
         if action == TestActionType::Null {
-            return Err(MoxidizeError::Other(format!("Custom action {} not found", ca)))
+            return ActionResult::Completed(Err(MoxidizeError::Other(format!(
+                "Custom action {} not found",
+                ca
+            ))));
         }
     }
     parameters.replace_with_vars(state.db.get_variables());
+
+    // --- Async (thread-spawning) actions ---
+
+    match &action {
+        TestActionType::Wait => {
+            let params = match WaitParameters::try_from(&parameters) {
+                Ok(p) => p,
+                Err(e) => return ActionResult::Completed(Err(e)),
+            };
+            let duration_millis = params.duration.as_millis() as i64;
+            let elapsed = (now_milliseconds() - task.start).max(0);
+            let remaining = duration_millis - elapsed;
+            if remaining <= 0 {
+                return ActionResult::Completed(Ok(()));
+            }
+            // Sleep at most 100 ms so the main loop stays responsive.
+            std::thread::sleep(Duration::from_millis(remaining.min(100) as u64));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::Execute => {
+            let params = parameters.clone();
+            state.spawn_action(move || execute::execute_command(&params));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::Download => {
+            let params = parameters.clone();
+            state.spawn_action(move || download::execute_download(&params));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::UploadArtifact => {
+            let params = parameters.clone();
+            state.spawn_action(move || upload::upload_artifact(&params));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::Install => {
+            let params = parameters.clone();
+            let effects_tx = state.state_effects_tx.clone();
+            state.spawn_action(move || installation::execute_install(&params, &effects_tx));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::Uninstall => {
+            let params = parameters.clone();
+            let effects_tx = state.state_effects_tx.clone();
+            state.spawn_action(move || installation::execute_uninstall(&params, &effects_tx));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::InstallWithError => {
+            let params = parameters.clone();
+            let effects_tx = state.state_effects_tx.clone();
+            state.spawn_action(move || installation::execute_install_with_error(&params, &effects_tx));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::WaitForCondition => {
+            let params = parameters.clone();
+            state.spawn_action(move || condition::wait_for_condition(&params));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::RunScript => {
+            let params = parameters.clone();
+            state.spawn_action(move || script::run_script(&params));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::SpawnVm => {
+            let params = parameters.clone();
+            let spawn_commands = {
+                let role_config = state.db.get_role_config();
+                role_config.vm_spawn_templates.iter()
+                    .map(|t| (t.id.clone(), t.command.clone()))
+                    .collect()
+            };
+            state.spawn_action(move || spawn::spawn_vm_with_commands(&params, spawn_commands));
+            return ActionResult::Pending;
+        }
+
+        _ => {}
+    }
+
+    // --- Synchronous (fast) actions ---
     let res = match &action {
-            TestActionType::Install => installation::execute_install(&parameters, state),
-            TestActionType::Uninstall => installation::execute_uninstall(&parameters, state),
-            TestActionType::InstallWithError => installation::execute_install_with_error(&parameters, state),
         TestActionType::RestartService => service::restart_service(&parameters),
         TestActionType::StopService => service::stop_service(&parameters),
         TestActionType::StartService => service::start_service(&parameters),
         TestActionType::ServiceIsRunning => service::service_is_running(&parameters),
         TestActionType::RestartHost => machine::restart_host(&parameters),
-        TestActionType::Execute => Ok(()),
-        TestActionType::UploadArtifact => upload::upload_artifact(&parameters),
-        TestActionType::CleanTmpFolder => Ok(()),
-        TestActionType::CleanAppFolder => Ok(()),
-        TestActionType::SetAppEnvVars => Ok(()),
-        TestActionType::SetEnvVar => Ok(()),
-        TestActionType::DeleteEnvVar => Ok(()),
-        TestActionType::ResetAppEnvVars => Ok(()),
-        TestActionType::StartUserSession => Ok(()),
-        TestActionType::CloseUserSession => Ok(()),
-        TestActionType::Download => Ok(()),
-        TestActionType::Null => Ok(()),
-        TestActionType::HttpRequest => Ok(()),
-        TestActionType::HttpResponse => Ok(()),
-        TestActionType::Wait => {
-            let parameters: WaitParameters = parameters.try_into()?;
-            let elapsed = (now_milliseconds() - task.start).max(0).abs() as i64;
-            let duration_millis = parameters.duration.as_millis() as i64;
-            let remaining = duration_millis - elapsed;
-            if remaining > 0 {
-                std::thread::sleep(Duration::from_millis(remaining.min(100) as u64));
-                return Ok(())
+        TestActionType::CleanTmpFolder => workspace::clean_tmp_folder(),
+        TestActionType::CleanAppFolder => workspace::clean_app_folder(&parameters),
+        TestActionType::SetAppEnvVars => {
+            let res = workspace::set_app_env_vars(&parameters);
+            if res.is_ok() {
+                if let Some(vars) = parameters.get(ENV_VARS_MAP) {
+                    if let Ok(map) = <&std::collections::BTreeMap<String, TestParameter>>::try_from(vars) {
+                        for name in map.keys() {
+                            state.db.add_managed_env_var(name.clone());
+                        }
+                        state.db.save();
+                    }
+                }
             }
-            Ok(())
-        },
+            res
+        }
+        TestActionType::SetEnvVar => {
+            let res = workspace::set_env_var(&parameters);
+            if res.is_ok() {
+                if let Some(v) = parameters.get(ENV_VAR_NAME) {
+                    if let Ok(name) = <&str>::try_from(v) {
+                        state.db.add_managed_env_var(name.to_string());
+                        state.db.save();
+                    }
+                }
+            }
+            res
+        }
+        TestActionType::DeleteEnvVar => workspace::delete_env_var(&parameters),
+        TestActionType::ResetAppEnvVars => workspace::reset_app_env_vars(&parameters),
+        TestActionType::StartUserSession => Err(MoxidizeError::InvalidInput(
+            "StartUserSession is not implemented on this agent".into(),
+        )),
+        TestActionType::CloseUserSession => Err(MoxidizeError::InvalidInput(
+            "CloseUserSession is not implemented on this agent".into(),
+        )),
+        TestActionType::Null => Ok(()),
+        TestActionType::HttpRequest => Err(MoxidizeError::InvalidInput(
+            "HttpRequest is not implemented on this agent".into(),
+        )),
+        TestActionType::HttpResponse => Err(MoxidizeError::InvalidInput(
+            "HttpResponse is not implemented on this agent".into(),
+        )),
         TestActionType::WatchLog => watchlog::start_listening_to_file_changes(&parameters, state),
-        TestActionType::WatchLogStop => watchlog::stop_listening_to_file_changes(&parameters),
-        TestActionType::Custom(action) => Err(moxidize_core::err::MoxidizeError::Other(format!("Custom action {} not found", action))),
-        TestActionType::StartMetricsForProcess => Ok(()),
-        TestActionType::StopMetricsForProcess => Ok(()),
-        TestActionType::StartMetricsForService => metrics::start_metric_for_service(&parameters),
-        TestActionType::StopMetricsForService => Ok(()),
-        TestActionType::SpawnVm => spawn::spawn_vm(&parameters, state),
+        TestActionType::WatchLogStop => watchlog::stop_listening_to_file_changes(&parameters, state),
+        TestActionType::StartMetricsForProcess => metrics::start_metric_for_process(&parameters, state),
+        TestActionType::StopMetricsForProcess => metrics::stop_metric_for_process(&parameters, state),
+        TestActionType::StartMetricsForService => metrics::start_metric_for_service(&parameters, state),
+        TestActionType::StopMetricsForService => metrics::stop_metric_for_service(&parameters, state),
         TestActionType::DisruptNetworkStart => network::disrupt_network_start(&parameters),
         TestActionType::DisruptNetworkStop => network::disrupt_network_stop(&parameters),
+        TestActionType::AssertFile => assert_file::assert_file(&parameters),
+        TestActionType::SetRegistryKey => registry::set_registry_key(&parameters),
+        TestActionType::Custom(name) => Err(MoxidizeError::Other(format!(
+            "Custom action {} not found",
+            name
+        ))),
+        // Async variants handled above; these arms are unreachable but required for exhaustiveness.
+        TestActionType::Wait
+        | TestActionType::Execute
+        | TestActionType::Download
+        | TestActionType::UploadArtifact
+        | TestActionType::Install
+        | TestActionType::Uninstall
+        | TestActionType::InstallWithError
+        | TestActionType::SpawnVm
+        | TestActionType::WaitForCondition
+        | TestActionType::RunScript => unreachable!(),
     };
-    task.result = Some(res);
-    task.end = Some(now_milliseconds());
-    if TestActionType::RestartHost == action {
-        task.end = None;
-        task.result = None;
-    }
-    Ok(())
+
+    ActionResult::Completed(res)
 }

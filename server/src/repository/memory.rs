@@ -1,6 +1,6 @@
-use std::{collections::{BTreeMap, VecDeque}, path::Path, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path, sync::{Arc, Mutex, RwLock}};
 
-use moxidize_core::{api::agent::{AgentRole, ConnectAgent, Os, SoftwareVersion}, scenario::TestScenario, tasks::AgentTaskResult};
+use moxidize_core::{api::agent::{ActiveVm, AgentRole, BuildTask, ConnectAgent, Os, SoftwareVersion}, scenario::TestScenario, tasks::AgentTaskResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::domains::scenario::CalculatedScenario;
@@ -8,11 +8,11 @@ use crate::domains::scenario::CalculatedScenario;
 #[derive(Clone)]
 pub struct MemoryRepository {
     pub db : Arc<Mutex<Database>>,
-    pub scenarios : Arc<Vec<TestScenario>> 
+    pub scenarios : Arc<RwLock<Vec<TestScenario>>>,
 }
 
 impl MemoryRepository {
-    pub fn new(db : &Arc<Mutex<Database>>, scenarios : &Arc<Vec<TestScenario>> ) -> Self {
+    pub fn new(db : &Arc<Mutex<Database>>, scenarios : &Arc<RwLock<Vec<TestScenario>>>) -> Self {
         Self {
             db : db.clone(),
             scenarios : scenarios.clone(),
@@ -20,9 +20,23 @@ impl MemoryRepository {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub enum RunState {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Aborted,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ActiveRun {
     pub run_id: String,
+    /// Stable identifier shared by every task in this run.
+    /// Embedded in each `AgentTask` so server and agent log lines can be
+    /// correlated across process boundaries without timestamp heuristics.
+    #[serde(default)]
+    pub trace_id: String,
     pub scenario: CalculatedScenario,
     #[serde(default)]
     pub state: BTreeMap<String, AgentSceneState>,
@@ -32,11 +46,75 @@ pub struct ActiveRun {
     pub reserved_tasks: BTreeMap<u32, String>,
     #[serde(default)]
     pub pending_spawns: BTreeMap<u32, PendingSpawnRequest>,
-    #[serde(default)]
-    pub agent_queues: BTreeMap<String, VecDeque<u32>>,
     /// Set when this run was triggered by a version event.
     #[serde(default)]
     pub active_trigger_run: Option<QueuedTriggeredRun>,
+    /// Names of build configs that have not yet completed.
+    #[serde(default)]
+    pub pending_build_names: Vec<String>,
+    /// Scheduling priority — higher values are scheduled first.
+    #[serde(default)]
+    pub priority: u32,
+    /// Millisecond timestamp when the run was created (used for build timeout).
+    #[serde(default)]
+    pub created_at: i64,
+    /// Millisecond timestamp when the run transitioned to Completed/Failed/Aborted.
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    /// Lifecycle state of the run.
+    #[serde(default)]
+    pub run_state: RunState,
+    /// Per-run proxy target override. When set, takes precedence over the
+    /// scenario-level `remote_server` field and the `REMOTE_SERVER` env var.
+    #[serde(default)]
+    pub remote_server_url: Option<String>,
+    /// O(1) active-scene/phase lookup: all tasks that have not yet received a result,
+    /// keyed as `(scene_id, phase_index, task_id)`. The minimum element gives the
+    /// currently-active scene and phase without scanning `scenario.tasks`.
+    /// Populated at run creation; entries are removed in `Database::set_task`.
+    #[serde(default)]
+    pub pending_queue: BTreeSet<(u32, u32, u32)>,
+}
+
+impl ActiveRun {
+    /// Transition the run to a new state, enforcing valid state machine edges.
+    ///
+    /// Valid: `Running → Completed | Failed | Aborted`.
+    /// All terminal states refuse further transitions.
+    /// Returns `Err` (and logs a warning) when the transition is invalid.
+    pub fn transition_state(&mut self, new: RunState) -> Result<(), &'static str> {
+        let valid = matches!(
+            (&self.run_state, &new),
+            (RunState::Running, RunState::Completed)
+            | (RunState::Running, RunState::Failed)
+            | (RunState::Running, RunState::Aborted)
+        );
+        if valid {
+            self.run_state = new;
+            Ok(())
+        } else {
+            log::warn!(
+                "Illegal RunState transition {:?} → {:?} ignored",
+                self.run_state, new
+            );
+            Err("invalid state transition")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct VmSpawnerState {
+    pub spawner_id: String,
+    pub max_capacity: u32,
+    pub active_vms: Vec<ActiveVm>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ArtifactEntry {
+    pub name: String,
+    /// Download URL served by the server
+    pub url: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -46,9 +124,9 @@ pub struct Database {
     /// Persisted list of all registered agents keyed by SMBIOS UUID.
     #[serde(default)]
     pub registered_agents: BTreeMap<String, ConnectAgent>,
-    /// Maps agent_id -> run_id for agent-to-run pinning.
+    /// Maps agent_id -> set of active run_ids for multi-run participation.
     #[serde(default)]
-    pub agent_run: BTreeMap<String, String>,
+    pub agent_runs: BTreeMap<String, BTreeSet<String>>,
     /// Active concurrent runs keyed by run_id.
     #[serde(default)]
     pub runs: BTreeMap<String, ActiveRun>,
@@ -61,6 +139,21 @@ pub struct Database {
     pub triggered_scenarios: Vec<TriggeredScenarioExecution>,
     #[serde(default)]
     pub pending_trigger_runs: Vec<QueuedTriggeredRun>,
+    /// Artifacts produced by builder agents, keyed by artifact name.
+    #[serde(default)]
+    pub available_artifacts: BTreeMap<String, ArtifactEntry>,
+    /// Build jobs waiting to be dispatched to builder agents.
+    #[serde(default)]
+    pub pending_builds: Vec<BuildTask>,
+    /// Tracks the last time (ms since epoch) each agent sent any message.
+    #[serde(default)]
+    pub agent_last_seen: BTreeMap<String, i64>,
+    /// VM pool tracked per VmSpawner agent.
+    #[serde(default)]
+    pub vm_pool: BTreeMap<String, VmSpawnerState>,
+    /// VMs queued for deprovisioning: maps spawner_id → list of vm_ids
+    #[serde(default)]
+    pub pending_deprovisions: BTreeMap<String, VecDeque<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -113,6 +206,10 @@ const REGISTERED_AGENTS_DOC: &str = "registered_agents.json";
 const SCENARIOS_DOC: &str = "scenarios.json";
 const RUNS_DOC: &str = "runs.json";
 const VERSIONS_DOC: &str = "versions_triggers.json";
+/// Single-file atomic snapshot. Written last after all split docs, and loaded
+/// first on startup. Guarantees a consistent view even if a crash interrupts
+/// the split-file writes.
+const SNAPSHOT_DOC: &str = "snapshot.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct AgentsDocument {
@@ -137,7 +234,7 @@ struct RunsDocument {
     #[serde(default)]
     runs: BTreeMap<String, ActiveRun>,
     #[serde(default)]
-    agent_run: BTreeMap<String, String>,
+    agent_runs: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pending_trigger_runs: Vec<QueuedTriggeredRun>,
 }
@@ -157,7 +254,19 @@ fn read_json_document<T: DeserializeOwned + Default>(path: &Path) -> T {
         Ok(v) => v,
         Err(_) => return T::default(),
     };
-    serde_json::from_str(&content).unwrap_or_default()
+    match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!(
+                "Failed to parse '{}': {}. Backing up corrupt file and starting fresh.",
+                path.display(),
+                e
+            );
+            let backup = path.with_extension("corrupt");
+            let _ = std::fs::copy(path, &backup);
+            T::default()
+        }
+    }
 }
 
 fn write_json_document<T: Serialize>(path: &Path, value: &T) {
@@ -183,6 +292,20 @@ fn write_json_document<T: Serialize>(path: &Path, value: &T) {
 impl Database {
     pub fn load() -> Database {
         let split_dir = Path::new(DATABASE_DIR);
+
+        // Prefer the atomic snapshot when it exists — it was written last after all
+        // split files, so it always reflects a fully-consistent save.
+        let snapshot_path = split_dir.join(SNAPSHOT_DOC);
+        if snapshot_path.exists() {
+            let db: Database = read_json_document(&snapshot_path);
+            log::info!(
+                "Loaded database from snapshot with scenarios={} and active_runs={}",
+                db.scenarios.len(),
+                db.runs.len()
+            );
+            return db;
+        }
+
         let has_split_docs = split_dir.join(AGENTS_DOC).exists()
             || split_dir.join(REGISTERED_AGENTS_DOC).exists()
             || split_dir.join(SCENARIOS_DOC).exists()
@@ -199,13 +322,14 @@ impl Database {
             Database {
                 agents: agents_doc.agents,
                 registered_agents: registered_agents_doc.registered_agents,
-                agent_run: runs_doc.agent_run,
+                agent_runs: runs_doc.agent_runs,
                 runs: runs_doc.runs,
                 scenarios: scenarios_doc.scenarios,
                 software_versions: versions_doc.software_versions,
                 last_version_report: versions_doc.last_version_report,
                 triggered_scenarios: versions_doc.triggered_scenarios,
                 pending_trigger_runs: runs_doc.pending_trigger_runs,
+                ..Default::default()
             }
         } else {
             let content = std::fs::read_to_string(LEGACY_DATABASE_FILE).unwrap_or_default();
@@ -233,7 +357,7 @@ impl Database {
         };
         let runs_doc = RunsDocument {
             runs: self.runs.clone(),
-            agent_run: self.agent_run.clone(),
+            agent_runs: self.agent_runs.clone(),
             pending_trigger_runs: self.pending_trigger_runs.clone(),
         };
         let versions_doc = VersionsDocument {
@@ -242,11 +366,17 @@ impl Database {
             triggered_scenarios: self.triggered_scenarios.clone(),
         };
 
+        // Write human-readable split files for debugging convenience.
         write_json_document(&split_dir.join(AGENTS_DOC), &agents_doc);
         write_json_document(&split_dir.join(REGISTERED_AGENTS_DOC), &registered_agents_doc);
         write_json_document(&split_dir.join(SCENARIOS_DOC), &scenarios_doc);
         write_json_document(&split_dir.join(RUNS_DOC), &runs_doc);
         write_json_document(&split_dir.join(VERSIONS_DOC), &versions_doc);
+
+        // Write atomic single-file snapshot LAST. On next startup this file takes
+        // priority, guaranteeing a consistent view even if the process crashed
+        // mid-way through the split writes above.
+        write_json_document(&split_dir.join(SNAPSHOT_DOC), self);
     }
 
     pub fn save_as(&self, name : &str) {
@@ -259,16 +389,166 @@ impl Database {
         let run = match self.runs.get_mut(&task.run_id) {
             Some(r) => r,
             None => {
-                // Fallback: try any run (handles tasks without run_id set)
-                match self.runs.values_mut().next() {
-                    Some(r) => r,
-                    None => return,
-                }
+                log::error!(
+                    "Cannot record result for task {}: run_id '{}' not found — result discarded",
+                    task.id, task.run_id
+                );
+                return;
             }
         };
+        // Verify the submitting agent was actually assigned this task.
+        if let Some(owner) = run.reserved_tasks.get(&task.id) {
+            if owner != &task.agent {
+                log::error!(
+                    "Task {} was reserved for agent '{}' but '{}' submitted a result — discarding",
+                    task.id, owner, task.agent
+                );
+                return;
+            }
+        }
         let entry = run.state.entry(task.agent.clone()).or_default();
+        // Dedup: ignore if a result was already recorded (e.g., duplicate on reconnect).
+        if entry.results.contains_key(&task.id) {
+            log::warn!("Ignoring duplicate CompleteTask for task {} (already recorded)", task.id);
+            return;
+        }
         entry.last_task = Some(task.id);
         run.reserved_tasks.remove(&task.id);
+        // M1: remove from the dispatch queue so the active scene/phase advances.
+        run.pending_queue.remove(&(task.scene_id, task.phase_index, task.id));
         entry.results.insert(task.id, task);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use moxidize_core::{action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult};
+    use crate::domains::scenario::CalculatedScenario;
+    use super::*;
+
+    const RUN: &str = "run-1";
+
+    fn make_run() -> ActiveRun {
+        ActiveRun {
+            run_id: RUN.into(),
+            scenario: CalculatedScenario::default(),
+            ..Default::default()
+        }
+    }
+
+    fn make_result(task_id: u32, agent: &str) -> AgentTaskResult {
+        AgentTaskResult {
+            id: task_id,
+            run_id: RUN.into(),
+            scene_id: 0,
+            phase_index: 0,
+            agent: agent.into(),
+            start: 0,
+            end: 0,
+            limit: 1000,
+            action: TestActionType::Wait,
+            parameters: TestParameters::new(),
+            result: Ok(()),
+        }
+    }
+
+    // ── RunState transition tests ─────────────────────────────────────────────
+
+    #[test]
+    fn running_to_completed_succeeds() {
+        let mut run = make_run();
+        assert!(run.transition_state(RunState::Completed).is_ok());
+        assert_eq!(run.run_state, RunState::Completed);
+    }
+
+    #[test]
+    fn running_to_failed_succeeds() {
+        let mut run = make_run();
+        assert!(run.transition_state(RunState::Failed).is_ok());
+        assert_eq!(run.run_state, RunState::Failed);
+    }
+
+    #[test]
+    fn running_to_aborted_succeeds() {
+        let mut run = make_run();
+        assert!(run.transition_state(RunState::Aborted).is_ok());
+        assert_eq!(run.run_state, RunState::Aborted);
+    }
+
+    #[test]
+    fn terminal_state_refuses_further_transition() {
+        let mut run = make_run();
+        run.transition_state(RunState::Completed).unwrap();
+        assert!(run.transition_state(RunState::Failed).is_err());
+        assert_eq!(run.run_state, RunState::Completed);
+    }
+
+    #[test]
+    fn failed_to_aborted_is_disallowed() {
+        let mut run = make_run();
+        run.transition_state(RunState::Failed).unwrap();
+        assert!(run.transition_state(RunState::Aborted).is_err());
+    }
+
+    #[test]
+    fn running_to_running_is_disallowed() {
+        let mut run = make_run();
+        assert!(run.transition_state(RunState::Running).is_err());
+        assert_eq!(run.run_state, RunState::Running);
+    }
+
+    // ── set_task guard tests ──────────────────────────────────────────────────
+
+    fn db_with_run() -> Database {
+        let mut db = Database::default();
+        db.runs.insert(RUN.into(), make_run());
+        db
+    }
+
+    #[test]
+    fn set_task_accepts_first_result() {
+        let mut db = db_with_run();
+        db.set_task(make_result(1, "agent-a"));
+        let run = db.runs.get(RUN).unwrap();
+        assert!(run.state.get("agent-a").unwrap().results.contains_key(&1));
+    }
+
+    #[test]
+    fn set_task_drops_duplicate() {
+        let mut db = db_with_run();
+        db.set_task(make_result(1, "agent-a"));
+        db.set_task(make_result(1, "agent-a")); // duplicate
+        let run = db.runs.get(RUN).unwrap();
+        assert_eq!(run.state.get("agent-a").unwrap().results.len(), 1);
+    }
+
+    #[test]
+    fn set_task_discards_spoofed_result() {
+        let mut db = db_with_run();
+        // Reserve task 1 for "agent-a"
+        db.runs.get_mut(RUN).unwrap().reserved_tasks.insert(1, "agent-a".into());
+        // "agent-b" tries to submit
+        db.set_task(make_result(1, "agent-b"));
+        let run = db.runs.get(RUN).unwrap();
+        assert!(run.state.get("agent-b").is_none(), "spoofed result must be discarded");
+        // The reservation is still intact
+        assert!(run.reserved_tasks.contains_key(&1));
+    }
+
+    #[test]
+    fn set_task_discards_result_for_unknown_run() {
+        let mut db = Database::default(); // no runs
+        db.set_task(make_result(1, "agent-a")); // should not panic
+        assert!(db.runs.is_empty());
+    }
+
+    #[test]
+    fn set_task_removes_entry_from_pending_queue() {
+        let mut db = db_with_run();
+        db.runs.get_mut(RUN).unwrap().pending_queue.insert((0, 0, 1));
+        db.set_task(make_result(1, "agent-a"));
+        let run = db.runs.get(RUN).unwrap();
+        assert!(!run.pending_queue.contains(&(0, 0, 1)));
     }
 }

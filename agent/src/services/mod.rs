@@ -11,5 +11,7 @@ use linux::run as run_servivce;
 
 /// Runs the service
 pub fn run() {
-    run_servivce().unwrap();
+    if let Err(e) = run_servivce() {
+        log::error!("Service error: {e}");
+    }
 }

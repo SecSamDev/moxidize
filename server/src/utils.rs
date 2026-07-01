@@ -1,7 +1,25 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub fn now_milliseconds() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// Generate a short, unique trace identifier.
+///
+/// Format: `{timestamp_ms_hex}{seq_hex}` — 24 hex chars.
+/// Guaranteed unique within the process lifetime; collision probability across
+/// restarts is negligible for operational logging purposes.
+pub fn generate_trace_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    format!("{:016x}{:08x}", now_ms, seq as u32)
 }
 
 pub const MOXIDIZE_VERSION: &str = env!("CARGO_PKG_VERSION");

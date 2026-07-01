@@ -1,11 +1,15 @@
 pub mod production;
 pub mod auth;
 pub mod credentials;
-use moxidize_core::{api::{agent::{ConnectAgent, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport}, TestingReport}, err::MoxidizeResult, scenario::TestScenario, tasks::{AgentTask, AgentTaskResult}};
+use moxidize_core::{api::{agent::{BuildResult, BuildTask, ConnectAgent, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmStatusReport}, user_actions::QuickRunConfig, TestingReport}, err::MoxidizeResult, scenario::TestScenario, tasks::{AgentTask, AgentTaskResult}};
 
-pub trait ServerServices {
+pub trait ServerServices: Send + Sync {
     /// Gets the remote server when intercepting requests
     fn remote_server(&self) -> MoxidizeResult<String>;
+
+    /// Resolves the proxy target URL for the agent's current run.
+    /// Priority: run's `remote_server_url` override → scenario's `remote_server` → Err.
+    fn remote_server_for_agent(&self, agent_id: &str) -> MoxidizeResult<String>;
 
     fn backup_db(&self, location : &str) -> MoxidizeResult<()>;
 
@@ -20,8 +24,6 @@ pub trait ServerServices {
     /// Explicitly removes an agent from the persisted registry and rebalances pending work.
     fn remove_agent(&self, id: &str) -> MoxidizeResult<()>;
 
-    /// Get scenario configuration state
-    fn hash_state(&self) -> u64;
 
     /// Updates an agent task
     fn update_agent_task(&self, task : AgentTask);
@@ -31,6 +33,9 @@ pub trait ServerServices {
 
     /// Uploads an agent artifact
     fn upload_artifact(&self, name : &str, location : &str);
+
+    /// Records an artifact that was uploaded and stored at the given URL path.
+    fn record_artifact(&self, name: &str, url: &str);
 
     /// Uploads an agent log
     fn agent_log(&self, agent : String, file : String, log : String);
@@ -43,6 +48,9 @@ pub trait ServerServices {
 
     /// Queues a scenario for testing with all labs; returns the run_ids
     fn start_scenario_all_labs(&self, id : String) -> MoxidizeResult<Vec<String>>;
+
+    /// Start a run from a quick config: resolve scenario by ID or inline YAML, apply overrides, and start
+    fn quick_run(&self, config: QuickRunConfig) -> MoxidizeResult<String>;
 
     /// Stop a specific run by run_id
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()>;
@@ -62,8 +70,6 @@ pub trait ServerServices {
     /// Gets a testing scenario: scenario created based on a file
     fn get_testing_scenario(&self, id : &str) -> MoxidizeResult<TestScenario>;
 
-    /// Gets current testing scenario
-    fn current_scenario(&self) -> MoxidizeResult<TestScenario>;
 
     /// Gets a scenario from a file
     fn get_scenario(&self, id : &str) -> MoxidizeResult<TestScenario>;
@@ -80,8 +86,84 @@ pub trait ServerServices {
 
     fn agent_from_ip(&self, ip : &str) -> MoxidizeResult<ConnectAgent>;
 
-    fn generate_report(&self) -> MoxidizeResult<TestingReport>;
+    fn generate_report(&self, run_id: Option<&str>) -> MoxidizeResult<TestingReport>;
 
     /// Records software versions reported by a detector agent.
     fn report_agent_versions(&self, agent: &str, report: SoftwareVersionReport) -> MoxidizeResult<Vec<SoftwareVersion>>;
+
+    /// Returns the next pending build task for a builder agent (if any).
+    fn next_build_task_for_agent(&self, agent_id: &str) -> Option<BuildTask>;
+
+    /// Registers a build result produced by a builder agent.
+    fn register_build_result(&self, result: BuildResult);
+
+    /// Returns true if the given agent has the Builder role.
+    fn is_builder_agent(&self, agent_id: &str) -> bool;
+
+    /// Records that an agent is alive (called on any inbound message).
+    fn record_agent_heartbeat(&self, agent_id: &str);
+
+    /// Reload YAML scenario files from the `scenarios/` directory without restarting.
+    fn reload_file_scenarios(&self) -> MoxidizeResult<usize>;
+
+    /// Update the VM pool status for a VmSpawner agent based on its status report.
+    fn update_vm_pool(&self, spawner_id: &str, report: VmStatusReport);
+
+    /// Returns the next VM that needs deprovisioning, if any.
+    fn next_deprovision_for_spawner(&self, spawner_id: &str) -> Option<moxidize_core::api::agent::VmDeprovisionRequest>;
+
+    /// Returns true if the given agent is a VmSpawner.
+    fn is_vm_spawner(&self, agent_id: &str) -> bool;
+
+    /// Returns true if the agent currently has a task reserved (i.e. is executing).
+    fn agent_has_reserved_task(&self, agent_id: &str) -> bool;
+
+    /// Returns IDs of RunExecutor agents that are connected but have no reserved task.
+    fn get_idle_executor_agent_ids(&self) -> Vec<String>;
+
+    /// Returns full ConnectAgent info for all currently connected agents.
+    fn list_agent_info(&self) -> Vec<moxidize_core::api::agent::ConnectAgent>;
+
+    /// Returns a brief summary (task counts) for a specific run, or None if not found.
+    fn get_run_summary(&self, run_id: &str) -> Option<RunSummary>;
+
+    /// Returns per-task detail for all tasks in a run, or None if the run is not found.
+    fn get_run_tasks(&self, run_id: &str) -> Option<RunTasksResponse>;
+
+    /// Returns a snapshot of the current database state for read-only use (e.g. metrics).
+    fn db_snapshot(&self) -> crate::repository::memory::Database;
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RunSummary {
+    pub run_id: String,
+    pub scenario: String,
+    pub total_tasks: usize,
+    pub completed_tasks: usize,
+    pub pending_tasks: usize,
+    pub state: crate::repository::memory::RunState,
+}
+
+/// Per-task detail for `GET /_user/runs/{run_id}/tasks`.
+#[derive(Debug, serde::Serialize)]
+pub struct TaskDetail {
+    pub id: u32,
+    pub scene_id: u32,
+    pub scene_name: String,
+    /// `u32::MAX` when this is a before/after preparation task.
+    pub phase_index: u32,
+    pub action: String,
+    pub critical: bool,
+    pub is_preparation: bool,
+    /// "pending" | "dispatched" | "pass" | "fail"
+    pub state: String,
+    pub results: Vec<moxidize_core::api::TaskAgentResult>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RunTasksResponse {
+    pub run_id: String,
+    pub scenario: String,
+    pub run_state: crate::repository::memory::RunState,
+    pub tasks: Vec<TaskDetail>,
 }

@@ -1,0 +1,42 @@
+name: Minimal Smoke Test
+description: >
+  Smallest possible scenario: install, confirm the service is running, uninstall.
+  Use this as a starting point when setting up a new product in moxidize.
+
+parameters:
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+
+variables: {}
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions: []
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanTmpFolder
+
+scenes:
+  - name: Install, verify, uninstall
+    description: Basic smoke test — the application must install, run its service, and uninstall without errors
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall

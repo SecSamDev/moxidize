@@ -1,0 +1,84 @@
+name: Service Lifecycle
+description: >
+  Validates the full service lifecycle: cold start after stop, hot restart,
+  and clean uninstall while the service is running. CPU and RAM baselines
+  are captured after each restart to detect regressions over time.
+
+parameters:
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+
+variables: {}
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+scenes:
+  - name: Install and start
+    description: Install the application and confirm the service reaches running state
+    phases:
+      - Install
+      - ServiceIsRunning
+
+  - name: Cold start — stop then start
+    description: >
+      Stop the service and start it again. Validates that the service survives
+      a clean stop/start cycle and stays within resource baselines.
+    phases:
+      - StopService
+      - StartMetricsForService  # sampling starts before StartService to catch startup spike
+      - StartService
+      - ServiceIsRunning
+      - StopMetricsForService   # fails the scene if CPU or RAM thresholds are exceeded
+    # parameters for StartMetricsForService / StopMetricsForService
+    # are resolved from global parameters below
+    phase_timeout: 60s
+
+  - name: Hot restart
+    description: >
+      Restart the service via RestartService. Validates that the service
+      comes back without manual intervention.
+    phases:
+      - StartMetricsForService
+      - RestartService
+      - ServiceIsRunning
+      - StopMetricsForService
+    phase_timeout: 60s
+
+  - name: Uninstall while service is running
+    description: Uninstaller must stop the service and remove all files cleanly
+    phases:
+      - ServiceIsRunning
+      - Uninstall

@@ -11,6 +11,7 @@ pub(crate) mod sys_info;
 pub(crate) mod db;
 pub(crate) mod api;
 pub(crate) mod auth;
+pub(crate) mod hypervisor;
 
 fn main() {
     set_home();

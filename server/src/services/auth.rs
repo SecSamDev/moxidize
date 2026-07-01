@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -21,18 +22,54 @@ pub trait TokenStore: Send + Sync {
 
     /// Get metadata for a token without checking expiration
     async fn get_metadata(&self, token_str: &str) -> Result<TokenMetadata, AuthError>;
+
+    /// Persist durable tokens (ApiKey) to disk. No-op for stores without a backing file.
+    async fn save(&self) {}
 }
 
 /// Simple in-memory token store using HashMap
 pub struct InMemoryTokenStore {
     tokens: Arc<RwLock<HashMap<String, TokenMetadata>>>,
+    persist_path: Option<PathBuf>,
 }
 
 impl InMemoryTokenStore {
-    /// Create a new empty token store
+    /// Create a new empty token store with no backing file.
     pub fn new() -> Self {
         Self {
             tokens: Arc::new(RwLock::new(HashMap::new())),
+            persist_path: None,
+        }
+    }
+
+    /// Create a store that loads existing API keys from `path` on startup and
+    /// saves them back on `save()`. Other token types (Agent, Session) are
+    /// ephemeral and are intentionally not persisted.
+    pub fn with_persist_path(path: PathBuf) -> Self {
+        let mut initial: HashMap<String, TokenMetadata> = HashMap::new();
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => match serde_json::from_str::<HashMap<String, TokenMetadata>>(&content) {
+                    Ok(loaded) => {
+                        let now = now_unix_secs();
+                        let count_before = loaded.len();
+                        for (k, v) in loaded {
+                            if v.token_type == TokenType::ApiKey {
+                                if v.expires_at.map_or(true, |exp| exp > now) {
+                                    initial.insert(k, v);
+                                }
+                            }
+                        }
+                        log::info!("Loaded {}/{} API key token(s) from {}", initial.len(), count_before, path.display());
+                    }
+                    Err(e) => log::warn!("Cannot parse token store at {}: {}", path.display(), e),
+                },
+                Err(e) => log::warn!("Cannot read token store at {}: {}", path.display(), e),
+            }
+        }
+        Self {
+            tokens: Arc::new(RwLock::new(initial)),
+            persist_path: Some(path),
         }
     }
 
@@ -40,6 +77,7 @@ impl InMemoryTokenStore {
     pub fn with_tokens(tokens: HashMap<String, TokenMetadata>) -> Self {
         Self {
             tokens: Arc::new(RwLock::new(tokens)),
+            persist_path: None,
         }
     }
 
@@ -52,6 +90,13 @@ impl InMemoryTokenStore {
     pub async fn token_count(&self) -> usize {
         self.tokens.read().await.len()
     }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl Default for InMemoryTokenStore {
@@ -110,6 +155,32 @@ impl TokenStore for InMemoryTokenStore {
             .get(token_str)
             .cloned()
             .ok_or(AuthError::TokenNotFound)
+    }
+
+    async fn save(&self) {
+        let Some(path) = &self.persist_path else { return; };
+        let now = now_unix_secs();
+        let snapshot: HashMap<String, TokenMetadata> = self
+            .tokens
+            .read()
+            .await
+            .iter()
+            .filter(|(_, meta)| {
+                meta.token_type == TokenType::ApiKey
+                    && meta.expires_at.map_or(true, |exp| exp > now)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match serde_json::to_string(&snapshot) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(path, json) {
+                    log::error!("Cannot save token store to {}: {}", path.display(), e);
+                } else {
+                    log::info!("Saved {} API key token(s) to {}", snapshot.len(), path.display());
+                }
+            }
+            Err(e) => log::error!("Cannot serialize token store: {}", e),
+        }
     }
 }
 

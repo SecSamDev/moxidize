@@ -7,8 +7,12 @@ use crate::{action::{CustomAction, TestActionType}, api::agent::{AgentRole, Arch
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneExecutionStrategy {
+    /// Run the task on every matching agent in parallel (one task copy per agent).
     Broadcast,
+    /// Run on agents one at a time in sorted-agent-ID order. Each agent's task is only
+    /// dispatched after all earlier agents' tasks for the same phase have a result.
     Iterate,
+    /// Run on exactly one matching agent (first to claim the binding key).
     #[default]
     Singleton,
 }
@@ -97,18 +101,72 @@ where
     }
 }
 
+/// A single phase in a scene — either a bare action or an extended form with flags.
+///
+/// YAML forms (both are valid):
+/// ```yaml
+/// phases:
+///   - Install                         # simple: not critical
+///   - action: Install
+///     critical: true                  # extended: abort run on failure
+/// ```
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TestPhase {
+    /// Bare action type — inherits `critical: false`.
+    Simple(TestActionType),
+    /// Action with explicit flags.
+    Extended {
+        action: TestActionType,
+        #[serde(default)]
+        critical: bool,
+    },
+}
+
+impl TestPhase {
+    pub fn action(&self) -> &TestActionType {
+        match self {
+            Self::Simple(a) => a,
+            Self::Extended { action, .. } => action,
+        }
+    }
+
+    pub fn is_critical(&self) -> bool {
+        match self {
+            Self::Simple(_) => false,
+            Self::Extended { critical, .. } => *critical,
+        }
+    }
+}
+
+impl From<TestActionType> for TestPhase {
+    fn from(action: TestActionType) -> Self {
+        TestPhase::Simple(action)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestScene {
     pub name : String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description : String,
-    pub phases : Vec<TestActionType>,
+    pub phases : Vec<TestPhase>,
     #[serde(default)]
     pub execution : SceneExecutionRequirements,
     #[serde(default = "default_timeout", deserialize_with = "deserialize_null_default")]
     pub timeout : Duration,
     #[serde(default = "default_timeout", deserialize_with = "deserialize_duration", serialize_with = "serialize_duration")]
     pub phase_timeout : Duration
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmRequirements {
+    /// VM template ID to provision (must match a template known to the VmSpawner)
+    pub template: String,
+    #[serde(default)]
+    pub min_ram_gb: u32,
+    #[serde(default)]
+    pub min_cpu_cores: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -119,6 +177,24 @@ pub struct SceneExecutionRequirements {
     pub requires_fresh_machine: bool,
     #[serde(default)]
     pub targets: Option<SceneMachineTargets>,
+    /// When set, the server requests a VM from a VmSpawner before dispatching tasks
+    #[serde(default)]
+    pub vm_requirements: Option<VmRequirements>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BuildConfig {
+    /// Unique name used to identify and depend on this build artifact
+    pub name: String,
+    /// URL or path of the source archive
+    pub source: String,
+    /// Shell command passed to the builder agent
+    pub build_command: String,
+    /// Filename of the artifact produced by the build
+    pub output_artifact: String,
+    /// Builder agents are selected by matching these tags
+    #[serde(default)]
+    pub builder_tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -150,6 +226,9 @@ pub struct TestScenario {
     /// Optional laboratory configurations for parameterized testing environments.
     #[serde(default)]
     pub laboratories: Vec<LaboratoryConfig>,
+    /// Build jobs that must complete before Download/Install tasks are unblocked.
+    #[serde(default)]
+    pub builds: Vec<BuildConfig>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -255,8 +334,18 @@ impl TestScenario {
 
     pub fn merge_variables_with_lab(&self, lab: Option<&LaboratoryConfig>) -> ScenarioVariables {
         match lab {
-            Some(l) => self.variables.merge_with(&l.variables),
             None => self.variables.clone(),
+            Some(l) => {
+                let mut merged = self.variables.merge_with(&l.variables);
+                // Inject lab.files entries as global variables so ${key} resolves to the lab-specific file path.
+                for (key, path) in &l.files {
+                    if merged.global.contains_key(key) {
+                        log::warn!("Lab file key '{}' overwrites an existing scenario variable", key);
+                    }
+                    merged.global.insert(key, crate::parameters::TestParameter::Text(path.clone()));
+                }
+                merged
+            }
         }
     }
 
@@ -264,12 +353,28 @@ impl TestScenario {
         let targets = scene.execution.targets.as_ref()?;
 
         match targets {
-            SceneMachineTargets::Profile(name) => self.machine_profiles.get(name).cloned(),
+            SceneMachineTargets::Profile(name) => {
+                let result = self.machine_profiles.get(name).cloned();
+                if result.is_none() {
+                    log::warn!(
+                        "Scenario '{}': scene '{}' references unknown machine_profile '{}' — task will target any available agent",
+                        self.name, scene.name, name
+                    );
+                }
+                result
+            }
             SceneMachineTargets::Override(overrides) => {
                 let mut resolved = if overrides.profile.is_empty() {
                     SceneMachineTargetSpec::default()
                 } else {
-                    self.machine_profiles.get(&overrides.profile).cloned()?
+                    let result = self.machine_profiles.get(&overrides.profile).cloned();
+                    if result.is_none() {
+                        log::warn!(
+                            "Scenario '{}': scene '{}' references unknown machine_profile '{}' in override — task will target any available agent",
+                            self.name, scene.name, overrides.profile
+                        );
+                    }
+                    result?
                 };
 
                 if let Some(strategy) = &overrides.strategy {
@@ -297,6 +402,176 @@ mod tst {
         let file_content = std::fs::read_to_string("./src/basic_scenario.yaml").unwrap();
         let basic_scene : TestScenario = serde_yaml::from_str(&file_content).unwrap();
         assert_eq!(Duration::from_secs(10), basic_scene.scene_preparation.phase_timeout);
+    }
+
+    #[test]
+    pub fn should_parse_all_scenario_templates() {
+        // Verify every .yaml file in the top-level scenarios/ directory parses without error.
+        let scenarios_dir = std::path::Path::new("../scenarios");
+        let entries = std::fs::read_dir(scenarios_dir)
+            .expect("scenarios/ directory not found — run tests from the workspace root or common/ crate");
+        let mut parsed = 0;
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("Could not read {}: {}", path.display(), e));
+            serde_yaml::from_str::<TestScenario>(&content)
+                .unwrap_or_else(|e| panic!("Parse error in {}: {}", path.display(), e));
+            parsed += 1;
+        }
+        assert!(parsed > 0, "No .yaml files found in scenarios/ — check the path");
+    }
+
+    #[test]
+    pub fn should_parse_laboratories_section() {
+        let scenario: TestScenario = serde_yaml::from_str(
+            r#"
+name: labs-test
+description: test
+variables: {}
+parameters: {}
+actions: []
+files: []
+scene_preparation: {}
+scenes: []
+laboratories:
+  - id: staging
+    description: Staging lab
+    files:
+      installer: "app-staging.exe"
+    agents:
+      - role: RunExecutor
+        os: Windows
+        required: true
+"#,
+        )
+        .unwrap();
+        assert_eq!(scenario.laboratories.len(), 1);
+        let lab = &scenario.laboratories[0];
+        assert_eq!(lab.id, "staging");
+        assert_eq!(lab.files.get("installer").unwrap(), "app-staging.exe");
+        assert_eq!(lab.agents.len(), 1);
+        assert!(lab.agents[0].required);
+    }
+
+    #[test]
+    pub fn should_merge_lab_overrides_with_precedence() {
+        use crate::parameters::TestParameter;
+        let scenario: TestScenario = serde_yaml::from_str(
+            r#"
+name: merge-test
+description: test
+variables:
+  global_var: "base"
+parameters:
+  version: "1.0"
+actions: []
+files: []
+scene_preparation: {}
+scenes: []
+laboratories:
+  - id: lab1
+    overrides:
+      version: "2.0"
+    variables:
+      global_var: "overridden"
+    files:
+      installer: "app-lab.exe"
+"#,
+        )
+        .unwrap();
+        let lab = scenario.get_laboratory("lab1").unwrap();
+        let merged_params = scenario.merge_parameters_with_lab(Some(lab));
+        let merged_vars = scenario.merge_variables_with_lab(Some(lab));
+
+        let version: &str = merged_params.global.get("version").unwrap().try_into().unwrap();
+        assert_eq!(version, "2.0");
+
+        let global_var: &str = merged_vars.global.get("global_var").unwrap().try_into().unwrap();
+        assert_eq!(global_var, "overridden");
+
+        // Lab files are injected as global variables
+        let installer: &str = merged_vars.global.get("installer").unwrap().try_into().unwrap();
+        assert_eq!(installer, "app-lab.exe");
+
+        // No-lab path is unchanged
+        let base_params = scenario.merge_parameters_with_lab(None);
+        let base_version: &str = base_params.global.get("version").unwrap().try_into().unwrap();
+        assert_eq!(base_version, "1.0");
+        drop(TestParameter::Null); // suppress unused import warning
+    }
+
+    #[test]
+    pub fn effective_strategy_returns_singleton_when_execution_once() {
+        let spec = SceneMachineTargetSpec {
+            strategy: SceneExecutionStrategy::Broadcast,
+            execution_once: true,
+            environments: Vec::new(),
+        };
+        assert_eq!(spec.effective_strategy(), SceneExecutionStrategy::Singleton);
+    }
+
+    #[test]
+    pub fn effective_strategy_returns_declared_when_not_execution_once() {
+        let spec = SceneMachineTargetSpec {
+            strategy: SceneExecutionStrategy::Iterate,
+            execution_once: false,
+            environments: Vec::new(),
+        };
+        assert_eq!(spec.effective_strategy(), SceneExecutionStrategy::Iterate);
+    }
+
+    #[test]
+    pub fn common_required_os_some_when_all_same() {
+        use crate::api::agent::Os;
+        let spec = SceneMachineTargetSpec {
+            strategy: Default::default(),
+            execution_once: false,
+            environments: vec![
+                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
+                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
+            ],
+        };
+        assert_eq!(spec.common_required_os(), Some(Os::Windows));
+    }
+
+    #[test]
+    pub fn common_required_os_none_when_mixed() {
+        use crate::api::agent::Os;
+        let spec = SceneMachineTargetSpec {
+            strategy: Default::default(),
+            execution_once: false,
+            environments: vec![
+                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
+                SceneMachineEnvironment { os: Some(Os::Linux), ..Default::default() },
+            ],
+        };
+        assert!(spec.common_required_os().is_none());
+    }
+
+    #[test]
+    pub fn resolve_scene_machine_targets_unknown_profile_returns_none() {
+        let scenario: TestScenario = serde_yaml::from_str(
+            r#"
+name: Unknown
+description: test
+variables: {}
+parameters: {}
+actions: []
+files: []
+scene_preparation: {}
+scenes:
+  - name: s1
+    execution:
+      targets: no_such_profile
+    phases: []
+"#,
+        )
+        .unwrap();
+        assert!(scenario.resolve_scene_machine_targets(&scenario.scenes[0]).is_none());
     }
 
     #[test]

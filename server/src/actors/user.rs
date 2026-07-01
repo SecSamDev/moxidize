@@ -1,8 +1,8 @@
 use actix::{Actor, Addr, AsyncContext, Handler, StreamHandler};
 use actix_web_actors::ws;
-use moxidize_core::api::user_actions::{CreateScenario, StartScenario, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{CreateScenario, QuickRunConfig, StartScenario, UserAction, UserActionResponse};
 
-use crate::{domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog, ConnectAppLog, ConnectAppLogById, ConnectLog, ConnectLogByAgent, DisconnectLog}, state::ServerState};
+use crate::{domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog, ConnectAppLog, ConnectAppLogById, ConnectLog, ConnectLogByAgent, DisconnectAppLog, DisconnectLog}, state::ServerState};
 
 use super::logs::LogServer;
 pub struct UserConnection {
@@ -30,8 +30,10 @@ impl Handler<AgentLog> for UserConnection {
 
     fn handle(&mut self, msg: AgentLog, ctx: &mut Self::Context) -> Self::Result {
         let res = UserActionResponse::Logs(msg.0);
-        let bin = serde_json::to_vec(&res).unwrap();
-        ctx.binary(bin);
+        match serde_json::to_vec(&res) {
+            Ok(bin) => ctx.binary(bin),
+            Err(e) => log::warn!("Failed to serialize AgentLog response: {e}"),
+        }
     }
 }
 impl Handler<AgentAppLog> for UserConnection {
@@ -39,8 +41,10 @@ impl Handler<AgentAppLog> for UserConnection {
 
     fn handle(&mut self, msg: AgentAppLog, ctx: &mut Self::Context) -> Self::Result {
         let res = UserActionResponse::AppLogs(msg.0);
-        let bin = serde_json::to_vec(&res).unwrap();
-        ctx.binary(bin);
+        match serde_json::to_vec(&res) {
+            Ok(bin) => ctx.binary(bin),
+            Err(e) => log::warn!("Failed to serialize AgentAppLog response: {e}"),
+        }
     }
 }
 
@@ -49,8 +53,10 @@ impl Handler<AgentCompletionUpdate> for UserConnection {
 
     fn handle(&mut self, msg: AgentCompletionUpdate, ctx: &mut Self::Context) -> Self::Result {
         let res = UserActionResponse::AgentCompletion((msg.completed, msg.total));
-        let bin = serde_json::to_vec(&res).unwrap();
-        ctx.binary(bin);
+        match serde_json::to_vec(&res) {
+            Ok(bin) => ctx.binary(bin),
+            Err(e) => log::warn!("Failed to serialize AgentCompletion response: {e}"),
+        }
     }
 }
 
@@ -115,10 +121,24 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
                 });
                 return
             },
-            UserAction::Report => generate_report(&self.state),
+            UserAction::StopAgentLogs => {
+                self.addr.do_send(DisconnectLog { id: self.id.clone() });
+                return
+            },
+            UserAction::StopAppLogs => {
+                self.addr.do_send(DisconnectAppLog { id: self.id.clone() });
+                return
+            },
+            UserAction::NoLogs => {
+                self.addr.do_send(DisconnectLog { id: self.id.clone() });
+                self.addr.do_send(DisconnectAppLog { id: self.id.clone() });
+                return
+            },
+            UserAction::Report(run_id) => generate_report(run_id, &self.state),
             UserAction::BackupDB(v) => backup_db(v, &self.state),
             UserAction::StartScenario(v) => start_scenario(v, &self.state),
             UserAction::StartScenarioAllLabs(v) => start_scenario_all_labs(v, &self.state),
+            UserAction::QuickRun(cfg) => quick_run(cfg, &self.state),
             UserAction::StopScenario => stop_scenario(&self.state),
             UserAction::StopRun(run_id) => stop_run(run_id, &self.state),
             UserAction::ListRuns => list_runs(&self.state),
@@ -127,11 +147,14 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             UserAction::EnumerateAgents => list_agents(&self.state),
             UserAction::RemoveAgent(agent_id) => remove_agent(agent_id, &self.state),
             UserAction::CreateScenario(v) => create_scenario(v, &self.state),
+            UserAction::ReloadScenarios => reload_scenarios(&self.state),
             _ => return
         };
         if let Some(res) = res {
-            let bin = serde_json::to_vec(&res).unwrap();
-            ctx.binary(bin);
+            match serde_json::to_vec(&res) {
+                Ok(bin) => ctx.binary(bin),
+                Err(e) => log::warn!("Failed to serialize user action response: {e}"),
+            }
         }
     }
 }
@@ -165,6 +188,10 @@ fn start_scenario_all_labs(scenario : String, state : &ServerState) -> Option<Us
     let res = state.services.start_scenario_all_labs(scenario);
     Some(UserActionResponse::StartScenarioAllLabs(res))
 }
+fn quick_run(config: QuickRunConfig, state: &ServerState) -> Option<UserActionResponse> {
+    let res = state.services.quick_run(config);
+    Some(UserActionResponse::QuickRunStarted(res))
+}
 fn list_scenarios(state : &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_scenarios();
     Some(UserActionResponse::EnumerateScenarios(scenarios))
@@ -173,13 +200,30 @@ fn list_testing_scenarios(state : &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_testing_scenarios();
     Some(UserActionResponse::EnumerateTestingScenarios(scenarios))
 }
-fn generate_report(state : &ServerState) -> Option<UserActionResponse> {
-    let rprt = state.services.generate_report().ok()?;
+fn generate_report(run_id: Option<String>, state: &ServerState) -> Option<UserActionResponse> {
+    let rprt = state.services.generate_report(run_id.as_deref()).ok()?;
     Some(UserActionResponse::Report(rprt))
 }
 
-fn process_user_message(msg : &[u8]) -> Option<UserAction> {
-    Some(serde_json::from_slice(msg).ok()?)
+fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {
+    match state.services.reload_file_scenarios() {
+        Ok(count) => Some(UserActionResponse::EnumerateScenarios(
+            state.services.list_scenarios()
+                .into_iter()
+                .take(count)
+                .collect()
+        )),
+        Err(e) => {
+            log::warn!("reload_scenarios failed: {}", e);
+            None
+        }
+    }
+}
+
+fn process_user_message(msg: &[u8]) -> Option<UserAction> {
+    serde_json::from_slice(msg).map_err(|e| {
+        log::warn!("Failed to parse user message ({} bytes): {e}", msg.len());
+    }).ok()
 }
 fn list_agents(state : &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_agents();

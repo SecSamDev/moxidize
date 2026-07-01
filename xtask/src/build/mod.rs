@@ -5,7 +5,7 @@ use crate::params::BuildParameters;
 #[cfg(target_os="linux")]
 pub mod linux;
 #[cfg(target_os="linux")]
-use linux::{build_full as build_full_os, build_agent as build_agent_os};
+use linux::{build_full as build_full_os, build_agent as build_agent_os, build_server as build_server_os, build_installer as build_installer_os, build_user as build_user_os};
 
 #[cfg(target_os="windows")]
 pub mod win;
@@ -48,7 +48,7 @@ pub fn cargo_target(params : &BuildParameters) -> &'static str {
     match params.target_os {
         crate::params::TargetOs::Windows => cargo_target_win(params),
         crate::params::TargetOs::Linux => cargo_target_linux(params),
-        crate::params::TargetOs::MacOS => todo!(),
+        crate::params::TargetOs::MacOS => cargo_target_macos(params),
     }
 }
 
@@ -56,7 +56,7 @@ pub fn rust_toolchain(params : &BuildParameters) -> &'static str {
     match params.target_os {
         crate::params::TargetOs::Windows => rust_toolchain_win(params),
         crate::params::TargetOs::Linux => rust_toolchain_linux(params),
-        crate::params::TargetOs::MacOS => todo!(),
+        crate::params::TargetOs::MacOS => rust_toolchain_macos(params),
     }
 }
 
@@ -64,7 +64,7 @@ pub fn cargo_target_win(params : &BuildParameters) -> &'static str {
     match params.architecture {
         crate::params::Architecture::X64 => "x86_64-pc-windows-msvc",
         crate::params::Architecture::X86 => "i686-pc-windows-msvc",
-        crate::params::Architecture::ARM64 => todo!(),
+        crate::params::Architecture::ARM64 => "aarch64-pc-windows-msvc",
     }
 }
 
@@ -72,7 +72,7 @@ pub fn cargo_target_linux(params : &BuildParameters) -> &'static str {
     match params.architecture {
         crate::params::Architecture::X64 => "x86_64-unknown-linux-gnu",
         crate::params::Architecture::X86 => "i686-unknown-linux-gnu",
-        crate::params::Architecture::ARM64 => "arm64-unknown-linux-gnu",
+        crate::params::Architecture::ARM64 => "aarch64-unknown-linux-gnu",
     }
 }
 
@@ -80,7 +80,7 @@ pub fn rust_toolchain_linux(params : &BuildParameters) -> &'static str {
     match params.architecture {
         crate::params::Architecture::X64 => "stable-x86_64-unknown-linux-gnu",
         crate::params::Architecture::X86 => "stable-i686-unknown-linux-gnu",
-        crate::params::Architecture::ARM64 => "stable-arm64-unknown-linux-gnu",
+        crate::params::Architecture::ARM64 => "stable-aarch64-unknown-linux-gnu",
     }
 }
 
@@ -88,7 +88,23 @@ pub fn rust_toolchain_win(params : &BuildParameters) -> &'static str {
     match params.architecture {
         crate::params::Architecture::X64 => "stable-x86_64-pc-windows-msvc",
         crate::params::Architecture::X86 => "stable-i686-pc-windows-msvc",
-        crate::params::Architecture::ARM64 => todo!(),
+        crate::params::Architecture::ARM64 => "stable-aarch64-pc-windows-msvc",
+    }
+}
+
+pub fn cargo_target_macos(params : &BuildParameters) -> &'static str {
+    match params.architecture {
+        crate::params::Architecture::X64 => "x86_64-apple-darwin",
+        crate::params::Architecture::ARM64 => "aarch64-apple-darwin",
+        crate::params::Architecture::X86 => panic!("macOS X86 is not supported"),
+    }
+}
+
+pub fn rust_toolchain_macos(params : &BuildParameters) -> &'static str {
+    match params.architecture {
+        crate::params::Architecture::X64 => "stable-x86_64-apple-darwin",
+        crate::params::Architecture::ARM64 => "stable-aarch64-apple-darwin",
+        crate::params::Architecture::X86 => panic!("macOS X86 is not supported"),
     }
 }
 
@@ -98,7 +114,7 @@ pub fn build_rustflags(params : &BuildParameters) -> String {
         "target-feature=+crt-static",
         "-Ctarget-feature=+crt-static",
     ].iter().map(|v| v.to_string()).collect();
-    if params.no_service {
+    if params.no_service && params.target_os == crate::params::TargetOs::Windows {
         rustflags.push("-C".into());
         rustflags.push("link-args=-mwindows".into());
     }

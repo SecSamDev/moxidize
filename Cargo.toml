@@ -15,7 +15,9 @@ edition = "2021"
 repository = "https://github.com/SecSamDev/moxidize.git"
 
 [workspace.dependencies]
-anyhow = "*"
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+log = "0.4"
 serde = { version = "1", features = ["derive"]}
 serde_json = { version = "1" }
 serde_yaml = "0"

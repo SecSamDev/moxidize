@@ -41,7 +41,12 @@ pub fn serialize_duration<S>(v: &Duration, serializer: S) -> Result<S::Ok, S::Er
 where
     S: Serializer,
 {
-    serializer.serialize_str(&format!("{}s", v.as_secs()))
+    let millis = v.as_millis();
+    if millis % 1000 == 0 {
+        serializer.serialize_str(&format!("{}s", v.as_secs()))
+    } else {
+        serializer.serialize_str(&format!("{}ms", millis))
+    }
 }
 
 struct StrDurationVisitor;
@@ -60,20 +65,23 @@ impl<'de> Visitor<'de> for StrDurationVisitor {
     }
 }
 
-pub fn string_to_duration(v : &str) -> Option<Duration> {
+pub fn string_to_duration(v: &str) -> Option<Duration> {
     let v = v.trim();
+    if let Some(ms_str) = v.strip_suffix("ms") {
+        return ms_str.trim().parse::<u64>().ok().map(Duration::from_millis);
+    }
     if v.len() == 1 {
         let chr1 = v.chars().next()?;
         if !chr1.is_numeric() {
-            return None
+            return None;
         }
-        return Some(Duration::from_secs(chr1.to_digit(10)? as u64))
+        return Some(Duration::from_secs(chr1.to_digit(10)? as u64));
     }
     let last_char = v.chars().rev().next()?;
     let (modifier, duration) = if last_char.is_numeric() {
         (1, v.parse::<u64>().unwrap_or(1))
-    }else{
-        (modifier_from_letter(last_char), (&v[0..v.len() - 1]).parse::<u64>().unwrap_or(1))
+    } else {
+        (modifier_from_letter(last_char), v[..v.len() - 1].parse::<u64>().unwrap_or(1))
     };
     Some(Duration::from_secs(duration * modifier))
 }
@@ -92,4 +100,13 @@ fn should_parse_duration() {
     assert_eq!(Duration::from_secs(30), string_to_duration("30").unwrap());
     assert_eq!(Duration::from_secs(60), string_to_duration("1m").unwrap());
     assert_eq!(Duration::from_secs(3600), string_to_duration("1h").unwrap());
+    // milliseconds suffix
+    assert_eq!(Duration::from_millis(500), string_to_duration("500ms").unwrap());
+    assert_eq!(Duration::from_millis(1000), string_to_duration("1000ms").unwrap());
+    // single-digit numeric char
+    assert_eq!(Duration::from_secs(5), string_to_duration("5").unwrap());
+    // unknown suffix defaults modifier to 1 (treated as seconds)
+    assert_eq!(Duration::from_secs(3), string_to_duration("3x").unwrap());
+    // empty string returns None
+    assert!(string_to_duration("").is_none());
 }

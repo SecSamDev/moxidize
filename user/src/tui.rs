@@ -5,7 +5,9 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
-use moxidize_core::api::user_actions::{CreateScenario, LogSubscription, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{
+    CreateScenario, LogSubscription, StartScenario, UserAction, UserActionResponse,
+};
 use ratatui::{
     prelude::*,
     widgets::{block::*, *},
@@ -27,21 +29,20 @@ const COMMAND_LIST: &[[&str; 2]] = &[
     ["Create scenario", "Creates a new testing scenario"],
     ["Start scenario", "Starts a testing scenario"],
     ["Stop scenario", "Stops a testing scenario"],
-    ["Edit scenario", "Edit parameters of scenario"],
     ["List scenarios", "List all file scenario"],
     ["List test scenarios", "List all testing scenarios"],
     ["Backup", "Saves the server state"],
     ["Report", "Generates a markdown report"],
-    ["Exit", "Exists the interface"],
+    ["Exit", "Exits the interface"],
 ];
 
 const ASCII_ART: &str = r#"
-   _____                  .__     .___.__                 
-  /     \    ____ ___  ___|__|  __| _/|__|________  ____  
- /  \ /  \  /  _ \\  \/  /|  | / __ | |  |\___   /_/ __ \ 
-/    Y    \(  <_> )>    < |  |/ /_/ | |  | /    / \  ___/ 
+   _____                  .__     .___.__
+  /     \    ____ ___  ___|__|  __| _/|__|________  ____
+ /  \ /  \  /  _ \\  \/  /|  | / __ | |  |\___   /_/ __ \
+/    Y    \(  <_> )>    < |  |/ /_/ | |  | /    / \  ___/
 \____|__  / \____//__/\_ \|__|\____ | |__|/_____ \ \___  >
-        \/              \/         \/           \/     \/ 
+        \/              \/         \/           \/     \/
 "#;
 
 #[derive(PartialEq, Eq, Default)]
@@ -79,6 +80,7 @@ struct UserApp {
     current_agent_completion: (u32, u32),
     current_agent: Option<String>,
     current_app: Option<String>,
+    show_help: bool,
 }
 
 enum CommandState {
@@ -129,6 +131,7 @@ impl UserApp {
             current_agent_completion: (0, 0),
             current_agent: None,
             current_app: None,
+            show_help: false,
         }
     }
 
@@ -141,6 +144,13 @@ impl UserApp {
     }
 
     fn render_frame(&self, frame: &mut Frame) {
+        // Outer layout: main content area + 1-line status bar at the bottom
+        let outer_layout = Layout::new(
+            Direction::Vertical,
+            [Constraint::Min(0), Constraint::Length(1)],
+        )
+        .split(frame.size());
+
         let mut pos = 0;
         let commands = COMMAND_LIST.iter().map(|v| {
             let mut row = Row::new(*v).white();
@@ -169,12 +179,19 @@ impl UserApp {
             .iter()
             .skip(self.agent_logs_i)
             .map(|v| Row::new(vec![v[0].as_str(), v[1].as_str()]).white());
-        let main_layout =
-            Layout::new(Direction::Horizontal, [Constraint::Percentage(30), Constraint::Percentage(70)])
-                .split(frame.size());
-        let left_pannel =
-            Layout::new(Direction::Vertical, [Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(main_layout[0]);
+
+        let main_layout = Layout::new(
+            Direction::Horizontal,
+            [Constraint::Percentage(30), Constraint::Percentage(70)],
+        )
+        .split(outer_layout[0]);
+
+        let left_panel = Layout::new(
+            Direction::Vertical,
+            [Constraint::Percentage(50), Constraint::Percentage(50)],
+        )
+        .split(main_layout[0]);
+
         frame.render_widget(
             if self.window == SelectedWindow::Commands {
                 Table::new(commands, [Constraint::Min(20), Constraint::Percentage(100)])
@@ -183,75 +200,126 @@ impl UserApp {
                 Table::new(commands, [Constraint::Min(20), Constraint::Percentage(100)])
                     .block(Block::bordered().style(border_style()))
             },
-            left_pannel[0],
+            left_panel[0],
         );
         frame.render_widget(
-            Table::new(output_rows, [Constraint::Percentage(100)]).block(Block::bordered().style(border_style())),
-            left_pannel[1],
+            Table::new(output_rows, [Constraint::Percentage(100)])
+                .block(Block::bordered().style(border_style())),
+            left_panel[1],
         );
-        let right_pannel =
-            Layout::new(Direction::Vertical, [Constraint::Min(7), Constraint::Percentage(100)])
-                .split(main_layout[1]);
-        let right_pannel_bottom =
-            Layout::new(Direction::Vertical, [Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(right_pannel[1]);
+
+        let right_panel = Layout::new(
+            Direction::Vertical,
+            [Constraint::Min(7), Constraint::Percentage(100)],
+        )
+        .split(main_layout[1]);
+
+        let right_panel_bottom = Layout::new(
+            Direction::Vertical,
+            [Constraint::Percentage(50), Constraint::Percentage(50)],
+        )
+        .split(right_panel[1]);
+
         frame.render_widget(
             Paragraph::new(ASCII_ART.trim())
                 .block(Block::default().set_style(border_style()).borders(Borders::ALL)),
-            right_pannel[0],
+            right_panel[0],
+        );
+
+        let agent_scroll = format!(
+            "{}/{} | \u{2195} {}/{}",
+            self.current_agent_completion.0,
+            self.current_agent_completion.1,
+            self.agent_logs_i,
+            self.agent_logs.len()
         );
         frame.render_widget(
             if self.window == SelectedWindow::AgentLogs {
                 Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .borders(Borders::ALL)
                         .title(format!(
                             " Agent Logs ({}) ",
                             self.current_agent.as_deref().unwrap_or("-")
                         ))
-                        .title_bottom(format!(
-                            "{}/{}",
-                            self.current_agent_completion.0, self.current_agent_completion.1
-                        ))
+                        .title_bottom(agent_scroll.as_str())
                         .blue(),
                 )
             } else {
                 Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .borders(Borders::ALL)
                         .title(format!(
                             " Agent Logs ({}) ",
                             self.current_agent.as_deref().unwrap_or("-")
                         ))
-                        .title_bottom(format!(
-                            "{}/{}",
-                            self.current_agent_completion.0, self.current_agent_completion.1
-                        )),
+                        .title_bottom(agent_scroll.as_str()),
                 )
             },
-            right_pannel_bottom[0],
+            right_panel_bottom[0],
         );
+
+        let app_scroll = format!("\u{2195} {}/{}", self.app_logs_i, self.app_logs.len());
         frame.render_widget(
             if self.window == SelectedWindow::AppLogs {
                 Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .borders(Borders::ALL)
-                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-")))
+                        .title(format!(
+                            " App Logs ({}) ",
+                            self.current_app.as_deref().unwrap_or("-")
+                        ))
+                        .title_bottom(app_scroll.as_str())
                         .blue(),
                 )
             } else {
                 Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .borders(Borders::ALL)
-                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-"))),
+                        .title(format!(
+                            " App Logs ({}) ",
+                            self.current_app.as_deref().unwrap_or("-")
+                        ))
+                        .title_bottom(app_scroll.as_str()),
                 )
             },
-            right_pannel_bottom[1],
+            right_panel_bottom[1],
         );
+
+        // Status bar: shows active subscriptions, completion progress, and help hint
+        let status = format!(
+            " Agent: {}  |  App: {}  |  Completion: {}/{}  |  ? for help ",
+            self.current_agent.as_deref().unwrap_or("none"),
+            self.current_app.as_deref().unwrap_or("none"),
+            self.current_agent_completion.0,
+            self.current_agent_completion.1,
+        );
+        frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
+            outer_layout[1],
+        );
+
+        // Help overlay — rendered last so it appears on top of everything
+        if self.show_help {
+            let area = centered_rect(54, 60, frame.size());
+            frame.render_widget(Clear, area);
+            let help_text = "  Key Bindings\n\n\
+                              q           Quit\n\
+                              ?           Toggle this help\n\
+                              \u{2191} / \u{2193}       Navigate commands / scroll logs\n\
+                              \u{2190} / \u{2192}       Switch panels\n\
+                              Enter       Execute command / confirm input\n\
+                              Esc         Cancel current input\n\
+                              Backspace   Delete character";
+            frame.render_widget(
+                Paragraph::new(help_text).block(
+                    Block::bordered()
+                        .title(" Help (press any key to close) ")
+                        .style(border_style()),
+                ),
+                area,
+            );
+        }
     }
 
     fn handle_events_commands(&mut self) -> io::Result<()> {
@@ -259,8 +327,18 @@ impl UserApp {
         if event::poll(std::time::Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == event::KeyEventKind::Press {
+                    // Any keypress dismisses the help overlay
+                    if self.show_help {
+                        self.show_help = false;
+                        return Ok(());
+                    }
                     if self.input {
-                        if key.code == KeyCode::Backspace {
+                        if key.code == KeyCode::Esc {
+                            self.input = false;
+                            self.input_text.clear();
+                            self.command_state = CommandState::None;
+                            self.show_text("[Cancelled]".into());
+                        } else if key.code == KeyCode::Backspace {
                             self.input_text.pop();
                         } else if key.code == KeyCode::Enter {
                             self.input = false;
@@ -270,6 +348,8 @@ impl UserApp {
                     } else if key.code == KeyCode::Char('q') {
                         self.exit = true;
                         return Ok(());
+                    } else if key.code == KeyCode::Char('?') {
+                        self.show_help = true;
                     } else if key.code == KeyCode::Up {
                         if self.position > 0 {
                             self.position -= 1;
@@ -438,14 +518,13 @@ impl UserApp {
         if completed {
             let mut cs = CommandState::None;
             std::mem::swap(&mut self.command_state, &mut cs);
+            self.input_text.clear();
             match cs {
                 CommandState::None => {}
                 CommandState::CreateScenario(ls) => {
                     self.create_sceanario(ls.id.unwrap(), ls.base_id.unwrap())
                 }
-                CommandState::StartScenario(ss) => {
-                    self.start_sceanario(ss.id.unwrap())
-                }
+                CommandState::StartScenario(ss) => self.start_sceanario(ss.id.unwrap()),
                 CommandState::Backup(v) => {
                     self.do_backup(v.name.unwrap());
                 }
@@ -465,52 +544,21 @@ impl UserApp {
             None => return,
         };
         match cmd {
-            "List Agents" => {
-                self.list_agents();
-            }
-            "All Agent logs" => {
-                self.start_all_agent_logs();
-            }
-            "Agent logs" => {
-                self.init_agent_logs();
-            }
-            "Stop agent logs" => {
-                self.stop_agent_logs();
-            }
-            "All App logs" => {
-                self.start_all_app_logs();
-            }
-            "App logs" => {
-                self.init_app_logs();
-            }
-            "Stop app logs" => {
-                self.stop_app_logs();
-            }
-            "Create scenario" => {
-                self.init_creating_scenario();
-            }
-            "Start scenario" => {
-                self.init_start_scenario();
-            }
-            "Stop scenario" => {
-                self.stop_sceanario();
-            }
-            "Edit scenario" => {}
-            "List scenarios" => {
-                self.list_scenarios();
-            }
-            "List test scenarios" => {
-                self.list_test_scenarios();
-            }
-            "Backup" => {
-                self.init_backup();
-            }
-            "Report" => {
-                self.report();
-            }
-            "Exit" => {
-                self.exit = true;
-            }
+            "List Agents" => self.list_agents(),
+            "All Agent logs" => self.start_all_agent_logs(),
+            "Agent logs" => self.init_agent_logs(),
+            "Stop agent logs" => self.stop_agent_logs(),
+            "All App logs" => self.start_all_app_logs(),
+            "App logs" => self.init_app_logs(),
+            "Stop app logs" => self.stop_app_logs(),
+            "Create scenario" => self.init_creating_scenario(),
+            "Start scenario" => self.init_start_scenario(),
+            "Stop scenario" => self.stop_sceanario(),
+            "List scenarios" => self.list_scenarios(),
+            "List test scenarios" => self.list_test_scenarios(),
+            "Backup" => self.init_backup(),
+            "Report" => self.report(),
+            "Exit" => self.exit = true,
             _ => {}
         }
     }
@@ -570,12 +618,10 @@ impl UserApp {
                 UserActionResponse::BackupDB(v) => {
                     self.show_text(format!("Server Backup status {}", result_to_string(v)));
                 }
-                UserActionResponse::StartScenario(v) => {
-                    match v {
-                        Ok(run_id) => self.show_text(format!("Start scenario OK (run_id={run_id})")),
-                        Err(e) => self.show_text(format!("Start scenario ERR: {e}")),
-                    }
-                }
+                UserActionResponse::StartScenario(v) => match v {
+                    Ok(run_id) => self.show_text(format!("Start scenario OK (run_id={run_id})")),
+                    Err(e) => self.show_text(format!("Start scenario ERR: {e}")),
+                },
                 UserActionResponse::StopScenario(v) => {
                     self.show_text(format!("Stop scenario {}", result_to_string(v)));
                 }
@@ -616,57 +662,70 @@ impl UserApp {
                     }
                     return;
                 }
+                UserActionResponse::StartScenarioAllLabs(v) => match v {
+                    Ok(run_ids) => {
+                        for id in &run_ids {
+                            self.show_text(format!("Started lab run: {}", id));
+                        }
+                    }
+                    Err(e) => self.show_text(format!("Start all labs ERR: {e}")),
+                },
+                UserActionResponse::QuickRunStarted(v) => match v {
+                    Ok(run_id) => self.show_text(format!("Quick run started (run_id={run_id})")),
+                    Err(e) => self.show_text(format!("Quick run ERR: {e}")),
+                },
                 UserActionResponse::None => return,
             };
         }
     }
 
+    /// Sends an action and shows an error in the output console on failure.
+    fn send(&mut self, action: &UserAction) {
+        if !send_action(&mut self.client, action) {
+            self.show_text("[ERROR] Failed to send command to server".into());
+        }
+    }
+
     fn start_all_agent_logs(&mut self) {
         self.current_agent = Some("*".into());
-        let _ = send_action(&mut self.client, &UserAction::AgentLogsAll);
+        self.send(&UserAction::AgentLogsAll);
     }
 
     fn start_agent_logs(&mut self, agent: String) {
         self.current_agent = Some(agent.clone());
-        let _ = send_action(
-            &mut self.client,
-            &UserAction::AgentLogs(LogSubscription { agent }),
-        );
+        self.send(&UserAction::AgentLogs(LogSubscription { agent }));
     }
 
     fn stop_agent_logs(&mut self) {
         self.current_agent = None;
-        let _ = send_action(&mut self.client, &UserAction::StopAgentLogs);
+        self.send(&UserAction::StopAgentLogs);
     }
 
     fn start_all_app_logs(&mut self) {
         self.current_app = Some("*".into());
-        let _ = send_action(&mut self.client, &UserAction::AppLogsAll);
+        self.send(&UserAction::AppLogsAll);
     }
 
     fn start_app_logs(&mut self, agent: String) {
         self.current_app = Some(agent.clone());
-        let _ = send_action(
-            &mut self.client,
-            &UserAction::AppLogs(LogSubscription { agent }),
-        );
+        self.send(&UserAction::AppLogs(LogSubscription { agent }));
     }
 
     fn stop_app_logs(&mut self) {
         self.current_app = None;
-        let _ = send_action(&mut self.client, &UserAction::StopAppLogs);
+        self.send(&UserAction::StopAppLogs);
     }
 
     fn list_scenarios(&mut self) {
-        let _ = send_action(&mut self.client, &UserAction::EnumerateScenarios);
+        self.send(&UserAction::EnumerateScenarios);
     }
 
     fn list_agents(&mut self) {
-        let _ = send_action(&mut self.client, &UserAction::EnumerateAgents);
+        self.send(&UserAction::EnumerateAgents);
     }
 
     fn list_test_scenarios(&mut self) {
-        let _ = send_action(&mut self.client, &UserAction::EnumerateTestingScenarios);
+        self.send(&UserAction::EnumerateTestingScenarios);
     }
 
     fn init_creating_scenario(&mut self) {
@@ -691,10 +750,7 @@ impl UserApp {
     }
 
     fn create_sceanario(&mut self, id: String, base_id: String) {
-        let _ = send_action(
-            &mut self.client,
-            &UserAction::CreateScenario(CreateScenario { base_id, id }),
-        );
+        self.send(&UserAction::CreateScenario(CreateScenario { base_id, id }));
     }
 
     fn init_start_scenario(&mut self) {
@@ -705,11 +761,11 @@ impl UserApp {
     }
 
     fn start_sceanario(&mut self, id: String) {
-        let _ = send_action(&mut self.client, &UserAction::StartScenario(id));
+        self.send(&UserAction::StartScenario(StartScenario { id, lab: None }));
     }
 
     fn stop_sceanario(&mut self) {
-        let _ = send_action(&mut self.client, &UserAction::StopScenario);
+        self.send(&UserAction::StopScenario);
     }
 
     fn init_backup(&mut self) {
@@ -720,16 +776,37 @@ impl UserApp {
     }
 
     fn do_backup(&mut self, name: String) {
-        let _ = send_action(&mut self.client, &UserAction::BackupDB(name));
+        self.send(&UserAction::BackupDB(name));
     }
 
     fn report(&mut self) {
-        let _ = send_action(&mut self.client, &UserAction::Report);
+        self.send(&UserAction::Report(None));
     }
 }
 
 fn border_style() -> Style {
     Style::new().light_cyan()
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::new(
+        Direction::Vertical,
+        [
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ],
+    )
+    .split(r);
+    Layout::new(
+        Direction::Horizontal,
+        [
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ],
+    )
+    .split(popup_layout[1])[1]
 }
 
 struct ConsoleIterator<'a, I>

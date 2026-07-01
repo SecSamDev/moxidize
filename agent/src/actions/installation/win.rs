@@ -1,67 +1,84 @@
-use std::path::{Path, PathBuf};
+use std::{path::Path, sync::mpsc::SyncSender};
 
 use moxidize_core::{action::install::{InstallParameters, InstallWithErrorParameters}, err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
 
-use crate::{api::download_file, common::create_file_path_in_workspace, state::AgentState};
+use crate::common::{create_file_path_in_workspace, StateEffect};
 
-pub fn execute_install(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+use super::shared;
+
+pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let log_location = create_file_path_in_workspace("install.log");
-    let file_location = download_file(&parameters.installer)?;
-    track_downloaded_file(state, &file_location);
-    track_downloaded_file(state, &log_location);
+    let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
     let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
     command.arg("/i").arg(&file_location).arg("/qn").arg("/l*v").arg(&log_location);
     for (param, value) in &parameters.parameters {
         command.arg(format!("{}={}", param, value));
     }
-    let status = command.status().unwrap().code().unwrap_or_default();
+    let status = command
+        .status()
+        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
+        .code()
+        .unwrap_or_default();
     ensure_msi_success(status)?;
-    state.record_installer(parameters.installer.clone());
+    let _ = effects_tx.send(StateEffect::RecordInstaller(parameters.installer.clone()));
     log::info!("Installed {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_uninstall(parameters: &TestParameters, state: &mut AgentState)-> MoxidizeResult<()> {
+pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let log_location = create_file_path_in_workspace("uninstall.log");
-    let file_location = download_file(&parameters.installer)?;
-    track_downloaded_file(state, &file_location);
-    track_downloaded_file(state, &log_location);
+    let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
     uninstall_installer_at_path(&file_location, &log_location, true)?;
     log::info!("Uninstalled {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_install_with_error(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()>{
+pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
     let parameters: InstallWithErrorParameters = parameters.try_into()?;
-    let log_location = create_file_path_in_workspace("uninstall.log");
-    let file_location = download_file(&parameters.installer)?;
-    track_downloaded_file(state, &file_location);
-    track_downloaded_file(state, &log_location);
+    let log_location = create_file_path_in_workspace("install_with_error.log");
+    let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
     let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
-    command.arg("/x").arg(&file_location).arg("/qn").arg("/l*v").arg(&log_location);
+    command.arg("/i").arg(&file_location).arg("/qn").arg("/l*v").arg(&log_location);
     for (param, value) in parameters.parameters {
         command.arg(format!("{}={}", param, value));
     }
-    let install_status = command.status().unwrap().code().unwrap_or_default();
-    assert_eq!(parameters.error, install_status);
+    let install_status = command
+        .status()
+        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
+        .code()
+        .unwrap_or_default();
+    if install_status != parameters.error {
+        return Err(MoxidizeError::Other(format!(
+            "Expected install error code {} but got {} ({})",
+            parameters.error,
+            install_status,
+            parse_msi_result(install_status)
+        )));
+    }
+    log::info!("InstallWithError '{}' produced expected exit code {}", parameters.installer, install_status);
     Ok(())
 }
 
 pub fn cleanup_tracked_installer(installer: &str) -> MoxidizeResult<()> {
-    let log_location = create_file_path_in_workspace("phase_cleanup_uninstall.log");
-    let file_location = download_file(installer)?;
+    let (file_location, log_location) = shared::download_for_cleanup(installer)?;
     let result = uninstall_installer_at_path(&file_location, &log_location, false);
-    let _ = std::fs::remove_file(&file_location);
-    let _ = std::fs::remove_file(&log_location);
+    shared::remove_cleanup_files(&file_location, &log_location);
     result
 }
 
 fn uninstall_installer_at_path(installer_path: &Path, log_location: &Path, fail_on_missing: bool) -> MoxidizeResult<()> {
     let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
     command.arg("/x").arg(installer_path).arg("/qn").arg("/l*v").arg(log_location);
-    let status = command.status().unwrap().code().unwrap_or_default();
+    let status = command
+        .status()
+        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
+        .code()
+        .unwrap_or_default();
     ensure_uninstall_status(status, fail_on_missing)
 }
 
@@ -80,10 +97,6 @@ fn ensure_uninstall_status(status: i32, fail_on_missing: bool) -> MoxidizeResult
     }
 }
 
-fn track_downloaded_file(state: &mut AgentState, path: &Path) {
-    state.record_managed_file(PathBuf::from(path));
-}
-
 pub fn parse_msi_result(status: i32) -> &'static str {
     match status {
         0 => "The action completed successfully.",
@@ -93,7 +106,7 @@ pub fn parse_msi_result(status: i32) -> &'static str {
         4 => "The system cannot open the file",
         5 => "Access denied",
         6 => "The handle is invalid",
-        7 => "The storage control blocks were destoryed",
+        7 => "The storage control blocks were destroyed",
         8 => "Not enough storage is available to process this command.",
         9 => "The storage control block address is invalid.",
         10 => "The environment is incorrect.",

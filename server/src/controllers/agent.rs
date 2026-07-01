@@ -3,14 +3,18 @@ use actix_web::{
     HttpRequest, HttpResponse, Responder,
 };
 use actix_web_actors::ws;
-use moxidize_core::api::agent::{AgentCapabilities, AgentRole, ConnectAgent, VmTemplate};
+use moxidize_core::api::agent::{AgentCapabilities, AgentRole, ConnectAgent, VmTemplate, PROTOCOL_VERSION};
 use moxidize_core::api::auth::AuthError;
 
 use crate::{actors, state::ServerState};
 
 pub fn agent_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_agent/connect").route(web::get().to(connect_agent)))
-        .service(web::resource("/_agent/file/{filename}").route(web::get().to(download_file)));
+        .service(
+            web::resource("/_agent/file/{filename}")
+                .route(web::get().to(download_file))
+                .route(web::post().to(upload_file)),
+        );
 }
 
 async fn connect_agent(
@@ -27,6 +31,17 @@ async fn connect_agent(
         Ok(_) => {}
     }
     
+    // Check protocol version; warn rather than reject so rolling upgrades work.
+    let agent_proto = req.headers()
+        .get("Moxidize-Protocol-Version")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u8>().ok());
+    match agent_proto {
+        None => log::warn!("Agent connected without Moxidize-Protocol-Version header (expected {PROTOCOL_VERSION})"),
+        Some(v) if v != PROTOCOL_VERSION => log::warn!("Agent protocol version mismatch: agent={v}, server={PROTOCOL_VERSION}"),
+        _ => {}
+    }
+
     let info = match agent_info(&req) {
         Some(v) => v,
         None => return HttpResponse::Forbidden().finish()
@@ -35,6 +50,7 @@ async fn connect_agent(
     let id = info.id.clone();
     state.services.register_new_agent(info);
     ws::start(actors::agent::AgentConnection::new(id, state.as_ref().clone()), &req, stream)
+        .unwrap_or_else(|_| HttpResponse::InternalServerError().finish())
 }
 
 /// Validate the agent's authentication token
@@ -87,22 +103,23 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
         .map(AgentRole::from)
         .unwrap_or_default();
 
-    // Convert stored role to AgentRole for comparison
-    let token_role = metadata.role;
-    let token_agent_role: AgentRole = match token_role {
-        moxidize_core::api::auth::PrincipalRole::Tester => AgentRole::RunExecutor,
-        moxidize_core::api::auth::PrincipalRole::VmSpawner => AgentRole::VmSpawner,
-        moxidize_core::api::auth::PrincipalRole::VersionDetector => AgentRole::VersionDetector,
-        moxidize_core::api::auth::PrincipalRole::Admin => AgentRole::RunExecutor, // Admin maps to RunExecutor for agents
-    };
-
-    if token_agent_role != role_header {
-        return Err(AuthError::PermissionDenied {
-            reason: format!(
-                "Agent role mismatch: token has {:?}, header has {:?}",
-                token_agent_role, role_header
-            ),
-        });
+    // Admin tokens may connect as any role; all others must match exactly
+    if metadata.role != moxidize_core::api::auth::PrincipalRole::Admin {
+        let token_agent_role: AgentRole = match metadata.role {
+            moxidize_core::api::auth::PrincipalRole::Tester => AgentRole::RunExecutor,
+            moxidize_core::api::auth::PrincipalRole::VmSpawner => AgentRole::VmSpawner,
+            moxidize_core::api::auth::PrincipalRole::VersionDetector => AgentRole::VersionDetector,
+            moxidize_core::api::auth::PrincipalRole::Builder => AgentRole::Builder,
+            moxidize_core::api::auth::PrincipalRole::Admin => unreachable!(),
+        };
+        if token_agent_role != role_header {
+            return Err(AuthError::PermissionDenied {
+                reason: format!(
+                    "Agent role mismatch: token has {:?}, header has {:?}",
+                    token_agent_role, role_header
+                ),
+            });
+        }
     }
 
     Ok(())
@@ -130,6 +147,35 @@ async fn download_file(
         Err(_) => return HttpResponse::NotFound().finish()
     };
     file.into_response(&request)
+}
+
+async fn upload_file(
+    request: HttpRequest,
+    filename: Path<String>,
+    body: web::Bytes,
+    state: Data<ServerState>,
+) -> impl Responder {
+    match validate_agent_token(&request, state.as_ref()).await {
+        Err(e) => {
+            log::warn!("File upload authentication failed: {:?}", e);
+            return HttpResponse::Forbidden().finish();
+        }
+        Ok(_) => {}
+    }
+    let workspace = std::env::current_dir().unwrap().join("workspace");
+    if let Err(e) = std::fs::create_dir_all(&workspace) {
+        log::error!("Cannot create workspace dir: {}", e);
+        return HttpResponse::InternalServerError().finish();
+    }
+    let file_path = workspace.join(filename.as_str());
+    if let Err(e) = std::fs::write(&file_path, &body) {
+        log::error!("Cannot save uploaded file {}: {}", filename, e);
+        return HttpResponse::InternalServerError().finish();
+    }
+    let url = format!("/_agent/file/{}", filename);
+    state.services.record_artifact(filename.as_str(), &url);
+    log::info!("Stored artifact '{}' ({} bytes)", filename, body.len());
+    HttpResponse::Ok().finish()
 }
 
 fn agent_info(req : &HttpRequest) -> Option<ConnectAgent> {
@@ -175,7 +221,7 @@ fn agent_info(req : &HttpRequest) -> Option<ConnectAgent> {
         ip : req.connection_info().peer_addr().unwrap_or_default().to_string(),
         tags,
         role,
-        capabilities: AgentCapabilities { vm_templates },
+        capabilities: AgentCapabilities { vm_templates, ..Default::default() },
     })
 }
 

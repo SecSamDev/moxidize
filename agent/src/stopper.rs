@@ -1,10 +1,11 @@
 use std::{net::TcpStream, str::FromStr, sync::{mpsc::{Receiver, RecvTimeoutError, SyncSender}, Arc}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use moxidize_core::{action::TestActionType, api::agent::{AgentCapabilities, AgentRequest, AgentResponse, ConnectAgent, VmTemplate}, err::MoxidizeError, tasks::AgentTaskResult};
+use crate::actions::build as build_actions;
 use rustls::{ClientConfig, RootCertStore};
 use tungstenite::{handshake::client::generate_key, stream::MaybeTlsStream, Message, WebSocket};
 
-use crate::{actions::{execute_action, installation::cleanup_tracked_installer}, api::SERVER_CERTIFICATE, common::{now_milliseconds, AgentTaskInternal, StopCommand}, logging::init_logging, state::{AgentState, SERVER_ADDRESS, SERVER_PORT}, sys_info::{get_hostname, get_os_version, get_system_uuid}};
+use crate::{actions::{execute_action, ActionResult, installation::cleanup_tracked_installer}, api::ca_cert_pem, common::{now_milliseconds, AgentTaskInternal, StopCommand}, logging::init_logging, state::{AgentState, SERVER_ADDRESS, SERVER_PORT}, sys_info::{get_hostname, get_os_version, get_system_uuid}};
 
 type WsClient = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -28,6 +29,8 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
                 continue
             }
         };
+        // Reset any background threads left over from a previous connection session.
+        state.reset_background_threads();
         if !notified_start {
             // Notify of started agent
             notified_start = match on_start_service(&mut state, &mut client) {
@@ -53,6 +56,11 @@ fn agent_loop(state : &mut AgentState, client : &mut WsClient) -> Result<(), tun
     send_logs(state,client)?;
     read_messages(state, client)?;
     do_work(state,client)?;
+    // Drain any state effects (e.g. managed files, installer names) produced by
+    // background action threads during this loop iteration.
+    state.drain_state_effects();
+    // Flush deferred writes (config updates, phase tracking) accumulated this iteration.
+    state.db.flush_if_dirty();
     Ok(())
 }
 
@@ -60,7 +68,7 @@ fn check_shutdown_signal(signal : &Receiver<StopCommand>, state : &mut AgentStat
     match signal.recv_timeout(Duration::from_secs_f32(0.2)) {
         Ok(v) => {
             if let StopCommand::Shutdown = v {
-                signal_agent_shutdown(state);
+                state.reset_background_threads();
             }
             return true
         },
@@ -86,6 +94,20 @@ fn build_agent_registration(state: &AgentState) -> ConnectAgent {
     let registration = state.db.get_registration();
     let role_config = state.db.get_role_config();
     let role = registration.role.clone().unwrap_or_else(|| role_config.role.clone());
+    let build_commands = if role_config.build_commands.is_empty() {
+        build_actions::build_commands_from_env()
+    } else {
+        role_config.build_commands.clone()
+    };
+    let (max_concurrent_vms, available_capacity) = if role == moxidize_core::api::agent::AgentRole::VmSpawner {
+        match crate::hypervisor::detect_hypervisor() {
+            Ok(hv) => (hv.max_capacity(), hv.available_capacity()),
+            Err(_) => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+
     let capabilities = AgentCapabilities {
         vm_templates: role_config
             .vm_spawn_templates
@@ -96,6 +118,9 @@ fn build_agent_registration(state: &AgentState) -> ConnectAgent {
                 tags: template.tags.clone(),
             })
             .collect(),
+        build_commands,
+        max_concurrent_vms,
+        available_capacity,
     };
 
     ConnectAgent {
@@ -127,6 +152,7 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Authorization", format!("Bearer {}", token))
+        .header("Moxidize-Protocol-Version", moxidize_core::api::agent::PROTOCOL_VERSION.to_string())
         .header("Agent-Id", registration.id.clone())
         .header("Agent-Host", registration.hostname.clone())
         .header("Agent-Arch", Into::<&str>::into(registration.arch.clone()))
@@ -145,16 +171,26 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
     }
     let request = tungstenite::handshake::client::Request::from(req_builder.body(())?);
     let mut root_store = RootCertStore::empty();
-    let cert = rustls_pemfile::read_one_from_slice(SERVER_CERTIFICATE).unwrap().unwrap().0;
-    let cert = match cert {
+    let io_err = |msg: String| tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
+    let (cert_item, _) = rustls_pemfile::read_one_from_slice(ca_cert_pem())
+        .map_err(|e| io_err(format!("Failed to parse CA certificate PEM: {e:?}")))?
+        .ok_or_else(|| io_err("CA certificate PEM is empty — check MOXIDIZE_CA_CERT or ~/.moxidize/ca.crt".to_string()))?;
+    let cert = match cert_item {
         rustls_pemfile::Item::X509Certificate(v) => v,
-        _ => panic!("Invalid CA certificate format"),
+        _ => return Err(io_err("CA certificate is not an X.509 certificate".to_string())),
     };
-    root_store.add(cert).unwrap();
+    root_store.add(cert).map_err(|e| io_err(format!("Cannot add CA certificate to root store: {e}")))?;
     let config = Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth());
-    let sock = TcpStream::connect(&format!("{}:{}", SERVER_ADDRESS, SERVER_PORT)).unwrap();
-    
-    let (client, _response) = tungstenite::client_tls_with_config(request, sock, None, Some(tungstenite::Connector::Rustls(config))).unwrap();
+    let sock = TcpStream::connect(&format!("{}:{}", SERVER_ADDRESS, SERVER_PORT))
+        .map_err(tungstenite::Error::Io)?;
+
+    let (client, _response) = tungstenite::client_tls_with_config(request, sock, None, Some(tungstenite::Connector::Rustls(config)))
+        .map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(e) => e,
+            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, "TLS handshake interrupted"),
+            ),
+        })?;
     if let MaybeTlsStream::Rustls(stream) = client.get_ref() {
         //let _ = stream.set_nonblocking(true);
         let _ = stream.sock.set_read_timeout(Some(Duration::from_secs_f32(0.2)));
@@ -190,21 +226,14 @@ fn send_logs(state : &mut AgentState, client : &mut WsClient) -> Result<(), tung
         };
         client.send(agent_request_to_message(&AgentRequest::AppLog(log)))?;
     }
-    let mut c = 0;
     loop {
-        if c > 5 {
-            return Ok(())
-        }
         let log = match state.try_recv_log() {
             Some(v) => v,
-            None => {
-                c += 1;
-                continue;
-            }
+            None => break,
         };
-        c = 0;
         client.send(agent_request_to_message(&AgentRequest::Log(log)))?;
     }
+    Ok(())
 }
 
 fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
@@ -229,13 +258,34 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
         
         match res {
             AgentResponse::NextTask(task) => {
+                // When switching to a different run, clear env vars set by the previous run
+                // so they don't leak into the new run's actions.
+                let prev_run_id = state.db.current_run_id().to_string();
+                if !prev_run_id.is_empty() && prev_run_id != task.run_id {
+                    for name in state.db.managed_env_vars().to_vec() {
+                        std::env::remove_var(&name);
+                    }
+                    state.db.clear_managed_env_vars();
+                }
+                state.db.set_current_run_id(task.run_id.clone());
+
+                // Apply run-specific context before executing the task so parameters,
+                // variables, and custom actions are always correct for this run.
+                // The dirty flag is flushed by the critical save inside set_current_task below.
+                if let Some(ctx) = &task.scenario_context {
+                    state.db.set_global_parameters(ctx.parameters.clone());
+                    state.db.set_commands(ctx.custom_actions.clone());
+                    state.db.set_global_variables(ctx.variables.clone());
+                }
                 cleanup_for_phase_transition(state, Some(&task));
                 state.begin_phase_for_task(&task);
-                log::info!("Next action ({}): {:?}", task.id, task.action);
+                log::info!("[trace:{}] Next action ({}): {:?}", task.trace_id, task.id, task.action);
                 state.db.set_current_task(Some(task));
             },
             AgentResponse::CleanTask => {
-                // End of scenario: clean up any remaining phase state before clearing current task.
+                // Abort any background action thread spawned by C1 before clearing task state,
+                // so its result is not mistakenly consumed as belonging to the next task.
+                state.clear_pending_action();
                 cleanup_for_phase_transition(state, None);
                 state.db.set_current_task(None);
             },
@@ -255,10 +305,30 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
             AgentResponse::RoleConfig(v) => {
                 state.db.set_role_config(v);
             },
+            AgentResponse::BuildTask(task) => {
+                log::info!("Received build task: {}", task.name);
+                let result = build_actions::execute_build(&task, state);
+                client.send(agent_request_to_message(&AgentRequest::BuildResult(result)))?;
+            },
+            AgentResponse::VmDeprovision(req) => {
+                log::info!("Server requested deprovision of VM: {}", req.vm_id);
+                if let Ok(hv) = crate::hypervisor::detect_hypervisor() {
+                    if let Err(e) = hv.deprovision(&req.vm_id) {
+                        log::warn!("Deprovision of {} failed: {}", req.vm_id, e);
+                    }
+                }
+                // Report updated status after deprovision
+                send_vm_status(state, client)?;
+            },
             AgentResponse::Wait => {
                 log::info!("No task to execute. Waiting...");
                 send_logs(state, client)?;
-                std::thread::sleep(Duration::from_secs_f32(30.0));
+                // VmSpawner agents periodically report their VM pool status
+                if state.db.get_role_config().role == moxidize_core::api::agent::AgentRole::VmSpawner {
+                    let _ = send_vm_status(state, client);
+                }
+                // Short sleep — server pushes tasks immediately when available.
+                std::thread::sleep(Duration::from_secs(3));
                 break
             },
         }
@@ -269,7 +339,6 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
 }
 
 fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
-    // Do things while waiting for the service stop signal
     let mut task = match state.db.get_current_task() {
         None => {
             let _ = client.send(agent_request_to_message(&AgentRequest::NextTask(state.state_hash())));
@@ -277,32 +346,76 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
         },
         Some(v) => v.clone(),
     };
-    log::info!("Task to execute ({}) {:?}", task.id, task.action);
     if task.start == 0 {
         task.start = now_milliseconds();
+        // M6: Update the shared atomic so WatchLog watcher threads attribute new log
+        // lines to the current task, not the task that started the watcher.
+        state.current_task_id.store(task.id, std::sync::atomic::Ordering::Relaxed);
+        log::info!("Task to execute ({}) {:?}", task.id, task.action);
     }
-    match execute_action(task.action.clone(), state, &mut task) {
-        Ok(_) => {},
-        Err(err) => {
-            let tries = state.increase_task_try();
+    // execute_action returns Pending for long-running actions (Wait, Install, Download, Execute…).
+    // In that case we save progress and let the main loop continue so the WS stays responsive.
+    let action_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_action(task.action.clone(), state, &mut task)
+    }));
+    match action_result {
+        Err(_panic) => {
+            log::error!("Panic in execute_action for task {} — marking as failed", task.id);
+            state.clear_pending_action();
+            task.end = Some(now_milliseconds());
+            task.result = Some(Err(MoxidizeError::Other(format!("Panic in execute_action for task {}", task.id))));
+        }
+        Ok(ActionResult::Pending) => {
+            // Action still running or Wait not elapsed yet.
             if task_reached_max_duration(&task) {
-                log::info!("Error executing task {} ({tries}): {:?}", task.id, err);
+                log::warn!("Max timeout reached for pending task: {}", task.id);
+                state.clear_pending_action();
+                task.end = Some(now_milliseconds());
+                task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {}: Timeout reached", task.id))));
+            } else {
+                state.db.update_current_task(task);
+                return Ok(());
+            }
+        }
+        Ok(ActionResult::Completed(Ok(_))) => {
+            // RestartHost: don't report completion — the agent will send it after reboot.
+            if task.action == moxidize_core::action::TestActionType::RestartHost {
+                state.db.update_current_task(task);
+                return Ok(());
+            }
+            task.end = Some(now_milliseconds());
+            task.result = Some(Ok(()));
+        }
+        Ok(ActionResult::Completed(Err(err))) => {
+            // L1: Cap retries so a tight failure loop can't run indefinitely.
+            const MAX_TRIES: u32 = 10;
+            let tries = state.increase_task_try();
+            let permanent = err.is_permanent();
+            let too_many_tries = tries >= MAX_TRIES;
+            if permanent || task_reached_max_duration(&task) || too_many_tries {
+                if permanent {
+                    log::warn!("Task {} failed permanently after {tries} try(ies): {:?}", task.id, err);
+                } else if too_many_tries {
+                    log::warn!("Task {} exceeded max {MAX_TRIES} retries: {:?}", task.id, err);
+                } else {
+                    log::info!("Error executing task {} ({tries}): {:?}", task.id, err);
+                }
                 task.end = Some(now_milliseconds());
                 task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {} ({tries}): {:?}", task.id, err))));
+            } else {
+                log::debug!("Task {} transient error (try {}), will retry: {:?}", task.id, tries, err);
+                state.db.update_current_task(task);
+                return Ok(());
             }
         }
     };
-    if task_reached_max_duration(&task) && task.result.is_none() {
-        log::warn!("Max timeout reached for task: {}", task.id);
-        task.end = Some(now_milliseconds());
-        task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {}: Timeout reached", task.id))));
-    }
     if task.result.is_some() {
-        let msg = format!("Sent completed task ({}) {:?}", task.id, task.action);
+        let msg = format!("[trace:{}] Sent completed task ({}) {:?}", task.trace_id, task.id, task.action);
         client.send(agent_request_to_message(&AgentRequest::CompleteTask(task.into())))?;
         state.db.clean_current_task();
+        state.current_task_id.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         log::info!("{}", msg);
-    }else {
+    } else {
         state.db.update_current_task(task);
     }
     Ok(())
@@ -310,10 +423,6 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
 
 fn task_reached_max_duration(task : &AgentTaskInternal) -> bool {
     (task.start + task.limit) - now_milliseconds() < 0
-}
-
-fn signal_agent_shutdown(_state : &mut AgentState) {
-    // The agent was signaled to shutdown -> Create file to manage that
 }
 
 // Cleanup only happens on explicit phase transitions or scenario end (CleanTask).
@@ -350,14 +459,41 @@ fn cleanup_for_phase_transition(state: &mut AgentState, next_task: Option<&moxid
 }
 
 fn agent_request_to_message(action : &AgentRequest) -> tungstenite::Message {
-    tungstenite::Message::Binary(serde_json::to_vec(action).unwrap())
+    match serde_json::to_vec(action) {
+        Ok(bytes) => tungstenite::Message::Binary(bytes),
+        Err(e) => {
+            log::error!("Failed to serialize AgentRequest: {}", e);
+            tungstenite::Message::Binary(b"null".to_vec())
+        }
+    }
 }
 
-fn message_to_agent_response(message : Message) -> Option<AgentResponse> {
-    let res: AgentResponse = match message {
-        tungstenite::Message::Text(v) => serde_json::from_str(&v).unwrap_or_default(),
-        tungstenite::Message::Binary(v) => serde_json::from_slice(&v).unwrap_or_default(),
-        _ => return None
+fn send_vm_status(state: &AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
+    use moxidize_core::api::agent::{ActiveVm, VmStatusReport};
+    let (active_vms, max_capacity) = match crate::hypervisor::detect_hypervisor() {
+        Ok(hv) => {
+            let vms: Vec<ActiveVm> = hv.list_vms()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|info| ActiveVm::from(info))
+                .collect();
+            let cap = hv.max_capacity();
+            (vms, cap)
+        }
+        Err(_) => (vec![], 0),
     };
-    Some(res)
+    let report = VmStatusReport { active_vms, max_capacity };
+    client.send(agent_request_to_message(&AgentRequest::VmStatus(report)))
+}
+
+fn message_to_agent_response(message: Message) -> Option<AgentResponse> {
+    match message {
+        tungstenite::Message::Text(v) => serde_json::from_str(&v).map_err(|e| {
+            log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
+        }).ok(),
+        tungstenite::Message::Binary(v) => serde_json::from_slice(&v).map_err(|e| {
+            log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
+        }).ok(),
+        _ => None,
+    }
 }

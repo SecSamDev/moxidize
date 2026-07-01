@@ -1,4 +1,4 @@
-use std::time::{Instant, Duration};
+use std::time::Duration;
 
 use moxidize_core::{action::service::ServiceCommand, parameters::TestParameters, err::{MoxidizeResult, MoxidizeError}};
 use windows_erg::service;
@@ -17,64 +17,38 @@ pub fn start_service(parameters: &TestParameters) -> MoxidizeResult<()> {
 
 pub fn service_is_running(parameters: &TestParameters) -> MoxidizeResult<()> {
     use windows_erg::service::ServiceState;
-    
+
     let parameters: ServiceCommand = parameters.try_into()?;
-    let start = Instant::now();
-    let max_duration = parameters.timeout;
-
-    loop {
-        let now = Instant::now();
-        if now > start + max_duration {
-            return Err(MoxidizeError::Other("Service startup timeout".to_string()));
+    let name = parameters.name.clone();
+    super::poll_until_or_timeout(parameters.timeout, "Service startup timeout", move || {
+        let status = service::query(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
+        if status.state == ServiceState::Running {
+            return Ok(true);
         }
-
-        match service::query(&parameters.name) {
-            Ok(status) => {
-                // Check if service has transitioned out of start_pending state
-                if status.state != ServiceState::StartPending {
-                    return Ok(());
-                }
-            }
-            Err(e) => return Err(MoxidizeError::Other(e.to_string())),
+        if status.state != ServiceState::StartPending {
+            return Err(MoxidizeError::Other(format!(
+                "Service '{}' reached unexpected state: {:?}",
+                name, status.state
+            )));
         }
-
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        Ok(false)
+    })
 }
 
 pub fn restart_service(parameters: &TestParameters) -> MoxidizeResult<()> {
     use windows_erg::service::ServiceState;
-    
+
     let parameters: ServiceCommand = parameters.try_into()?;
-    let restart_timeout = Duration::from_secs(10);
+    let name = parameters.name.clone();
 
-    // Stop the service
-    service::stop(&parameters.name)
-        .map_err(|e| MoxidizeError::Other(e.to_string()))?;
+    service::stop(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
 
-    // Wait for service to stop
-    let start = Instant::now();
-    loop {
-        let now = Instant::now();
-        if now > start + restart_timeout {
-            return Err(MoxidizeError::Other("Service restart: stop timeout".to_string()));
-        }
+    super::poll_until_or_timeout(Duration::from_secs(10), "Service restart: stop timeout", || {
+        let status = service::query(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
+        Ok(status.state == ServiceState::Stopped)
+    })?;
 
-        match service::query(&parameters.name) {
-            Ok(status) => {
-                if status.state == ServiceState::Stopped {
-                    break;
-                }
-            }
-            Err(e) => return Err(MoxidizeError::Other(e.to_string())),
-        }
-
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
-    // Start the service
-    service::start(&parameters.name)
-        .map_err(|e| MoxidizeError::Other(e.to_string()))
+    service::start(&name).map_err(|e| MoxidizeError::Other(e.to_string()))
 }
 
 /// Query a service and return its process ID if available.

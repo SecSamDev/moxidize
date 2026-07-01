@@ -6,7 +6,14 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-const FIREWALL_RULE_NAME: &str = "MoxidizeNetworkBlock";
+const FIREWALL_RULE_PREFIX: &str = "MoxidizeNetworkBlock";
+
+fn firewall_rule_name(interface: &Option<String>) -> String {
+    match interface {
+        Some(iface) => format!("{}-{}", FIREWALL_RULE_PREFIX, iface),
+        None => format!("{}-all", FIREWALL_RULE_PREFIX),
+    }
+}
 
 pub fn disrupt_network_start(parameters: &TestParameters) -> MoxidizeResult<()> {
     let params: NetworkParameters = parameters.try_into()?;
@@ -33,7 +40,7 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
             }
         }
         NetworkMode::Firewall => {
-            let rule_name = format!("name={}", FIREWALL_RULE_NAME);
+            let rule_name = format!("name={}", firewall_rule_name(&params.interface));
             let iface_arg = params.interface.as_deref().map(|i| format!("interface={}", i));
             let mut out_args = vec![
                 "advfirewall", "firewall", "add", "rule",
@@ -62,8 +69,8 @@ fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
             }
         }
         NetworkMode::Firewall => {
-            // Delete all rules with the Moxidize block name regardless of direction.
-            let rule_name = format!("name={}", FIREWALL_RULE_NAME);
+            // Delete all rules for this interface's block name regardless of direction.
+            let rule_name = format!("name={}", firewall_rule_name(&params.interface));
             run_netsh(&["advfirewall", "firewall", "delete", "rule", rule_name.as_str()])?;
         }
     }

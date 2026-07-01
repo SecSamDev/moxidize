@@ -1,0 +1,112 @@
+name: Multi-Environment Matrix
+description: >
+  Runs the same install/service/uninstall test across every supported platform
+  in a single scenario execution using the broadcast strategy.
+  Windows 7/10/11 × x86/x64 and any connected Linux agents are all targeted.
+  Each machine gets a fresh VM so results are isolated per configuration.
+
+parameters:
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+
+variables: {}
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+machine_profiles:
+  # Broadcast: every connected Windows machine (all versions, both arches) runs the scene.
+  all_windows:
+    strategy: broadcast
+    environments:
+      - os: Windows
+        versions: ["7", "10", "11"]
+        arch: [X86, X64]
+
+  # Broadcast: every connected Linux agent runs the scene.
+  all_linux:
+    strategy: broadcast
+    environments:
+      - os: Linux
+
+  # Singleton: one machine per OS version in round-robin (useful for quick checks).
+  windows_sample:
+    strategy: iterate
+    environments:
+      - os: Windows
+        versions: ["7"]
+        arch: [X64]
+      - os: Windows
+        versions: ["10"]
+        arch: [X64]
+      - os: Windows
+        versions: ["11"]
+        arch: [X64]
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+scenes:
+  - name: Windows full matrix — install and uninstall
+    description: >
+      Broadcast across all Windows versions and architectures.
+      Each machine independently installs, verifies the service, and uninstalls.
+      A fresh VM is provisioned for each target so tests do not share state.
+    execution:
+      targets: all_windows
+      requires_fresh_machine: true
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall
+
+  - name: Linux — install and uninstall
+    description: >
+      Broadcast across all connected Linux agents.
+    execution:
+      targets: all_linux
+      requires_fresh_machine: true
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall
+
+  - name: Windows version sample — smoke once per version
+    description: >
+      Iterate through one X64 machine per Windows version in sequence.
+      Lighter than the full matrix; useful for smoke-testing between full runs.
+    execution:
+      targets: windows_sample
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall

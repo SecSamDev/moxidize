@@ -10,10 +10,63 @@ pub struct Log {
     pub msg : String
 }
 
+/// Per-agent result for a single task execution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskAgentResult {
+    pub agent: String,
+    pub hostname: String,
+    /// "pass" | "fail" | "pending"
+    pub status: String,
+    pub error: Option<String>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+/// A single task within a scene, with results from all agents.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SceneTaskReport {
+    pub id: u32,
+    pub action: String,
+    pub phase_index: u32,
+    pub is_preparation: bool,
+    pub results: Vec<TaskAgentResult>,
+}
+
+/// Report for a single scene.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SceneReport {
+    pub id: u32,
+    pub name: String,
+    /// "pass" | "fail" | "partial" | "incomplete"
+    pub status: String,
+    pub passed: usize,
+    pub failed: usize,
+    pub total: usize,
+    pub tasks: Vec<SceneTaskReport>,
+}
+
+/// Structured report data — serializes cleanly to JSON and drives template rendering.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReportData {
+    pub id: String,
+    pub run_id: String,
+    pub date: i64,
+    pub scenario_name: String,
+    /// "pass" | "fail" | "partial" | "incomplete"
+    pub status: String,
+    pub total_agents: usize,
+    pub passed_agents: usize,
+    pub scenes: Vec<SceneReport>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TestingReport {
     pub id : String,
     pub date : i64,
+    /// Structured data — use for JSON output and template rendering.
+    pub data: ReportData,
+    /// Pre-rendered markdown — kept for backward compatibility with existing consumers.
     pub report : String
 }
 

@@ -1,0 +1,136 @@
+# Example: two-lab scenario configuration
+#
+# Shows staging and production laboratories for the same scenario.
+# Both labs share the same scenes and machine profiles but supply
+# different parameters, variables, file mappings, and agent requirements.
+#
+# This block is meant to be embedded inside a full scenario YAML under
+# the top-level `laboratories:` key.
+
+laboratories:
+
+  # -----------------------------------------------------------------------
+  # Staging lab
+  # -----------------------------------------------------------------------
+  - id: staging                             # unique within this scenario
+    description: Staging environment — Windows 11 x64, staging endpoints
+
+    # overrides: replaces the global parameters block for this lab.
+    # Structure mirrors the top-level parameters: block.
+    overrides:
+      app_version: "2.1.0-staging"          # global (all platforms)
+
+      windows:
+        $installer: Setup-staging.msi       # reserved: installer filename
+        $service: superprogram              # reserved: service name
+        $timeout: "90s"                     # reserved: phase timeout
+        install_parameters:                 # arbitrary nested key/value pairs
+          SERVER: staging.internal:443
+          API_KEY: stg-key-abc123
+          DEBUG: true
+        application_folders:               # list of paths to manage
+          - C:\Program Files\superprogram
+          - C:\ProgramData\superprogram
+
+      linux:                               # cross-platform lab: Linux side
+        $installer: superprogram-staging.deb
+        $service: superprogram
+        install_parameters:
+          SERVER: staging.internal:443
+          API_KEY: stg-key-abc123
+
+    # variables: merged with (not replacing) the global variables block.
+    # Lab values take precedence on conflict.
+    variables:
+      env_name: staging                    # global variable (all platforms)
+      windows:
+        app_folder: C:\Program Files\superprogram
+        log_dir: C:\ProgramData\superprogram\logs
+      linux:
+        app_folder: /opt/superprogram
+        log_dir: /var/log/superprogram
+
+    # files: lab-specific file bindings.
+    # Each key becomes accessible as ${lab:key} in parameter strings.
+    files:
+      installer: SuperprogramFile-staging.msi
+      config: superprogram-staging.cfg
+
+    # agents: declares which agent slots this lab requires.
+    # The scheduler assigns real agents that match all specified criteria.
+    agents:
+      - role: WinExecutor             # logical name for this slot
+        os: Windows                   # Windows | Linux
+        arch: X64                     # X86 | X64 | ARM64 | ARM (optional)
+        tags: ["staging", "win11"]    # agent must carry ALL listed tags
+        required: true                # lab cannot run without this agent
+
+      - role: LinuxMonitor            # optional secondary slot
+        os: Linux
+        tags: ["staging"]
+        required: false               # lab proceeds even if no match found
+
+
+  # -----------------------------------------------------------------------
+  # Production lab
+  # -----------------------------------------------------------------------
+  - id: production
+    description: Production environment — Windows 10/11 x64, production endpoints
+
+    overrides:
+      app_version: "2.1.0"
+
+      windows:
+        $installer: Setup.msi
+        $service: superprogram
+        $timeout: "120s"
+        install_parameters:
+          SERVER: prod.internal:443
+          API_KEY: prod-key-xyz789
+          DEBUG: false
+        application_folders:
+          - C:\Program Files\superprogram
+          - C:\ProgramData\superprogram
+
+    variables:
+      env_name: production
+      windows:
+        app_folder: C:\Program Files\superprogram
+        log_dir: C:\ProgramData\superprogram\logs
+
+    files:
+      installer: SuperprogramFile.msi
+      config: superprogram-prod.cfg
+
+    agents:
+      - role: WinExecutor
+        os: Windows
+        arch: [X64, X86]             # array form: agent may be either arch
+        tags: ["production"]
+        required: true
+
+
+# -----------------------------------------------------------------------
+# Usage notes
+# -----------------------------------------------------------------------
+#
+# 1. Variable interpolation in parameters:
+#      command: "${app_folder}\\superprogram.exe"
+#      log_path: "${log_dir}\\${hostname}.log"
+#
+# 2. Lab file access in parameters:
+#      $installer: "${lab:installer}"   => SuperprogramFile-staging.msi
+#      config_src: "${lab:config}"      => superprogram-staging.cfg
+#
+# 3. Built-in variables (always available):
+#      ${os}       => Windows | Linux
+#      ${arch}     => X64, X86, ARM64, ARM
+#      ${hostname} => machine hostname
+#
+# 4. Agent tags — array vs single value:
+#      tags: staging           # single (no brackets required)
+#      tags: ["a", "b"]       # multiple — agent must have ALL of them
+#
+# 5. Required vs optional agents:
+#      required: true   — lab aborts if no matching agent is available
+#      required: false  — lab proceeds without this agent slot

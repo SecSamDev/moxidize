@@ -1,0 +1,180 @@
+name: Upgrade Path
+description: >
+  Validates in-place upgrades from a prior stable release to the candidate build.
+  Two laboratories are defined — stable→stable (regression guard) and stable→candidate
+  (the real upgrade test). The scenario verifies that the service survives the upgrade
+  and that the new version is reported correctly afterwards.
+
+  HOW TO USE:
+    1. Fill in installer_v1 / installer_v2 in the parameters block.
+    2. Upload both installers to the moxidize file store.
+    3. Run the scenario against the "stable_to_candidate" lab.
+
+parameters:
+  windows:
+    $service: myapp
+    # v1 installer — the currently deployed / previous release
+    installer_v1: MyApp-1.1.0.msi
+    # v2 installer — the release being validated
+    installer_v2: MyApp-1.2.0.msi
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+  linux:
+    $service: myapp
+    installer_v1: myapp-1.1.0.deb
+    installer_v2: myapp-1.2.0.deb
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+
+variables:
+  windows:
+    app_folder: C:\Program Files\myapp
+  linux:
+    app_folder: /opt/myapp
+
+files:
+  - MyApp-1.1.0.msi
+  - MyApp-1.2.0.msi
+  - myapp-1.1.0.deb
+  - myapp-1.2.0.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  # Install v1 using the lab-resolved installer_v1 file variable
+  - name: InstallV1
+    action: Install
+    parameters:
+      windows:
+        $installer: "${installer_v1}"
+        install_parameters:
+          SERVER: 10.0.0.1:443
+      linux:
+        $installer: "${installer_v1}"
+        install_parameters:
+          SERVER: 10.0.0.1:443
+
+  # Install v2 on top of v1 — this is the actual upgrade
+  - name: UpgradeToV2
+    action: Install
+    parameters:
+      windows:
+        $installer: "${installer_v2}"
+        install_parameters:
+          SERVER: 10.0.0.1:443
+        $timeout: 120s
+      linux:
+        $installer: "${installer_v2}"
+        install_parameters:
+          SERVER: 10.0.0.1:443
+        $timeout: 120s
+
+  # Verify that the binary reports the expected new version
+  - name: VerifyVersion
+    action: Execute
+    parameters:
+      windows:
+        command: "${app_folder}\\myapp.exe"
+        args: ["--version"]
+        expected_exit: 0
+        $timeout: 10s
+      linux:
+        command: "${app_folder}/myapp"
+        args: ["--version"]
+        expected_exit: 0
+        $timeout: 10s
+
+machine_profiles:
+  smoke_once:
+    strategy: singleton
+    execution_once: true
+    environments:
+      - {}
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+# ── Laboratories ───────────────────────────────────────────────────────────────
+# Each lab overrides which installers are used, allowing the same scene set to
+# test different upgrade combinations without duplicating scene definitions.
+laboratories:
+  - id: stable_to_stable
+    description: >
+      Regression guard: install v1 and immediately re-install v1.
+      Should behave identically to a fresh install.
+    overrides:
+      windows:
+        installer_v1: MyApp-1.1.0.msi
+        installer_v2: MyApp-1.1.0.msi
+      linux:
+        installer_v1: myapp-1.1.0.deb
+        installer_v2: myapp-1.1.0.deb
+    agents:
+      - role: RunExecutor
+        required: true
+
+  - id: stable_to_candidate
+    description: >
+      Main upgrade test: install the previous stable release, then upgrade
+      to the candidate build and verify the service survives.
+    overrides:
+      windows:
+        installer_v1: MyApp-1.1.0.msi
+        installer_v2: MyApp-1.2.0.msi
+      linux:
+        installer_v1: myapp-1.1.0.deb
+        installer_v2: myapp-1.2.0.deb
+    agents:
+      - role: RunExecutor
+        required: true
+
+scenes:
+  - name: Install v1
+    description: Install the baseline version and confirm the service is running
+    execution:
+      targets: smoke_once
+      requires_fresh_machine: true
+    phases:
+      - InstallV1
+      - ServiceIsRunning
+
+  - name: Upgrade to v2
+    description: Run the upgrade installer on top of the running v1 service
+    execution:
+      targets: smoke_once
+    phases:
+      - UpgradeToV2
+      - ServiceIsRunning    # service must come back after the upgrade
+      - VerifyVersion       # binary must report the new version
+
+  - name: Post-upgrade restart
+    description: Restart the service after upgrade to confirm it starts cleanly from scratch
+    execution:
+      targets: smoke_once
+    phases:
+      - RestartService
+      - ServiceIsRunning
+
+  - name: Uninstall upgraded build
+    description: Uninstall the upgraded application and verify clean removal
+    execution:
+      targets: smoke_once
+    phases:
+      - Uninstall

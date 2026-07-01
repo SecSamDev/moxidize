@@ -10,8 +10,11 @@ pub fn disrupt_network_start(parameters: &TestParameters) -> MoxidizeResult<()> 
     let params: NetworkParameters = parameters.try_into()?;
     apply_disruption(&params)?;
     if let Some(duration) = params.duration {
+        log::warn!("DisruptNetwork: duration mode active — iptables rules will not be cleaned up if the agent crashes before restoration");
         thread::sleep(duration);
-        restore_connectivity(&params)?;
+        if let Err(e) = restore_connectivity(&params) {
+            log::warn!("DisruptNetwork: failed to restore connectivity after duration: {}. Manual cleanup may be required.", e);
+        }
     }
     Ok(())
 }
@@ -32,8 +35,13 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
         }
         NetworkMode::Firewall => {
             let (in_iface_flag, out_iface_flag) = iface_flags(&params.interface);
-            run_iptables(&build_iptables_args("-I", "INPUT", &in_iface_flag, "-j", "DROP"))?;
-            run_iptables(&build_iptables_args("-I", "OUTPUT", &out_iface_flag, "-j", "DROP"))?;
+            // Use -C to check before -I to avoid stacking duplicate rules
+            if run_iptables(&build_iptables_args("-C", "INPUT", &in_iface_flag, "-j", "DROP")).is_err() {
+                run_iptables(&build_iptables_args("-I", "INPUT", &in_iface_flag, "-j", "DROP"))?;
+            }
+            if run_iptables(&build_iptables_args("-C", "OUTPUT", &out_iface_flag, "-j", "DROP")).is_err() {
+                run_iptables(&build_iptables_args("-I", "OUTPUT", &out_iface_flag, "-j", "DROP"))?;
+            }
         }
     }
     Ok(())
@@ -85,11 +93,9 @@ fn build_iptables_args<'a>(
     target: &'a str,
 ) -> Vec<&'a str> {
     let mut args = vec![op, chain];
-    if let Some(ref flag) = iface_flag {
-        // flag is e.g. "-i eth0" — split on whitespace
+    if let Some(flag) = iface_flag {
         for part in flag.split_whitespace() {
-            // SAFETY: 'a outlives the local vec; the string data is owned by the caller
-            args.push(unsafe { &*(part as *const str) });
+            args.push(part);
         }
     }
     args.push(jump);

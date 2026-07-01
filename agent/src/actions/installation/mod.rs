@@ -1,3 +1,5 @@
+pub mod shared;
+
 #[cfg(target_os="windows")]
 pub mod win;
 #[cfg(target_os="windows")]

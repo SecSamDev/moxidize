@@ -65,18 +65,15 @@ pub enum PrincipalRole {
     Tester,
     VmSpawner,
     VersionDetector,
+    Builder,
     Admin,
 }
 
 impl PrincipalRole {
-    /// Check if this role satisfies a required role
     pub fn satisfies(&self, required: PrincipalRole) -> bool {
         match (self, required) {
-            // Admin satisfies anything
             (PrincipalRole::Admin, _) => true,
-            // Exact match
             (a, b) if a == &b => true,
-            // Otherwise no
             _ => false,
         }
     }
@@ -87,6 +84,7 @@ impl From<&str> for PrincipalRole {
         match s {
             "VmSpawner" => PrincipalRole::VmSpawner,
             "VersionDetector" => PrincipalRole::VersionDetector,
+            "Builder" => PrincipalRole::Builder,
             "Admin" => PrincipalRole::Admin,
             _ => PrincipalRole::Tester,
         }
@@ -99,6 +97,7 @@ impl From<PrincipalRole> for &'static str {
             PrincipalRole::Tester => "Tester",
             PrincipalRole::VmSpawner => "VmSpawner",
             PrincipalRole::VersionDetector => "VersionDetector",
+            PrincipalRole::Builder => "Builder",
             PrincipalRole::Admin => "Admin",
         }
     }

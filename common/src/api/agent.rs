@@ -2,6 +2,11 @@ use serde::{Serialize, Deserialize};
 
 use crate::{action::CustomAction, parameters::ScenarioParameters, tasks::{AgentTask, AgentTaskResult}, variables::ScenarioVariables};
 
+/// Bump this when AgentRequest or AgentResponse variants are added/removed.
+/// Server and agent log a warning when versions differ rather than hard-failing,
+/// allowing for rolling upgrades.
+pub const PROTOCOL_VERSION: u8 = 1;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectAgent {
     pub id : String,
@@ -27,11 +32,16 @@ pub enum AgentRole {
     VmSpawner,
     VersionDetector,
     ArtifactCollector,
+    Builder,
 }
 
 impl AgentRole {
     pub fn is_executor(&self) -> bool {
         matches!(self, AgentRole::RunExecutor)
+    }
+
+    pub fn is_builder(&self) -> bool {
+        matches!(self, AgentRole::Builder)
     }
 }
 
@@ -42,6 +52,7 @@ impl From<&str> for AgentRole {
             "VmSpawner" => AgentRole::VmSpawner,
             "VersionDetector" => AgentRole::VersionDetector,
             "ArtifactCollector" => AgentRole::ArtifactCollector,
+            "Builder" => AgentRole::Builder,
             _ => AgentRole::RunExecutor,
         }
     }
@@ -54,6 +65,7 @@ impl From<AgentRole> for &'static str {
             AgentRole::VmSpawner => "VmSpawner",
             AgentRole::VersionDetector => "VersionDetector",
             AgentRole::ArtifactCollector => "ArtifactCollector",
+            AgentRole::Builder => "Builder",
         }
     }
 }
@@ -78,6 +90,20 @@ pub struct SoftwareVersionReport {
 pub struct AgentCapabilities {
     #[serde(default)]
     pub vm_templates: Vec<VmTemplate>,
+    #[serde(default)]
+    pub build_commands: Vec<BuildCommand>,
+    #[serde(default)]
+    pub max_concurrent_vms: u32,
+    #[serde(default)]
+    pub available_capacity: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BuildCommand {
+    pub name: String,
+    pub command_template: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -86,6 +112,8 @@ pub struct RoleRuntimeConfig {
     pub role: AgentRole,
     #[serde(default)]
     pub vm_spawn_templates: Vec<VmSpawnTemplateConfig>,
+    #[serde(default)]
+    pub build_commands: Vec<BuildCommand>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -238,7 +266,65 @@ pub struct NextTaskForAgentRes {
 pub struct AppLog {
     pub msg : String,
     pub file : String,
-    pub agent : String
+    pub agent : String,
+    /// Task ID that was active when this log was emitted. None for logs from legacy agents.
+    #[serde(default)]
+    pub task_id : Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildTask {
+    /// Name of the build config (from scenario)
+    pub name: String,
+    /// URL or path where the source archive can be fetched
+    pub source_url: String,
+    /// Shell command to execute (may contain `{source_dir}` and `{output_dir}` placeholders)
+    pub build_command: String,
+    /// Name under which the produced artifact should be registered on the server
+    pub output_artifact_name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildResult {
+    pub name: String,
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// URL at which the produced artifact can be downloaded (populated by the agent after upload)
+    #[serde(default)]
+    pub artifact_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VmStatus {
+    #[default]
+    Starting,
+    Ready,
+    Stopping,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ActiveVm {
+    pub vm_id: String,
+    pub template_id: String,
+    /// ID of the RunExecutor agent that is using this VM (if any)
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub status: VmStatus,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmStatusReport {
+    pub active_vms: Vec<ActiveVm>,
+    pub max_capacity: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmDeprovisionRequest {
+    pub vm_id: String,
 }
 
 /// Request from agent to server
@@ -253,6 +339,10 @@ pub enum AgentRequest {
     CompleteTask(AgentTaskResult),
     /// Version detector reports discovered software versions
     VersionReport(SoftwareVersionReport),
+    /// Builder agent reports the result of a build
+    BuildResult(BuildResult),
+    /// VmSpawner agent reports current VM pool status
+    VmStatus(VmStatusReport),
     #[default]
     HeartBeat
 }
@@ -265,6 +355,10 @@ pub enum AgentResponse {
     Parameters(ScenarioParameters),
     Variables(ScenarioVariables),
     RoleConfig(RoleRuntimeConfig),
+    /// Server dispatches a build job to a builder agent
+    BuildTask(BuildTask),
+    /// Server asks a VmSpawner to deprovision a specific VM
+    VmDeprovision(VmDeprovisionRequest),
     Stop,
     #[default]
     Wait

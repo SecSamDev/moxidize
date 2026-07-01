@@ -1,0 +1,155 @@
+name: Build and Install
+description: >
+  Demonstrates the moxidize build pipeline. A dedicated builder agent compiles
+  the application from source, uploads the resulting artifact to the server, and
+  then a separate executor agent downloads and installs it for testing.
+  Use this when your CI does not produce pre-built installers — moxidize can own
+  the full build-to-test cycle.
+
+  ROLES REQUIRED:
+    - Builder agent (tagged "builder"): receives the Build task and runs build_command.
+    - RunExecutor agent: downloads the artifact and runs the install/test phases.
+
+parameters:
+  # Source archive URL — the builder agent downloads this before compiling.
+  source_url: https://artifacts.internal/myapp/main.tar.gz
+  windows:
+    $service: myapp
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+  linux:
+    $service: myapp
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+
+variables:
+  windows:
+    app_folder: C:\Program Files\myapp
+  linux:
+    app_folder: /opt/myapp
+
+# files: intentionally empty — the installer is produced by the build job below,
+# not pre-uploaded. The Download action fetches it from the build output.
+files: []
+
+# ── Build Jobs ─────────────────────────────────────────────────────────────────
+# Each entry is dispatched to an agent with the matching builder_tags.
+# The agent downloads `source`, extracts it, runs `build_command`, and uploads
+# `output_artifact` back to the server. Download tasks that depend on a build
+# artifact are blocked until the build completes.
+builds:
+  - name: windows_installer
+    source: https://artifacts.internal/myapp/main.tar.gz
+    build_command: "cmake --preset windows-release -B {output_dir} && cmake --build {output_dir} --target installer"
+    output_artifact: MyApp-dev.msi
+    builder_tags: ["builder", "windows"]
+
+  - name: linux_package
+    source: https://artifacts.internal/myapp/main.tar.gz
+    build_command: "make -C {source_dir} package OUTPUT_DIR={output_dir}"
+    output_artifact: myapp-dev.deb
+    builder_tags: ["builder", "linux"]
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  # Download the Windows installer produced by the windows_installer build job.
+  # This action blocks until the build job has completed successfully.
+  - name: DownloadWindowsInstaller
+    action: Download
+    parameters:
+      windows:
+        artifact_name: MyApp-dev.msi
+        destination_dir: C:\ProgramData\moxidize\downloads
+
+  # Download the Linux package produced by the linux_package build job.
+  - name: DownloadLinuxPackage
+    action: Download
+    parameters:
+      linux:
+        artifact_name: myapp-dev.deb
+        destination_dir: /tmp/moxidize/downloads
+
+  # Install from the freshly built artifact rather than a pre-uploaded file.
+  - name: InstallFromBuild
+    action: Install
+    parameters:
+      windows:
+        $installer: C:\ProgramData\moxidize\downloads\MyApp-dev.msi
+        install_parameters:
+          SERVER: 10.0.0.1:443
+        $timeout: 120s
+      linux:
+        $installer: /tmp/moxidize/downloads/myapp-dev.deb
+        install_parameters:
+          SERVER: 10.0.0.1:443
+        $timeout: 120s
+
+  # Run a quick smoke test against the freshly installed build
+  - name: SmokeTest
+    action: Execute
+    parameters:
+      windows:
+        command: "${app_folder}\\myapp.exe"
+        args: ["--self-test"]
+        expected_exit: 0
+        $timeout: 30s
+      linux:
+        command: "${app_folder}/myapp"
+        args: ["--self-test"]
+        expected_exit: 0
+        $timeout: 30s
+
+machine_profiles:
+  smoke_once:
+    strategy: singleton
+    execution_once: true
+    environments:
+      - {}
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+scenes:
+  - name: Download build artifacts
+    description: >
+      Block until both build jobs finish, then download the resulting installers
+      to the executor agent's local storage.
+    execution:
+      targets: smoke_once
+    phases:
+      - DownloadWindowsInstaller
+      - DownloadLinuxPackage
+
+  - name: Install from build and smoke test
+    description: Install the freshly built application and run a self-test
+    execution:
+      targets: smoke_once
+    phases:
+      - InstallFromBuild
+      - ServiceIsRunning
+      - SmokeTest
+
+  - name: Uninstall
+    description: Clean up after testing
+    execution:
+      targets: smoke_once
+    phases:
+      - Uninstall

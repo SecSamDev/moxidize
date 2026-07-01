@@ -3,6 +3,13 @@ use std::{path::PathBuf, time::{UNIX_EPOCH, SystemTime}};
 use moxidize_core::{action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult};
 use serde::{Deserialize, Serialize};
 
+/// Side-effects reported from an action thread back to the main agent loop so
+/// the main thread can apply them to AgentState without shared mutable access.
+pub enum StateEffect {
+    RecordManagedFile(PathBuf),
+    RecordInstaller(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct AgentTaskInternal {
     pub id : u32,
@@ -15,7 +22,9 @@ pub struct AgentTaskInternal {
     pub end : Option<i64>,
     pub action : TestActionType,
     pub parameters : TestParameters,
-    pub result : Option<Result<(), MoxidizeError>> 
+    pub result : Option<Result<(), MoxidizeError>>,
+    #[serde(default)]
+    pub trace_id: String,
 }
 
 pub enum StopCommand {
@@ -31,6 +40,12 @@ pub fn now_milliseconds() -> i64 {
 pub fn get_home() -> PathBuf {
     PathBuf::from(r"C:\ProgramData\Moxidize")
 }
+
+#[cfg(target_os="linux")]
+pub fn get_home() -> PathBuf {
+    PathBuf::from("/opt/moxidize")
+}
+
 
 pub fn set_home() {
     let home = get_home();
@@ -71,6 +86,65 @@ impl From<AgentTaskInternal> for AgentTaskResult {
             start : v.start,
             run_id : String::new()
         }
+    }
+}
+
+pub struct MetricCalculator {
+    pub cpu_sum: f64,
+    pub ram_sum: u64,
+    pub samples: usize,
+    pub cpu_samples: Vec<f32>,
+    pub ram_samples: Vec<u64>,
+}
+
+impl MetricCalculator {
+    pub fn new() -> Self {
+        Self { cpu_sum: 0.0, ram_sum: 0, samples: 0, cpu_samples: Vec::new(), ram_samples: Vec::new() }
+    }
+
+    pub fn add(&mut self, ram: u64, cpu: f32) {
+        let (cpu_s, ram_s, samples) = match self.ram_sum.checked_add(ram) {
+            Some(v) => (self.cpu_sum + cpu as f64, v, self.samples + 1),
+            None => {
+                let avg_cpu = self.cpu_sum / (self.samples as f64);
+                let avg_ram = self.ram_sum / (self.samples as u64);
+                (avg_cpu + cpu as f64, avg_ram + ram, 2)
+            }
+        };
+        self.samples = samples;
+        self.cpu_sum = cpu_s;
+        self.ram_sum = ram_s;
+        self.cpu_samples.push(cpu);
+        self.ram_samples.push(ram);
+    }
+
+    pub fn calculate(&self) -> (u64, f32) {
+        let avg_cpu = self.cpu_sum / (self.samples as f64);
+        let avg_ram = self.ram_sum / (self.samples as u64);
+        (avg_ram, avg_cpu as f32)
+    }
+
+    /// Returns the p-th percentile (0.0–1.0) of CPU samples, or 0.0 if no samples.
+    pub fn percentile_cpu(&self, p: f64) -> f32 {
+        if self.cpu_samples.is_empty() { return 0.0; }
+        let mut sorted = self.cpu_samples.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((p * (sorted.len() as f64 - 1.0)).round() as usize).min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    /// Returns the p-th percentile (0.0–1.0) of RAM samples, or 0 if no samples.
+    pub fn percentile_ram(&self, p: f64) -> u64 {
+        if self.ram_samples.is_empty() { return 0; }
+        let mut sorted = self.ram_samples.clone();
+        sorted.sort_unstable();
+        let idx = ((p * (sorted.len() as f64 - 1.0)).round() as usize).min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    /// Count how many CPU samples exceed `threshold`.
+    pub fn cpu_spike_count(&self, threshold: f32) -> usize {
+        self.cpu_samples.iter().filter(|&&v| v > threshold).count()
     }
 }
 

@@ -1,135 +1,81 @@
-name: Pruebas Full
-description: Todas las pruebas
+name: Basic Scenario
+description: Reference scenario used by unit tests — demonstrates all core fields
+
 parameters:
-  app_version: "1.2.0"
-  targets: 
-    - "arch:x86"
-    - "arch:x64"
-    - "name!:.*Debug.*"
   windows:
     $installer: SuperprogramFile.msi
-    user_name: CNCMS\TestUser # User to start interactive session
-    user_password: TestUser123$ # Password to start interactive session
-
-    # Name of the application service. Used by StartAppService and StartService
-    service_name: superprogram 
-
+    $service: superprogram
     install_parameters:
       SERVER: 10.0.0.2:443
-      API_KEY: 12345
-    # Test that installation parameters give an error
-    install_error_parameters:
-      SERVER: not_a_hostname:123:123
-      API_KEY: null
-    # (Optional) extra command line after /i xxx.msi /qn ...
-    install_command: /lv install_log.txt SERVER=10.0.0.2 API_KEY=12345 
-    # Custom uninstall command
-    uninstall_command: ... 
-    # Custom uninstall parameters
-    uninstall_parameters:
-      force: true
-    # All files and folders used by our application that needs to be cleaned after
+      API_KEY: "12345"
     application_folders:
-      - C:\Program Files\program
-      - C:\ProgramData\program
-      - "%APPDATA%\\Temp\\program"
-    # https://serverfault.com/questions/813506/setting-environment-variable-for-service
-    service_env_vars: # Custom env vars for the application service
-      TEMP: C:\ProgramData\moxidize\app_temp
-      TMP: C:\ProgramData\moxidize\app_temp
-    user_env_vars: # Custom env vars for the user session
-      TEMP: C:\ProgramData\moxidize\user_temp
-      TMP: C:\ProgramData\moxidize\user_temp
+      - C:\Program Files\superprogram
+      - C:\ProgramData\superprogram
   linux:
-    install_command: $SERVER=10.0.0.2 $API_KEY=12345 
+    $installer: superprogram.deb
+    $service: superprogram
 
 variables:
   windows:
-    application_folder: C:\Program Files\program
+    app_folder: C:\Program Files\superprogram
+  linux:
+    app_folder: /opt/superprogram
+
 files:
-  - "SuperprogramFile.msi"
+  - SuperprogramFile.msi
+  - superprogram.deb
+
 actions:
-  - name: UninstallWithUninstaller
-    action: Execute
+  - name: SetupEnvVars
+    action: SetAppEnvVars
     parameters:
       windows:
-        command: "${application_folder}\\uninstaller.exe --force"
+        vars:
+          TEMP: C:\ProgramData\moxidize\app_temp
+          TMP: C:\ProgramData\moxidize\app_temp
+
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  - name: ResetEnvVars
+    action: ResetAppEnvVars
+    parameters:
+      windows:
+        vars:
+          TEMP: ""
+          TMP: ""
 
 machine_profiles:
-  all_windows_matrix:
-    strategy: broadcast
-    environments:
-      - os: Windows
-        versions: ["7", "10", "11"]
-        arch: [X86, X64]
-  win7_only:
+  any_machine:
     strategy: singleton
-    environments:
-      - os: Windows
-        versions: ["7"]
-  smoke_once_anywhere:
-    strategy: singleton
-    execution_once: true
     environments:
       - {}
 
-scenario:
-  cleanup:
-    phase:
-      - RestartMachine
-
 scene_preparation:
   phase_timeout: 10s
+  before:
+    actions:
+      - CleanFolders
+      - SetupEnvVars
+  after:
+    actions:
+      - CleanTmpFolder
+      - ResetEnvVars
+      - CloseUserSession
   cleanup:
     actions:
       - Uninstall
       - CleanFolders
       - ResetEnvVars
-      - CloseUserSession
-  before: # Before executing a scenario
-    actions:
-      - CleanFolders # Clean all application folders/files
-      - SetupEnvVars
-  after_first: # After executing the first phase
-    actions: []
-  before_last: # Before executing the last phase
-    actions:
-      - ExtractApplicationData
-  after: # After executing a scenario
-    actions:
-      - CleanTmpFolder
-      - ResetEnvVars
-      - CloseUserSession
 
 scenes:
-  - name: Simple Install/Uninstall
-    description: La aplicación se debe instalar y desinstalar
+  - name: Install and Uninstall
+    description: Application must install and uninstall cleanly
     execution:
-      targets: all_windows_matrix
-      requires_fresh_machine: true
+      targets: any_machine
+      requires_fresh_machine: false
     phases:
       - Install
-      - StartUserSession
+      - ServiceIsRunning
       - Uninstall
-
-  - name: Install y Uninstall desde uninstaller.exe
-    description: La aplicación se debe instalar y desinstalar
-    execution:
-      targets: win7_only
-    phases:
-      - Install
-      - UninstallWithUninstaller
-  - name: Instalar y actualizar a través del servidor
-    description: La aplicación debe actualizarse de forma automática
-    execution:
-      targets: smoke_once_anywhere
-    phases:
-      - Install
-      - UpdateByWeb # Custom command
-      - RestartService
-  - name: Instalar e instalar encima
-    description: La aplicación se debe instalar y debe no dejar instalar encima de la que ya hay
-    phases:
-      - Install
-      - InstallAlredyInstalledError # Install when its alredy installed. Must give error
-      - InstallParameterError # Install with erroneous parameters. Must give error

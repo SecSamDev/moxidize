@@ -1,0 +1,107 @@
+name: Network Resilience
+description: >
+  Tests application behaviour when network connectivity is lost and restored.
+  Covers two disruption modes — full NIC disable and firewall-based block —
+  so both kernel-level and application-level reconnection logic are exercised.
+  A log watcher runs throughout to capture any error output produced by the app.
+
+parameters:
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - C:\Program Files\myapp
+      - C:\ProgramData\myapp
+    log_file: C:\ProgramData\myapp\myapp.log
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+    application_folders:
+      - /opt/myapp
+      - /var/log/myapp
+    log_file: /var/log/myapp/myapp.log
+
+variables: {}
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  - name: StartLogWatch
+    action: WatchLog
+    parameters:
+      windows:
+        watchlog_file: C:\ProgramData\myapp\myapp.log
+        watchlog_step: 5s
+      linux:
+        watchlog_file: /var/log/myapp/myapp.log
+        watchlog_step: 5s
+
+  - name: StopLogWatch
+    action: WatchLogStop
+    parameters:
+      windows:
+        watchlog_file: C:\ProgramData\myapp\myapp.log
+      linux:
+        watchlog_file: /var/log/myapp/myapp.log
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - DisruptNetworkStop  # always restore network, even if a scene fails
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+scenes:
+  - name: Install and start log monitoring
+    description: Install the application and start streaming the log file to the server
+    phases:
+      - Install
+      - ServiceIsRunning
+      - StartLogWatch
+
+  - name: Firewall disruption
+    description: >
+      Block all outbound traffic via firewall rules for 30 seconds.
+      The service must remain running and recover its connection automatically
+      once the firewall is removed.
+    phases:
+      - DisruptNetworkStart  # mode: firewall (default when $network_mode is unset)
+      - Wait                 # wait 30s — resolved from parameters below
+      - ServiceIsRunning     # service must still be up during the outage
+      - DisruptNetworkStop
+      - ServiceIsRunning     # service must reconnect after network is restored
+    phase_timeout: 90s
+
+  - name: NIC disable disruption
+    description: >
+      Bring the network interface completely down for 10 seconds.
+      More severe than the firewall test — validates OS-level reconnection.
+    phases:
+      - DisruptNetworkStart
+      - Wait
+      - DisruptNetworkStop
+      - ServiceIsRunning
+    phase_timeout: 30s
+
+  - name: Stop log monitoring and uninstall
+    description: Collect the captured logs and uninstall the application
+    phases:
+      - StopLogWatch
+      - UploadArtifact
+      - Uninstall

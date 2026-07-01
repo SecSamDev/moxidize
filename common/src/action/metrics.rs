@@ -7,6 +7,29 @@ use crate::{parameters::TestParameters, err::MoxidizeError};
 use super::{get_duration_field, get_f32_field, get_string_field, get_u64_field, names::*};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StartMetricsForProcess {
+    pub pid: u32,
+    pub sampling_frequency: Duration,
+}
+
+impl TryFrom<&TestParameters> for StartMetricsForProcess {
+    type Error = MoxidizeError;
+    fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
+        let pid = get_u64_field(params, "pid")
+            .map(|v| v as u32)?;
+        let sampling_frequency = get_duration_field(params, "metric_sample_freq")
+            .unwrap_or_else(|_| Duration::from_secs(1));
+        Ok(Self { pid, sampling_frequency })
+    }
+}
+impl TryFrom<TestParameters> for StartMetricsForProcess {
+    type Error = MoxidizeError;
+    fn try_from(value: TestParameters) -> Result<Self, MoxidizeError> {
+        (&value).try_into()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StartMetricsForService {
     /// Name of the service 
     pub service_name: String,
@@ -17,12 +40,20 @@ pub struct StartMetricsForService {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StopMetricsForService {
-    /// Name of the service 
+    /// Name of the service
     pub service_name: String,
     /// Max CPU permitted for the service in % (Max 1.0 for 1 core)
-    pub max_average_cpu : f32,
+    pub max_average_cpu: f32,
     /// Max PhysicalMemory permitted for the service in bytes
-    pub max_average_ram : u64
+    pub max_average_ram: u64,
+    /// Max p95 CPU permitted (0 = skip check)
+    pub max_p95_cpu: f32,
+    /// Max p95 RAM in bytes (0 = skip check)
+    pub max_p95_ram: u64,
+    /// CPU fraction that counts as a spike (0 = skip spike check)
+    pub spike_threshold: f32,
+    /// How many spikes are allowed before failing (0 = any spike fails)
+    pub max_spike_count: u32,
 }
 
 impl TryFrom<&TestParameters> for StopMetricsForService {
@@ -31,10 +62,18 @@ impl TryFrom<&TestParameters> for StopMetricsForService {
         let service_name = get_string_field(params, APP_SERVICE_NAME)?;
         let max_average_ram = get_u64_field(params, "metric_max_avg_ram")?;
         let max_average_cpu = get_f32_field(params, "metric_max_avg_cpu")?;
+        let max_p95_cpu = params.get("metric_max_p95_cpu").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
+        let max_p95_ram = params.get("metric_max_p95_ram").and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+        let spike_threshold = params.get("metric_spike_threshold").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
+        let max_spike_count = params.get("metric_max_spike_count").and_then(|v| u64::try_from(v).ok()).map(|v| v as u32).unwrap_or(0);
         Ok(Self {
             service_name,
             max_average_cpu,
             max_average_ram,
+            max_p95_cpu,
+            max_p95_ram,
+            spike_threshold,
+            max_spike_count,
         })
     }
 }
