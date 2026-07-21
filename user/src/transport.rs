@@ -46,6 +46,11 @@ pub fn connect_client(read_timeout: Duration) -> Result<WsClient, String> {
 
     let request = tungstenite::http::Request::builder()
         .uri(&route)
+        .header("Host", format!("{}:{}", SERVER_ADDRESS, SERVER_PORT))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
         .header("Authorization", format!("Bearer {}", token))
         .body(())
         .map_err(|e| format!("failed to build websocket request: {e}"))?;

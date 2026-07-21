@@ -1,9 +1,9 @@
 pub fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-    // Bridge `log::` macros into tracing so existing log::info!/warn!/error!
-    // calls are captured without changing call sites.
-    tracing_log::LogTracer::init().ok();
+    // `tracing_subscriber`'s "tracing-log" feature already bridges `log::` macros
+    // into tracing when `.init()` runs below; calling `tracing_log::LogTracer::init()`
+    // here too would set the `log` crate's global logger twice and panic.
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));
