@@ -45,6 +45,7 @@ From repo root:
 - Keep changes scoped and avoid touching generated `target/` outputs.
 - Update `Cargo.toml` and dependent imports together when crate names change.
 - For Windows installer changes, keep WiX product/service/file names aligned with produced binaries.
+- For Linux packaging changes, keep `.deb`/`.rpm` package/systemd unit names aligned with produced binaries. Building `.deb` packages requires `cargo-deb` on the build host (`cargo install cargo-deb`); building `.rpm` packages requires `cargo-generate-rpm` (`cargo install cargo-generate-rpm`).
 - Preserve existing architecture patterns:
   - server: actor + controller + service separation
   - agent: action modules grouped by concern (service, machine, metrics, install)
@@ -54,4 +55,5 @@ When changing product identity or artifact names, update:
 - root `README.md`
 - relevant `Cargo.toml` package names/dependencies
 - `agent/wix/main.wxs`
+- `agent/debian/`, `agent/rpm/`, `server/debian/`, `server/rpm/`, and the `[package.metadata.deb]` / `[package.metadata.generate-rpm]` sections in `agent/Cargo.toml` / `server/Cargo.toml` / `user/Cargo.toml` — the `.service` unit file is duplicated between `debian/` and `rpm/` per crate; keep both in sync
 - any xtask build assumptions in `xtask/src/build/`

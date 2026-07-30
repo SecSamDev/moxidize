@@ -19,3 +19,24 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 rpassword = "7"
 handlebars = "6"
+
+[package.metadata.deb]
+name = "moxidize-cli"
+maintainer = "SecSamDev <samuel.garces@protonmail.com>"
+copyright = "2026, SecSamDev"
+section = "utils"
+priority = "optional"
+extended-description = "Moxidize CLI: terminal client for controlling test scenario runs and viewing agent/app logs."
+depends = "$auto"
+assets = [
+    ["target/release/moxidize-cli", "/usr/bin/moxidize-cli", "755"],
+]
+
+[package.metadata.generate-rpm]
+name = "moxidize-cli"
+license = "MIT"
+summary = "Moxidize CLI: terminal client for controlling test scenario runs and viewing agent/app logs."
+auto-req = "no"
+assets = [
+    { source = "target/release/moxidize-cli", dest = "/usr/bin/moxidize-cli", mode = "755" },
+]

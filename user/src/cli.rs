@@ -16,6 +16,28 @@ pub enum ReportFormat {
     Template,
 }
 
+#[derive(clap::ValueEnum, Clone, Debug, Default)]
+pub enum ApiKeyRole {
+    #[default]
+    Tester,
+    Admin,
+    Builder,
+    VmSpawner,
+    VersionDetector,
+}
+
+impl ApiKeyRole {
+    fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::Tester => "tester",
+            Self::Admin => "admin",
+            Self::Builder => "builder",
+            Self::VmSpawner => "vm_spawner",
+            Self::VersionDetector => "version_detector",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "moxidize-cli", about = "Moxidize user interface (TUI + command mode)")]
 pub struct Cli {
@@ -32,6 +54,27 @@ pub enum Commands {
         username: String,
         #[arg(long)]
         password: Option<String>,
+    },
+    CreateApiKey {
+        #[arg(long, help = "Human-readable label for the key (e.g. 'ci-runner')")]
+        label: String,
+        #[arg(long, value_enum, default_value_t = ApiKeyRole::Tester)]
+        role: ApiKeyRole,
+    },
+    CreateAgentToken {
+        #[arg(long, help = "Agent's system UUID: 'cat /etc/machine-id' on Linux, \
+            '(Get-CimInstance Win32_ComputerSystemProduct).UUID' on Windows")]
+        agent_id: String,
+        #[arg(long, value_enum, default_value_t = ApiKeyRole::Tester)]
+        role: ApiKeyRole,
+    },
+    CreateEnrollmentToken {
+        #[arg(long, value_enum, default_value_t = ApiKeyRole::Tester)]
+        role: ApiKeyRole,
+        #[arg(long, help = "Maximum number of agents that may self-enroll with this token (unlimited if omitted)")]
+        max_uses: Option<u32>,
+        #[arg(long, help = "Lifetime of the enrollment token in seconds (never expires if omitted)")]
+        expires_in_secs: Option<i64>,
     },
     ListAgents,
     RemoveAgent {
@@ -137,10 +180,122 @@ pub fn run_login_command(username: String, password: Option<String>) -> Result<(
     Ok(())
 }
 
+pub fn run_create_api_key_command(label: String, role: ApiKeyRole, as_json: bool) -> Result<(), String> {
+    let session_token = crate::auth::load_session_token().map_err(|e| {
+        format!(
+            "No session token found. Run 'moxidize-cli login --username <admin-user>' first \
+             (an Admin account is required to create API keys). (Details: {e})"
+        )
+    })?;
+
+    let response = crate::transport::create_api_key(&session_token, &label, role.as_wire_str())
+        .map_err(|e| match e {
+            crate::transport::ApiKeyError::Forbidden => {
+                "Server rejected the request (403). Your session may be expired or you're not \
+                 logged in as an Admin. Run 'moxidize-cli login --username <admin-user>' and try again."
+                    .to_string()
+            }
+            crate::transport::ApiKeyError::Other(msg) => format!("failed to create API key: {msg}"),
+        })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&response).unwrap());
+    } else {
+        println!("Created API key (role={}):", response.role);
+        println!("{}", response.api_key);
+        println!();
+        println!("Use it via:");
+        println!("  export MOXIDIZE_TOKEN='{}'", response.api_key);
+        println!("or place it in the agent's token file (see agent/src/auth.rs — MOXIDIZE_TOKEN takes precedence).");
+    }
+    Ok(())
+}
+
+pub fn run_create_agent_token_command(agent_id: String, role: ApiKeyRole, as_json: bool) -> Result<(), String> {
+    let session_token = crate::auth::load_session_token().map_err(|e| {
+        format!(
+            "No session token found. Run 'moxidize-cli login --username <admin-user>' first \
+             (an Admin account is required to create agent tokens). (Details: {e})"
+        )
+    })?;
+
+    let response = crate::transport::create_agent_token(&session_token, &agent_id, role.as_wire_str())
+        .map_err(|e| match e {
+            crate::transport::ApiKeyError::Forbidden => {
+                "Server rejected the request (403). Your session may be expired or you're not \
+                 logged in as an Admin. Run 'moxidize-cli login --username <admin-user>' and try again."
+                    .to_string()
+            }
+            crate::transport::ApiKeyError::Other(msg) => format!("failed to create agent token: {msg}"),
+        })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&response).unwrap());
+    } else {
+        println!("Created agent token (agent_id={}, role={}):", response.agent_id, response.role);
+        println!("{}", response.agent_token);
+        println!();
+        println!("On the target machine, either:");
+        println!("  export MOXIDIZE_TOKEN='{}'", response.agent_token);
+        println!("or write it to the agent's token file (agent/src/auth.rs — MOXIDIZE_TOKEN takes precedence):");
+        println!("  Linux:   /opt/moxidize/agent.token");
+        println!("  Windows: C:\\ProgramData\\Moxidize\\agent.token");
+    }
+    Ok(())
+}
+
+pub fn run_create_enrollment_token_command(
+    role: ApiKeyRole,
+    max_uses: Option<u32>,
+    expires_in_secs: Option<i64>,
+    as_json: bool,
+) -> Result<(), String> {
+    let session_token = crate::auth::load_session_token().map_err(|e| {
+        format!(
+            "No session token found. Run 'moxidize-cli login --username <admin-user>' first \
+             (an Admin account is required to create enrollment tokens). (Details: {e})"
+        )
+    })?;
+
+    let response = crate::transport::create_enrollment_token(&session_token, role.as_wire_str(), max_uses, expires_in_secs)
+        .map_err(|e| match e {
+            crate::transport::ApiKeyError::Forbidden => {
+                "Server rejected the request (403). Your session may be expired or you're not \
+                 logged in as an Admin. Run 'moxidize-cli login --username <admin-user>' and try again."
+                    .to_string()
+            }
+            crate::transport::ApiKeyError::Other(msg) => format!("failed to create enrollment token: {msg}"),
+        })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&response).unwrap());
+    } else {
+        println!(
+            "Created enrollment token (role={}, max_uses={:?}, expires_at={:?}):",
+            response.role, response.max_uses, response.expires_at
+        );
+        println!("{}", response.enrollment_token);
+        println!();
+        println!("Paste it into .cargo/config.toml's [env] table as MOXIDIZE_ENROLL_TOKEN,");
+        println!("then rebuild the agent for Linux/Windows. Any machine running that binary");
+        println!("will self-enroll on first start and receive its own unique agent token.");
+    }
+    Ok(())
+}
+
 pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) {
     match command {
         Commands::Login { .. } => {
             eprintln!("login is handled directly before websocket connection");
+        }
+        Commands::CreateApiKey { .. } => {
+            eprintln!("create-api-key is handled directly before websocket connection");
+        }
+        Commands::CreateAgentToken { .. } => {
+            eprintln!("create-agent-token is handled directly before websocket connection");
+        }
+        Commands::CreateEnrollmentToken { .. } => {
+            eprintln!("create-enrollment-token is handled directly before websocket connection");
         }
         Commands::ListAgents => run_single_action(client, UserAction::EnumerateAgents, as_json),
         Commands::RemoveAgent { id } => {

@@ -4,12 +4,13 @@ use actix_web::{
 };
 use actix_web_actors::ws;
 use moxidize_core::api::agent::{AgentCapabilities, AgentRole, ConnectAgent, VmTemplate, PROTOCOL_VERSION};
-use moxidize_core::api::auth::AuthError;
+use moxidize_core::api::auth::{AuthError, Token, TokenMetadata, TokenType};
 
 use crate::{actors, state::ServerState};
 
 pub fn agent_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_agent/connect").route(web::get().to(connect_agent)))
+        .service(web::resource("/_agent/enroll").route(web::post().to(enroll_agent)))
         .service(
             web::resource("/_agent/file/{filename}")
                 .route(web::get().to(download_file))
@@ -123,6 +124,64 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
     }
 
     Ok(())
+}
+
+/// Self-enrollment endpoint: an agent presents a shared enrollment token
+/// (compiled into the agent binary) plus its identity headers, and receives
+/// back a brand-new unique Agent token bound to its own agent_id.
+async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
+    let auth_header = match req.headers().get("Authorization").and_then(|v| v.to_str().ok()) {
+        Some(v) => v,
+        None => return HttpResponse::Unauthorized().finish(),
+    };
+    let token_str = match auth_header.strip_prefix("Bearer ") {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().json(serde_json::json!({ "error": "Expected 'Bearer {token}'" })),
+    };
+
+    let enrollment = match state.token_store.consume_enrollment_token(token_str).await {
+        Ok(v) => v,
+        Err(AuthError::TokenNotFound) => return HttpResponse::Unauthorized().finish(),
+        Err(AuthError::TokenExpired) => return HttpResponse::Gone().json(serde_json::json!({ "error": "enrollment token expired" })),
+        Err(AuthError::EnrollmentExhausted) => return HttpResponse::Gone().json(serde_json::json!({ "error": "enrollment token has no remaining uses" })),
+        Err(e) => {
+            log::warn!("enroll_agent: enrollment token validation failed: {}", e);
+            return HttpResponse::Forbidden().finish();
+        }
+    };
+
+    let info = match agent_info(&req) {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().json(serde_json::json!({ "error": "missing agent identity headers" })),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let key_str = format!("Agent::{:x}::{}", now, info.id.replace(' ', "_"));
+    let token = Token::Agent(key_str.clone());
+    let metadata = TokenMetadata {
+        token_type: TokenType::Agent,
+        agent_id: Some(info.id.clone()),
+        user_id: None,
+        role: enrollment.role,
+        created_at: now,
+        expires_at: None,
+        remaining_uses: None,
+    };
+
+    if let Err(e) = state.token_store.add_token(token, metadata).await {
+        log::error!("enroll_agent: failed to mint agent token: {}", e);
+        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to mint agent token" }));
+    }
+    state.token_store.save().await;
+
+    log::info!("Agent {} self-enrolled via enrollment token", info.id);
+
+    let role_str: &str = enrollment.role.into();
+    HttpResponse::Ok().json(serde_json::json!({ "agent_token": key_str, "agent_id": info.id, "role": role_str }))
 }
 
 async fn download_file(

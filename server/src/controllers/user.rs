@@ -19,6 +19,8 @@ pub fn user_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_user/run").route(web::post().to(quick_run)));
     cfg.service(web::resource("/_user/reload").route(web::post().to(reload_scenarios)));
     cfg.service(web::resource("/_user/apikey").route(web::post().to(create_api_key)));
+    cfg.service(web::resource("/_user/agenttoken").route(web::post().to(create_agent_token)));
+    cfg.service(web::resource("/_user/enrolltoken").route(web::post().to(create_enrollment_token)));
     // REST query API
     cfg.service(web::resource("/_user/runs").route(web::get().to(list_runs)));
     cfg.service(web::resource("/_user/runs/{run_id}").route(web::get().to(get_run)));
@@ -97,6 +99,7 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
         role,
         created_at: now,
         expires_at: Some(now + expires_in),
+        remaining_uses: None,
     };
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
@@ -258,17 +261,139 @@ async fn create_api_key(req: HttpRequest, body: Json<CreateApiKeyRequest>, state
         role,
         created_at: now,
         expires_at: None,
+        remaining_uses: None,
     };
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
         log::error!("Failed to create API key: {}", e);
         return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create API key" }));
     }
+    state.token_store.save().await;
 
     let role_str: &str = role.into();
     HttpResponse::Ok().json(serde_json::json!({ "api_key": key_str, "role": role_str }))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateAgentTokenRequest {
+    /// Agent identifier the token will be bound to. Must match the
+    /// `Agent-Id` header the agent sends when connecting (its system UUID:
+    /// `/etc/machine-id` on Linux, SMBIOS firmware UUID on Windows).
+    agent_id: String,
+    /// Optional role for the agent: "tester" (default), "admin", "builder", "vm_spawner", "version_detector"
+    #[serde(default)]
+    role: Option<String>,
+}
+
+async fn create_agent_token(req: HttpRequest, body: Json<CreateAgentTokenRequest>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
+        log::warn!("create_agent_token auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+
+    if body.agent_id.trim().is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({ "error": "agent_id must not be empty" }));
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let role = match body.role.as_deref() {
+        Some("admin") => PrincipalRole::Admin,
+        Some("builder") => PrincipalRole::Builder,
+        Some("vm_spawner") => PrincipalRole::VmSpawner,
+        Some("version_detector") => PrincipalRole::VersionDetector,
+        _ => PrincipalRole::Tester,
+    };
+
+    let key_str = format!("Agent::{:x}::{}", now, body.agent_id.replace(' ', "_"));
+    let token = Token::Agent(key_str.clone());
+    let metadata = TokenMetadata {
+        token_type: TokenType::Agent,
+        agent_id: Some(body.agent_id.clone()),
+        user_id: None,
+        role,
+        created_at: now,
+        expires_at: None,
+        remaining_uses: None,
+    };
+
+    if let Err(e) = state.token_store.add_token(token, metadata).await {
+        log::error!("Failed to create agent token: {}", e);
+        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create agent token" }));
+    }
+    state.token_store.save().await;
+
+    let role_str: &str = role.into();
+    HttpResponse::Ok().json(serde_json::json!({ "agent_token": key_str, "agent_id": body.agent_id, "role": role_str }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEnrollmentTokenRequest {
+    /// Optional role granted to agents that self-enroll with this token: "tester" (default), "admin", "builder", "vm_spawner", "version_detector"
+    #[serde(default)]
+    role: Option<String>,
+    /// Optional maximum number of agents that may enroll with this token. None = unlimited.
+    #[serde(default)]
+    max_uses: Option<u32>,
+    /// Optional lifetime of the enrollment token in seconds. None = never expires.
+    #[serde(default)]
+    expires_in_secs: Option<i64>,
+}
+
+async fn create_enrollment_token(req: HttpRequest, body: Json<CreateEnrollmentTokenRequest>, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
+        log::warn!("create_enrollment_token auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let role = match body.role.as_deref() {
+        Some("admin") => PrincipalRole::Admin,
+        Some("builder") => PrincipalRole::Builder,
+        Some("vm_spawner") => PrincipalRole::VmSpawner,
+        Some("version_detector") => PrincipalRole::VersionDetector,
+        _ => PrincipalRole::Tester,
+    };
+
+    let expires_at = body.expires_in_secs.map(|secs| now + secs);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let key_str = format!("Enroll::{:x}", nanos);
+    let token = Token::Enrollment(key_str.clone());
+    let metadata = TokenMetadata {
+        token_type: TokenType::Enrollment,
+        agent_id: None,
+        user_id: None,
+        role,
+        created_at: now,
+        expires_at,
+        remaining_uses: body.max_uses,
+    };
+
+    if let Err(e) = state.token_store.add_token(token, metadata).await {
+        log::error!("Failed to create enrollment token: {}", e);
+        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create enrollment token" }));
+    }
+    state.token_store.save().await;
+
+    let role_str: &str = role.into();
+    HttpResponse::Ok().json(serde_json::json!({
+        "enrollment_token": key_str,
+        "role": role_str,
+        "max_uses": body.max_uses,
+        "expires_at": expires_at,
+    }))
+}
 
 /// Validate token and require the principal to satisfy `required_role`.
 async fn validate_user_token_role(req: &HttpRequest, state: &ServerState, required_role: PrincipalRole) -> Result<String, AuthError> {

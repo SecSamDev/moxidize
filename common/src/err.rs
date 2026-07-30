@@ -131,6 +131,7 @@ impl From<AuthError> for MoxidizeError {
             AuthError::TokenExpired => MoxidizeError::Unauthorized("Token expired".to_string()),
             AuthError::InvalidFormat(s) => MoxidizeError::Unauthorized(format!("Invalid token format: {s}")),
             AuthError::AuthenticationFailed(s) => MoxidizeError::Unauthorized(format!("Authentication failed: {s}")),
+            AuthError::EnrollmentExhausted => MoxidizeError::Unauthorized("Enrollment token has no remaining uses".to_string()),
             AuthError::Internal(s) => MoxidizeError::Other(format!("Internal auth error: {s}")),
         }
     }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Moxidize Server (distributed test automation orchestrator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=moxidize
+Group=moxidize
+WorkingDirectory=/opt/moxidize-server/data
+EnvironmentFile=/opt/moxidize-server/moxidize.env
+ExecStart=/opt/moxidize-server/moxidize-server
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/moxidize-server/data /opt/moxidize-server/logs
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

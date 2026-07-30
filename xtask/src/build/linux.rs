@@ -35,7 +35,86 @@ pub fn build_server(params: BuildParameters) {
     assert!(cargo_build.success());
 }
 
-pub fn build_installer(_params: BuildParameters) {}
+pub fn build_installer(params: BuildParameters) {
+    build_agent(params.clone());
+    build_deb(&params, &super::agent_dir());
+    build_rpm(&params, &super::agent_dir());
+    build_server(params.clone());
+    build_deb(&params, &super::server_dir());
+    build_rpm(&params, &super::server_dir());
+    build_user(params.clone());
+    build_deb(&params, &super::user_dir());
+    build_rpm(&params, &super::user_dir());
+}
+
+fn build_deb(params: &BuildParameters, project_dir: &PathBuf) {
+    let cargo_target = super::cargo_target(params);
+    let target_dir = super::target_dir(params);
+    let mut args = vec![
+        "deb".to_string(),
+        "--no-build".to_string(),
+        "--target".to_string(),
+        cargo_target.to_string(),
+    ];
+    if let Some(version) = &params.version {
+        args.push("--deb-version".to_string());
+        args.push(version.clone());
+    }
+    let status = std::process::Command::new("cargo")
+        .current_dir(project_dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args(&args)
+        .status();
+    warn_on_package_failure(status, "cargo-deb", "cargo install cargo-deb", project_dir);
+}
+
+fn build_rpm(params: &BuildParameters, project_dir: &PathBuf) {
+    let cargo_target = super::cargo_target(params);
+    let target_dir = super::target_dir(params);
+    let mut args = vec![
+        "generate-rpm".to_string(),
+        "--target".to_string(),
+        cargo_target.to_string(),
+    ];
+    if let Some(version) = &params.version {
+        args.push("-s".to_string());
+        args.push(format!("version = \"{}\"", version));
+    }
+    let status = std::process::Command::new("cargo")
+        .current_dir(project_dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args(&args)
+        .status();
+    warn_on_package_failure(
+        status,
+        "cargo-generate-rpm",
+        "cargo install cargo-generate-rpm",
+        project_dir,
+    );
+}
+
+fn warn_on_package_failure(
+    status: std::io::Result<std::process::ExitStatus>,
+    tool_name: &str,
+    install_hint: &str,
+    project_dir: &PathBuf,
+) {
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!(
+                "Warning: {tool_name} failed for {} (exit status: {status}). Skipping this package. Is it installed? `{install_hint}`",
+                project_dir.display()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: could not run {tool_name} for {} ({err}). Skipping this package. Is it installed? `{install_hint}`",
+                project_dir.display()
+            );
+        }
+    }
+}
 
 pub fn build_user(params: BuildParameters) {
     let project_dir = super::user_dir();

@@ -23,6 +23,11 @@ pub trait TokenStore: Send + Sync {
     /// Get metadata for a token without checking expiration
     async fn get_metadata(&self, token_str: &str) -> Result<TokenMetadata, AuthError>;
 
+    /// Atomically validate an enrollment token and consume one use.
+    /// Returns the metadata as it was *before* the decrement (for reading `role`).
+    /// Removes the token from the store once its uses are exhausted.
+    async fn consume_enrollment_token(&self, token_str: &str) -> Result<TokenMetadata, AuthError>;
+
     /// Persist durable tokens (ApiKey) to disk. No-op for stores without a backing file.
     async fn save(&self) {}
 }
@@ -42,8 +47,8 @@ impl InMemoryTokenStore {
         }
     }
 
-    /// Create a store that loads existing API keys from `path` on startup and
-    /// saves them back on `save()`. Other token types (Agent, Session) are
+    /// Create a store that loads existing API keys and agent tokens from
+    /// `path` on startup and saves them back on `save()`. Session tokens are
     /// ephemeral and are intentionally not persisted.
     pub fn with_persist_path(path: PathBuf) -> Self {
         let mut initial: HashMap<String, TokenMetadata> = HashMap::new();
@@ -54,13 +59,13 @@ impl InMemoryTokenStore {
                         let now = now_unix_secs();
                         let count_before = loaded.len();
                         for (k, v) in loaded {
-                            if v.token_type == TokenType::ApiKey {
+                            if matches!(v.token_type, TokenType::ApiKey | TokenType::Agent | TokenType::Enrollment) {
                                 if v.expires_at.map_or(true, |exp| exp > now) {
                                     initial.insert(k, v);
                                 }
                             }
                         }
-                        log::info!("Loaded {}/{} API key token(s) from {}", initial.len(), count_before, path.display());
+                        log::info!("Loaded {}/{} persisted token(s) from {}", initial.len(), count_before, path.display());
                     }
                     Err(e) => log::warn!("Cannot parse token store at {}: {}", path.display(), e),
                 },
@@ -148,6 +153,44 @@ impl TokenStore for InMemoryTokenStore {
         Ok(self.tokens.read().await.contains_key(token_str))
     }
 
+    async fn consume_enrollment_token(&self, token_str: &str) -> Result<TokenMetadata, AuthError> {
+        let _token = Token::parse(token_str).map_err(AuthError::InvalidFormat)?;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| AuthError::Internal("System time error".to_string()))?
+            .as_secs() as i64;
+
+        let mut tokens = self.tokens.write().await;
+        let metadata = tokens.get(token_str).ok_or(AuthError::TokenNotFound)?;
+
+        if metadata.token_type != TokenType::Enrollment {
+            return Err(AuthError::InvalidFormat("not an enrollment token".to_string()));
+        }
+        if let Some(expires_at) = metadata.expires_at {
+            if now > expires_at {
+                return Err(AuthError::TokenExpired);
+            }
+        }
+        if metadata.remaining_uses == Some(0) {
+            return Err(AuthError::EnrollmentExhausted);
+        }
+
+        let result = metadata.clone();
+        match metadata.remaining_uses {
+            Some(1) => {
+                tokens.remove(token_str);
+            }
+            Some(n) => {
+                let entry = tokens.get_mut(token_str).expect("checked above");
+                entry.remaining_uses = Some(n - 1);
+            }
+            None => {}
+        }
+
+        Ok(result)
+    }
+
     async fn get_metadata(&self, token_str: &str) -> Result<TokenMetadata, AuthError> {
         self.tokens
             .read()
@@ -166,7 +209,7 @@ impl TokenStore for InMemoryTokenStore {
             .await
             .iter()
             .filter(|(_, meta)| {
-                meta.token_type == TokenType::ApiKey
+                matches!(meta.token_type, TokenType::ApiKey | TokenType::Agent | TokenType::Enrollment)
                     && meta.expires_at.map_or(true, |exp| exp > now)
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -176,7 +219,7 @@ impl TokenStore for InMemoryTokenStore {
                 if let Err(e) = std::fs::write(path, json) {
                     log::error!("Cannot save token store to {}: {}", path.display(), e);
                 } else {
-                    log::info!("Saved {} API key token(s) to {}", snapshot.len(), path.display());
+                    log::info!("Saved {} token(s) to {}", snapshot.len(), path.display());
                 }
             }
             Err(e) => log::error!("Cannot serialize token store: {}", e),
@@ -204,6 +247,7 @@ mod tests {
             role: PrincipalRole::Tester,
             created_at: now,
             expires_at: None,
+        remaining_uses: None,
         };
 
         store.add_token(token.clone(), metadata.clone()).await.unwrap();
@@ -237,6 +281,7 @@ mod tests {
             role: PrincipalRole::Tester,
             created_at: now - 100,
             expires_at: Some(now - 50), // Expired 50 seconds ago
+            remaining_uses: None,
         };
 
         store.add_token(token.clone(), metadata).await.unwrap();
@@ -261,6 +306,7 @@ mod tests {
             role: PrincipalRole::Admin,
             created_at: now,
             expires_at: None,
+        remaining_uses: None,
         };
 
         store.add_token(token.clone(), metadata).await.unwrap();

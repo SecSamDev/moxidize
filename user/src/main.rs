@@ -20,6 +20,27 @@ fn main() -> io::Result<()> {
             }
             return Ok(());
         }
+        if let crate::cli::Commands::CreateApiKey { label, role } = command {
+            if let Err(e) = crate::cli::run_create_api_key_command(label, role, cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::CreateAgentToken { agent_id, role } = command {
+            if let Err(e) = crate::cli::run_create_agent_token_command(agent_id, role, cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::CreateEnrollmentToken { role, max_uses, expires_in_secs } = command {
+            if let Err(e) = crate::cli::run_create_enrollment_token_command(role, max_uses, expires_in_secs, cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
 
         let mut client = match transport::connect_client(Duration::from_secs_f32(0.05)) {
             Ok(v) => v,

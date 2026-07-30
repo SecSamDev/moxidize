@@ -1,0 +1,14 @@
+[Unit]
+Description=Moxidize Agent service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/moxidize/moxidize-agent
+WorkingDirectory=/opt/moxidize
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

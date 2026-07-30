@@ -27,3 +27,43 @@ bcrypt = "0.15"
 
 [dev-dependencies]
 httpmock = "0.7"
+
+[package.metadata.deb]
+name = "moxidize-server"
+maintainer = "SecSamDev <samuel.garces@protonmail.com>"
+copyright = "2026, SecSamDev"
+section = "utils"
+priority = "optional"
+extended-description = "Moxidize orchestration server: loads scenarios, assigns work to connected agents, and records run state."
+depends = "$auto"
+assets = [
+    ["target/release/moxidize-server", "/opt/moxidize-server/moxidize-server", "755"],
+]
+maintainer-scripts = "debian"
+systemd-units = { unit-name = "moxidize-server", enable = true, start = true }
+
+[package.metadata.generate-rpm]
+name = "moxidize-server"
+license = "MIT"
+summary = "Moxidize orchestration server: loads scenarios, assigns work to connected agents, and records run state."
+auto-req = "no"
+assets = [
+    { source = "target/release/moxidize-server", dest = "/opt/moxidize-server/moxidize-server", mode = "755" },
+    { source = "rpm/moxidize-server.service", dest = "/usr/lib/systemd/system/moxidize-server.service", mode = "644" },
+]
+post_install_script = """
+systemctl daemon-reload || :
+systemctl enable --now moxidize-server.service || :
+"""
+pre_uninstall_script = """
+if [ "$1" = "0" ]; then
+  systemctl stop moxidize-server.service || :
+  systemctl disable moxidize-server.service || :
+fi
+"""
+post_uninstall_script = """
+systemctl daemon-reload || :
+if [ "$1" -ge "1" ]; then
+  systemctl try-restart moxidize-server.service || :
+fi
+"""

@@ -135,9 +135,22 @@ fn build_agent_registration(state: &AgentState) -> ConnectAgent {
 }
 
 fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
-    // Load authentication token
-    let token = crate::auth::load_agent_token()
-        .map_err(|_| tungstenite::Error::AlreadyClosed)?;
+    // Load authentication token, self-enrolling via a compiled-in bootstrap
+    // token (see `crate::auth::load_enrollment_token`) if no per-agent token
+    // has been saved yet.
+    let token = match crate::auth::load_agent_token() {
+        Ok(t) => t,
+        Err(e) => match crate::auth::load_enrollment_token() {
+            Some(enroll_token) => enroll_agent(state, enroll_token).map_err(|e| {
+                log::warn!("Agent enrollment failed: {}", e);
+                tungstenite::Error::AlreadyClosed
+            })?,
+            None => {
+                log::warn!("{}", e);
+                return Err(tungstenite::Error::AlreadyClosed);
+            }
+        },
+    };
 
     let registration = build_agent_registration(state);
     let route = format!("wss://{}:{}/_agent/connect", SERVER_ADDRESS, SERVER_PORT);
@@ -198,6 +211,44 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
     }
     log::info!("Agent connected to: {}", route);
     Ok(client)
+}
+
+/// Self-enroll using the shared bootstrap token compiled into this binary,
+/// exchanging it for a unique per-agent token which is then saved to disk
+/// via `crate::auth::save_agent_token` for all future connections.
+fn enroll_agent(state: &AgentState, enroll_token: &str) -> Result<String, MoxidizeError> {
+    #[derive(serde::Deserialize)]
+    struct EnrollResponse {
+        agent_token: String,
+    }
+
+    let registration = build_agent_registration(state);
+    let url = format!("https://{}:{}/_agent/enroll", SERVER_ADDRESS, SERVER_PORT);
+    let response = crate::api::CLIENT
+        .with_borrow(|client| {
+            client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", enroll_token))
+                .header("Agent-Id", registration.id.clone())
+                .header("Agent-Host", registration.hostname.clone())
+                .header("Agent-Arch", Into::<&str>::into(registration.arch.clone()))
+                .header("Agent-Os", Into::<&str>::into(registration.os.clone()))
+                .header("Agent-Role", Into::<&str>::into(registration.role.clone()))
+                .send()
+        })
+        .map_err(|e| MoxidizeError::Io(format!("Enrollment request failed: {}", e)))?;
+
+    let response = response
+        .error_for_status()
+        .map_err(|e| MoxidizeError::Other(format!("Enrollment rejected by server: {}", e)))?;
+
+    let parsed: EnrollResponse = response
+        .json()
+        .map_err(|e| MoxidizeError::Other(format!("Cannot parse enrollment response: {}", e)))?;
+
+    crate::auth::save_agent_token(&parsed.agent_token)?;
+    log::info!("Agent self-enrolled as {}; per-agent token saved", registration.id);
+    Ok(parsed.agent_token)
 }
 
 fn on_start_service(state : &mut AgentState, client : &mut WsClient) -> Option<bool> {

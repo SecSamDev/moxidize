@@ -35,6 +35,20 @@ pub fn load_agent_token() -> MoxidizeResult<String> {
     ))
 }
 
+/// Enrollment token compiled into this binary at build time (see
+/// `.cargo/config.toml`'s `[env]` table). Empty if this build has none.
+const COMPILED_ENROLL_TOKEN: &str = env!("MOXIDIZE_ENROLL_TOKEN");
+
+/// Returns the shared enrollment (bootstrap) token compiled into this binary,
+/// used to self-register with the server when no per-agent token exists yet.
+pub fn load_enrollment_token() -> Option<&'static str> {
+    if COMPILED_ENROLL_TOKEN.is_empty() {
+        None
+    } else {
+        Some(COMPILED_ENROLL_TOKEN)
+    }
+}
+
 /// Save the agent authentication token to file
 pub fn save_agent_token(token: &str) -> MoxidizeResult<PathBuf> {
     let token_path = create_file_path_in_workspace(TOKEN_FILE_NAME);

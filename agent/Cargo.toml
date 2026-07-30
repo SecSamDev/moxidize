@@ -44,3 +44,43 @@ features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.26", features = ["signal"]}
 libc = "0.2"
+
+[package.metadata.deb]
+name = "moxidize-agent"
+maintainer = "SecSamDev <samuel.garces@protonmail.com>"
+copyright = "2026, SecSamDev"
+section = "utils"
+priority = "optional"
+extended-description = "Moxidize test agent: executes platform-specific test actions and reports results back to the moxidize server."
+depends = "$auto"
+assets = [
+    ["target/release/moxidize-agent", "/opt/moxidize/moxidize-agent", "755"],
+]
+maintainer-scripts = "debian"
+systemd-units = { unit-name = "moxidize-agent", enable = true, start = true }
+
+[package.metadata.generate-rpm]
+name = "moxidize-agent"
+license = "MIT"
+summary = "Moxidize test agent: executes platform-specific test actions and reports results back to the moxidize server."
+auto-req = "no"
+assets = [
+    { source = "target/release/moxidize-agent", dest = "/opt/moxidize/moxidize-agent", mode = "755" },
+    { source = "rpm/moxidize-agent.service", dest = "/usr/lib/systemd/system/moxidize-agent.service", mode = "644" },
+]
+post_install_script = """
+systemctl daemon-reload || :
+systemctl enable --now moxidize-agent.service || :
+"""
+pre_uninstall_script = """
+if [ "$1" = "0" ]; then
+  systemctl stop moxidize-agent.service || :
+  systemctl disable moxidize-agent.service || :
+fi
+"""
+post_uninstall_script = """
+systemctl daemon-reload || :
+if [ "$1" -ge "1" ]; then
+  systemctl try-restart moxidize-agent.service || :
+fi
+"""

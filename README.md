@@ -253,6 +253,21 @@ For the installer its needed [WixV3](https://wixtoolset.org/docs/wix3/) and [car
 
 `cargo xtask build-installer --target-dir "~\BuildDir\Moxidize\Agent"`
 
+### Build Linux packages (deb + rpm)
+
+On Linux, `build-installer` produces both `.deb` and `.rpm` packages for the agent, server, and CLI. It requires [cargo-deb](https://github.com/kornelski/cargo-deb) and [cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm) on the build host:
+
+```
+cargo install cargo-deb
+cargo install cargo-generate-rpm
+```
+
+Then run:
+
+`cargo xtask build-installer --target-os linux --target-dir "~/BuildDir/Moxidize"`
+
+This builds each crate and packages it with both formats, using the `[package.metadata.deb]` / `[package.metadata.generate-rpm]` sections in each crate's `Cargo.toml`. The agent and server packages also install and enable a systemd service (unit files under `agent/debian/` + `agent/rpm/`, and `server/debian/` + `server/rpm/`).
+
 ### Build server
 
 `cargo xtask build-server --target-dir "~\BuildDir\Moxidize\Server"`

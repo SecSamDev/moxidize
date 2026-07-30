@@ -9,6 +9,8 @@ pub enum Token {
     Session(String),
     /// API key for task submission (format: user-defined string)
     ApiKey(String),
+    /// Shared bootstrap token used by agents to self-enroll (format: "Enroll::{hex_string}::{suffix}")
+    Enrollment(String),
 }
 
 impl Token {
@@ -18,6 +20,8 @@ impl Token {
             Ok(Token::Agent(token_str.to_string()))
         } else if token_str.starts_with("Session::") {
             Ok(Token::Session(token_str.to_string()))
+        } else if token_str.starts_with("Enroll::") {
+            Ok(Token::Enrollment(token_str.to_string()))
         } else if !token_str.is_empty() {
             // Generic API key
             Ok(Token::ApiKey(token_str.to_string()))
@@ -32,6 +36,7 @@ impl Token {
             Token::Agent(s) => s,
             Token::Session(s) => s,
             Token::ApiKey(s) => s,
+            Token::Enrollment(s) => s,
         }
     }
 }
@@ -51,6 +56,9 @@ pub struct TokenMetadata {
     pub created_at: i64,
     /// Expiration timestamp (Unix seconds), None for indefinite
     pub expires_at: Option<i64>,
+    /// Remaining uses (Enrollment tokens only); None means unlimited
+    #[serde(default)]
+    pub remaining_uses: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +66,7 @@ pub enum TokenType {
     Agent,
     Session,
     ApiKey,
+    Enrollment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +127,8 @@ pub enum AuthError {
     },
     /// Authentication failed (e.g., bad credentials)
     AuthenticationFailed(String),
+    /// Enrollment token has no remaining uses
+    EnrollmentExhausted,
     /// Internal error
     Internal(String),
 }
@@ -130,6 +141,7 @@ impl std::fmt::Display for AuthError {
             AuthError::InvalidFormat(s) => write!(f, "Invalid token format: {}", s),
             AuthError::PermissionDenied { reason } => write!(f, "Permission denied: {}", reason),
             AuthError::AuthenticationFailed(s) => write!(f, "Authentication failed: {}", s),
+            AuthError::EnrollmentExhausted => write!(f, "Enrollment token has no remaining uses"),
             AuthError::Internal(s) => write!(f, "Internal auth error: {}", s),
         }
     }

@@ -101,6 +101,133 @@ pub fn authenticate_user(username: &str, password: &str) -> Result<AuthResponse,
         .map_err(|e| format!("failed to parse auth response: {e}"))
 }
 
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct CreateApiKeyResponse {
+    pub api_key: String,
+    pub role: String,
+}
+
+pub enum ApiKeyError {
+    Forbidden,
+    Other(String),
+}
+
+pub fn create_api_key(session_token: &str, label: &str, role: &str) -> Result<CreateApiKeyResponse, ApiKeyError> {
+    let cert = Certificate::from_pem(SERVER_CERTIFICATE)
+        .map_err(|e| ApiKeyError::Other(format!("invalid CA certificate: {e}")))?;
+
+    let client = Client::builder()
+        .https_only(true)
+        .use_rustls_tls()
+        .add_root_certificate(cert)
+        .build()
+        .map_err(|e| ApiKeyError::Other(format!("failed to build client: {e}")))?;
+
+    let route = format!("https://{}:{}/_user/apikey", SERVER_ADDRESS, SERVER_PORT);
+    let response = client
+        .post(route)
+        .header("Authorization", format!("Bearer {session_token}"))
+        .json(&serde_json::json!({ "label": label, "role": role }))
+        .send()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(ApiKeyError::Forbidden);
+    }
+
+    let response = response
+        .error_for_status()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    response
+        .json::<CreateApiKeyResponse>()
+        .map_err(|e| ApiKeyError::Other(format!("failed to parse response: {e}")))
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct CreateAgentTokenResponse {
+    pub agent_token: String,
+    pub agent_id: String,
+    pub role: String,
+}
+
+pub fn create_agent_token(session_token: &str, agent_id: &str, role: &str) -> Result<CreateAgentTokenResponse, ApiKeyError> {
+    let cert = Certificate::from_pem(SERVER_CERTIFICATE)
+        .map_err(|e| ApiKeyError::Other(format!("invalid CA certificate: {e}")))?;
+
+    let client = Client::builder()
+        .https_only(true)
+        .use_rustls_tls()
+        .add_root_certificate(cert)
+        .build()
+        .map_err(|e| ApiKeyError::Other(format!("failed to build client: {e}")))?;
+
+    let route = format!("https://{}:{}/_user/agenttoken", SERVER_ADDRESS, SERVER_PORT);
+    let response = client
+        .post(route)
+        .header("Authorization", format!("Bearer {session_token}"))
+        .json(&serde_json::json!({ "agent_id": agent_id, "role": role }))
+        .send()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(ApiKeyError::Forbidden);
+    }
+
+    let response = response
+        .error_for_status()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    response
+        .json::<CreateAgentTokenResponse>()
+        .map_err(|e| ApiKeyError::Other(format!("failed to parse response: {e}")))
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct CreateEnrollmentTokenResponse {
+    pub enrollment_token: String,
+    pub role: String,
+    pub max_uses: Option<u32>,
+    pub expires_at: Option<i64>,
+}
+
+pub fn create_enrollment_token(
+    session_token: &str,
+    role: &str,
+    max_uses: Option<u32>,
+    expires_in_secs: Option<i64>,
+) -> Result<CreateEnrollmentTokenResponse, ApiKeyError> {
+    let cert = Certificate::from_pem(SERVER_CERTIFICATE)
+        .map_err(|e| ApiKeyError::Other(format!("invalid CA certificate: {e}")))?;
+
+    let client = Client::builder()
+        .https_only(true)
+        .use_rustls_tls()
+        .add_root_certificate(cert)
+        .build()
+        .map_err(|e| ApiKeyError::Other(format!("failed to build client: {e}")))?;
+
+    let route = format!("https://{}:{}/_user/enrolltoken", SERVER_ADDRESS, SERVER_PORT);
+    let response = client
+        .post(route)
+        .header("Authorization", format!("Bearer {session_token}"))
+        .json(&serde_json::json!({ "role": role, "max_uses": max_uses, "expires_in_secs": expires_in_secs }))
+        .send()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(ApiKeyError::Forbidden);
+    }
+
+    let response = response
+        .error_for_status()
+        .map_err(|e| ApiKeyError::Other(format!("request failed: {e}")))?;
+
+    response
+        .json::<CreateEnrollmentTokenResponse>()
+        .map_err(|e| ApiKeyError::Other(format!("failed to parse response: {e}")))
+}
+
 pub fn process_message(client: &mut WsClient) -> Result<UserActionResponse, Box<tungstenite::Error>> {
     let msg = match client.read() {
         Ok(v) => v,
