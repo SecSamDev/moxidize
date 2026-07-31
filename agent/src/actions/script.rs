@@ -4,7 +4,9 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-pub fn run_script(parameters: &TestParameters) -> MoxidizeResult<()> {
+use crate::{actions::process::{self, DEFAULT_PROCESS_TIMEOUT}, common::CancellationToken};
+
+pub fn run_script(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
     let script = parameters
         .get(SCRIPT_BODY)
         .ok_or_else(|| MoxidizeError::InvalidInput(format!("RunScript: missing '{SCRIPT_BODY}'")))?;
@@ -70,15 +72,14 @@ pub fn run_script(parameters: &TestParameters) -> MoxidizeResult<()> {
             .status();
     }
 
-    let status = cmd_builder(&tmp_path).status();
+    let result = process::run_bounded(cmd_builder(&tmp_path), DEFAULT_PROCESS_TIMEOUT, token, false);
     let _ = std::fs::remove_file(&tmp_path);
+    let output = result?;
 
-    let status = status.map_err(|e| MoxidizeError::Other(format!("RunScript: failed to execute: {}", e)))?;
-
-    if !status.success() {
+    if !output.success {
         return Err(MoxidizeError::Other(format!(
             "RunScript: script exited with code {:?}",
-            status.code()
+            output.code
         )));
     }
     Ok(())

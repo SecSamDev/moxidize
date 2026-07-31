@@ -1,4 +1,4 @@
-use std::{net::TcpStream, str::FromStr, sync::{mpsc::{Receiver, RecvTimeoutError, SyncSender}, Arc}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{net::{SocketAddr, TcpStream, ToSocketAddrs}, str::FromStr, sync::{mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender}, Arc}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use moxidize_core::{action::TestActionType, api::agent::{AgentCapabilities, AgentRequest, AgentResponse, ConnectAgent, VmTemplate}, err::MoxidizeError, tasks::AgentTaskResult};
 use crate::actions::build as build_actions;
@@ -8,6 +8,11 @@ use tungstenite::{handshake::client::generate_key, stream::MaybeTlsStream, Messa
 use crate::{actions::{execute_action, ActionResult, installation::cleanup_tracked_installer}, api::ca_cert_pem, common::{now_milliseconds, AgentTaskInternal, StopCommand}, logging::init_logging, state::{AgentState, SERVER_ADDRESS, SERVER_PORT}, sys_info::{get_hostname, get_os_version, get_system_uuid}};
 
 type WsClient = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// How long the agent will tolerate hearing nothing at all from the server
+/// (not even a WS ping, which the server sends every 30s) before concluding
+/// the connection was silently dropped and forcing a reconnect.
+const CONNECTION_STALE_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal : Receiver<StopCommand>) {
     let receiver = init_logging();
@@ -24,13 +29,14 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
         let mut client = match create_ws_client(&state) {
             Ok(v) => v,
             Err(e) => {
-                log::warn!("Cannot connect to WS client: {}", e);
+                log::warn!("Cannot connect to WS client: {}; retrying in 5s", e);
                 std::thread::sleep(Duration::from_secs_f32(5.0));
                 continue
             }
         };
         // Reset any background threads left over from a previous connection session.
         state.reset_background_threads();
+        state.reset_connection_watchdog();
         if !notified_start {
             // Notify of started agent
             notified_start = match on_start_service(&mut state, &mut client) {
@@ -53,6 +59,12 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
 }
 
 fn agent_loop(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
+    if state.connection_is_stale(CONNECTION_STALE_TIMEOUT) {
+        return Err(tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("No data received from server within {:?}; forcing reconnect", CONNECTION_STALE_TIMEOUT),
+        )));
+    }
     send_logs(state,client)?;
     read_messages(state, client)?;
     do_work(state,client)?;
@@ -66,10 +78,10 @@ fn agent_loop(state : &mut AgentState, client : &mut WsClient) -> Result<(), tun
 
 fn check_shutdown_signal(signal : &Receiver<StopCommand>, state : &mut AgentState) -> bool {
     match signal.recv_timeout(Duration::from_secs_f32(0.2)) {
-        Ok(v) => {
-            if let StopCommand::Shutdown = v {
-                state.reset_background_threads();
-            }
+        Ok(_) => {
+            // Both Stop and Shutdown mean the agent is going away — release
+            // WatchLog/metrics threads either way, not just on Shutdown.
+            state.reset_background_threads();
             return true
         },
         Err(e) => if let RecvTimeoutError::Disconnected = e {
@@ -134,6 +146,44 @@ fn build_agent_registration(state: &AgentState) -> ConnectAgent {
     }
 }
 
+/// Resolve and connect to `host:port` with a hard upper bound on how long the
+/// calling thread can block.
+///
+/// The actual TCP handshake uses `TcpStream::connect_timeout`, which the OS
+/// bounds natively — no helper thread involved, so a silently-dropped route
+/// (the common case: a NAT/firewall that never sends a RST) can no longer
+/// leave anything running behind it. DNS resolution has no timeout of its own
+/// in `std`, so — only for that step — a helper thread is still used with
+/// `recv_timeout` as the bound; if it fires, that thread is left to finish
+/// resolving (or hang) on its own. This used to be true of the whole
+/// connect, on every single reconnect attempt, with zero logging — the single
+/// biggest source of unexplained thread growth on a flaky connection.
+fn connect_with_timeout(host: &str, port: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    let addr = format!("{}:{}", host, port);
+    log::debug!("Connecting to {} (timeout {:?})", addr, timeout);
+    let socket_addr = resolve_with_timeout(&addr, timeout)?;
+    TcpStream::connect_timeout(&socket_addr, timeout)
+}
+
+fn resolve_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<SocketAddr> {
+    let addr_for_thread = addr.to_string();
+    let (tx, rx) = sync_channel::<std::io::Result<Vec<SocketAddr>>>(1);
+    std::thread::spawn(move || {
+        let resolved = addr_for_thread.to_socket_addrs().map(|it| it.collect::<Vec<_>>());
+        let _ = tx.send(resolved);
+    });
+    let resolved = rx.recv_timeout(timeout).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("DNS resolution for '{}' timed out after {:?}", addr, timeout),
+        )
+    })?;
+    let addrs = resolved?;
+    addrs.into_iter().next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("No addresses resolved for '{}'", addr))
+    })
+}
+
 fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
     // Load authentication token, self-enrolling via a compiled-in bootstrap
     // token (see `crate::auth::load_enrollment_token`) if no per-agent token
@@ -194,7 +244,7 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
     };
     root_store.add(cert).map_err(|e| io_err(format!("Cannot add CA certificate to root store: {e}")))?;
     let config = Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth());
-    let sock = TcpStream::connect(&format!("{}:{}", SERVER_ADDRESS, SERVER_PORT))
+    let sock = connect_with_timeout(SERVER_ADDRESS, SERVER_PORT, Duration::from_secs(10))
         .map_err(tungstenite::Error::Io)?;
 
     let (client, _response) = tungstenite::client_tls_with_config(request, sock, None, Some(tungstenite::Connector::Rustls(config)))
@@ -224,18 +274,15 @@ fn enroll_agent(state: &AgentState, enroll_token: &str) -> Result<String, Moxidi
 
     let registration = build_agent_registration(state);
     let url = format!("https://{}:{}/_agent/enroll", SERVER_ADDRESS, SERVER_PORT);
-    let response = crate::api::CLIENT
-        .with_borrow(|client| {
-            client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", enroll_token))
-                .header("Agent-Id", registration.id.clone())
-                .header("Agent-Host", registration.hostname.clone())
-                .header("Agent-Arch", Into::<&str>::into(registration.arch.clone()))
-                .header("Agent-Os", Into::<&str>::into(registration.os.clone()))
-                .header("Agent-Role", Into::<&str>::into(registration.role.clone()))
-                .send()
-        })
+    let response = crate::api::http_client()
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", enroll_token))
+        .header("Agent-Id", registration.id.clone())
+        .header("Agent-Host", registration.hostname.clone())
+        .header("Agent-Arch", Into::<&str>::into(registration.arch.clone()))
+        .header("Agent-Os", Into::<&str>::into(registration.os.clone()))
+        .header("Agent-Role", Into::<&str>::into(registration.role.clone()))
+        .send()
         .map_err(|e| MoxidizeError::Io(format!("Enrollment request failed: {}", e)))?;
 
     let response = response
@@ -302,6 +349,9 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
                 _ => return Err(e)
             }
         };
+        // Any frame at all — including a Ping we don't otherwise act on — proves
+        // the connection is still alive.
+        state.mark_connection_alive();
         let res = match message_to_agent_response(a) {
             Some(v) => v,
             None => return Ok(())
@@ -328,8 +378,8 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
                     state.db.set_commands(ctx.custom_actions.clone());
                     state.db.set_global_variables(ctx.variables.clone());
                 }
-                cleanup_for_phase_transition(state, Some(&task));
-                state.begin_phase_for_task(&task);
+                cleanup_for_scene_transition(state, Some(&task));
+                state.begin_scene_for_task(&task);
                 log::info!("[trace:{}] Next action ({}): {:?}", task.trace_id, task.id, task.action);
                 state.db.set_current_task(Some(task));
             },
@@ -337,7 +387,7 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
                 // Abort any background action thread spawned by C1 before clearing task state,
                 // so its result is not mistakenly consumed as belonging to the next task.
                 state.clear_pending_action();
-                cleanup_for_phase_transition(state, None);
+                cleanup_for_scene_transition(state, None);
                 state.db.set_current_task(None);
             },
             AgentResponse::Parameters(v) => {
@@ -454,7 +504,10 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
                 task.end = Some(now_milliseconds());
                 task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {} ({tries}): {:?}", task.id, err))));
             } else {
-                log::debug!("Task {} transient error (try {}), will retry: {:?}", task.id, tries, err);
+                log::debug!(
+                    "Task {} ({:?}) transient error, retry {}/{MAX_TRIES}: {:?}",
+                    task.id, task.action, tries, err
+                );
                 state.db.update_current_task(task);
                 return Ok(());
             }
@@ -476,30 +529,32 @@ fn task_reached_max_duration(task : &AgentTaskInternal) -> bool {
     (task.start + task.limit) - now_milliseconds() < 0
 }
 
-// Cleanup only happens on explicit phase transitions or scenario end (CleanTask).
-// Idle/Wait does NOT trigger cleanup because the current phase may still be active.
-fn cleanup_for_phase_transition(state: &mut AgentState, next_task: Option<&moxidize_core::tasks::AgentTask>) {
+// Cleanup only happens on a genuine scene change or scenario end (CleanTask) —
+// scoped to the whole scene, not the individual phase within it, so software
+// installed in one phase survives into later phases of the same scene (e.g.
+// Install -> ServiceIsRunning -> Uninstall) and is only torn down once the
+// scene itself ends. Idle/Wait does NOT trigger cleanup because the current
+// scene may still be active.
+fn cleanup_for_scene_transition(state: &mut AgentState, next_task: Option<&moxidize_core::tasks::AgentTask>) {
     let should_cleanup = match next_task {
         Some(task) => state.should_cleanup_before_task(task),
-        None => state.has_active_phase_execution(),
+        None => state.has_active_scene_execution(),
     };
     if !should_cleanup {
         return;
     }
-    let Some(phase_execution) = state.take_phase_execution() else {
+    let Some(scene_execution) = state.take_scene_execution() else {
         return;
     };
-    log::info!(
-        "Cleaning tracked state for scene {} phase {}",
-        phase_execution.key.scene_id,
-        phase_execution.key.phase_index
-    );
-    for tracked in phase_execution.installers {
-        if let Err(err) = cleanup_tracked_installer(&tracked.installer) {
-            log::warn!("Best-effort uninstall failed for {}: {}", tracked.installer, err);
+    log::info!("Cleaning tracked state for scene {}", scene_execution.key.scene_id);
+    for tracked in scene_execution.installers {
+        log::info!("Uninstalling '{}' as part of scene cleanup", tracked.installer);
+        match cleanup_tracked_installer(&tracked.installer) {
+            Ok(()) => log::info!("Uninstalled '{}' (scene cleanup)", tracked.installer),
+            Err(err) => log::warn!("Best-effort uninstall failed for {}: {}", tracked.installer, err),
         }
     }
-    for managed_file in phase_execution.managed_files {
+    for managed_file in scene_execution.managed_files {
         if !managed_file.exists() {
             continue;
         }
@@ -546,5 +601,29 @@ fn message_to_agent_response(message: Message) -> Option<AgentResponse> {
             log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
         }).ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn should_return_error_within_timeout_when_address_is_unreachable() {
+        // 192.0.2.1 is TEST-NET-1 (RFC 5737): reserved for documentation, never
+        // routable, so it reliably reproduces a stalled/black-holed connect.
+        let timeout = Duration::from_millis(500);
+        let start = Instant::now();
+        let result = connect_with_timeout("192.0.2.1", "9", timeout);
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err(), "connect to a non-routable address should fail, not succeed");
+        assert!(
+            elapsed < timeout + Duration::from_secs(2),
+            "connect_with_timeout blocked for {:?}, expected to return within ~{:?}",
+            elapsed,
+            timeout
+        );
     }
 }

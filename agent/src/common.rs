@@ -1,4 +1,8 @@
-use std::{path::PathBuf, time::{UNIX_EPOCH, SystemTime}};
+use std::{
+    path::PathBuf,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    time::{UNIX_EPOCH, SystemTime},
+};
 
 use moxidize_core::{action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult};
 use serde::{Deserialize, Serialize};
@@ -8,6 +12,27 @@ use serde::{Deserialize, Serialize};
 pub enum StateEffect {
     RecordManagedFile(PathBuf),
     RecordInstaller(String),
+}
+
+/// Shared flag letting the main loop tell a background action thread to give
+/// up early — e.g. when the task's own duration limit is reached — instead of
+/// abandoning it to run (and hold its child process/socket open) until its own
+/// internal bound elapses on its own.
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

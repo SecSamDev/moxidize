@@ -6,7 +6,9 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-pub fn wait_for_condition(parameters: &TestParameters) -> MoxidizeResult<()> {
+use crate::{actions::process, common::CancellationToken};
+
+pub fn wait_for_condition(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
     let command = parameters
         .get(CONDITION_COMMAND)
         .ok_or_else(|| MoxidizeError::InvalidInput(format!("WaitForCondition: missing '{CONDITION_COMMAND}'")))?;
@@ -30,32 +32,36 @@ pub fn wait_for_condition(parameters: &TestParameters) -> MoxidizeResult<()> {
     let mut attempts: u32 = 0;
 
     loop {
-        if started.elapsed() >= timeout {
+        if started.elapsed() >= timeout || token.is_cancelled() {
             return Err(MoxidizeError::Timeout(format!(
                 "WaitForCondition timed out after {timeout_ms}ms ({attempts} attempt(s))"
             )));
         }
 
-        let status = if cfg!(target_os = "windows") {
-            std::process::Command::new("cmd")
-                .args(["/C", &command])
-                .status()
+        let attempt_command = if cfg!(target_os = "windows") {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &command]);
+            c
         } else {
-            std::process::Command::new("sh")
-                .args(["-c", &command])
-                .status()
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &command]);
+            c
         };
+        // Bound each attempt by whatever time remains, so a single hung
+        // invocation of `command` can't run past our own timeout unnoticed.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let result = process::run_bounded(attempt_command, remaining, token, false);
 
         attempts += 1;
-        match status {
-            Ok(s) if s.success() => {
+        match result {
+            Ok(output) if output.success => {
                 log::debug!("WaitForCondition: command succeeded after {attempts} attempt(s)");
                 return Ok(());
             }
-            Ok(s) => {
+            Ok(output) => {
                 log::debug!(
                     "WaitForCondition: attempt {attempts} exited {:?}, retrying in {interval_ms}ms",
-                    s.code()
+                    output.code
                 );
             }
             Err(e) => {

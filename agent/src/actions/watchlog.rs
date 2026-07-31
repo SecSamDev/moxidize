@@ -58,6 +58,7 @@ fn start_file_watcher(parameters: WatchLogParameters, state: &mut AgentState, ag
     }
     state.watch_handles.insert(file_name.clone(), stpr);
 
+    log::debug!("WatchLog: starting watcher thread for '{}' ({} active)", file_name, state.watch_handles.len());
     std::thread::spawn(move || {
         let mut buffer = vec![0u8; 1024];
         let mut str_to_send = Vec::with_capacity(1024);

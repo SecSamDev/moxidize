@@ -2,18 +2,22 @@ use std::{collections::BTreeMap, process::Command};
 
 use moxidize_core::{err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
 
-use crate::state::AgentState;
+use crate::{actions::process::{self, DEFAULT_PROCESS_TIMEOUT}, common::CancellationToken, state::AgentState};
 
 const SPAWN_COMMANDS_ENV: &str = "AGENT_VM_SPAWN_COMMANDS";
 
 pub fn spawn_vm(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
     let configured = load_spawn_commands(state);
-    spawn_vm_with_commands(parameters, configured)
+    spawn_vm_with_commands(parameters, configured, &CancellationToken::new())
 }
 
 /// Spawn a VM using pre-loaded spawn commands (suitable for running on a background thread
 /// where `AgentState` is not accessible).
-pub fn spawn_vm_with_commands(parameters: &TestParameters, configured_commands: BTreeMap<String, String>) -> MoxidizeResult<()> {
+pub fn spawn_vm_with_commands(
+    parameters: &TestParameters,
+    configured_commands: BTreeMap<String, String>,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
     let template_id = get_string_parameter(parameters, "template_id")?;
     let requested_os = get_string_parameter(parameters, "requested_os").unwrap_or_default();
 
@@ -44,7 +48,7 @@ pub fn spawn_vm_with_commands(parameters: &TestParameters, configured_commands: 
     })?;
     let command = render_command(command_template, &template_id, &requested_os);
     log::info!("Executing SpawnVm command for template='{}' requested_os='{}'", template_id, requested_os);
-    run_shell_command(&command)
+    run_shell_command(&command, token)
 }
 
 fn get_string_parameter(parameters: &TestParameters, key: &str) -> MoxidizeResult<String> {
@@ -98,25 +102,25 @@ fn render_command(command: &str, template_id: &str, requested_os: &str) -> Strin
         .replace("{requested_os}", requested_os)
 }
 
-fn run_shell_command(command: &str) -> MoxidizeResult<()> {
+fn run_shell_command(command: &str, token: &CancellationToken) -> MoxidizeResult<()> {
     #[cfg(target_os = "windows")]
-    let output = Command::new("cmd")
-        .args(["/C", command])
-        .output()
-        .map_err(|e| MoxidizeError::Other(format!("Cannot execute SpawnVm command: {}", e)))?;
+    let mut shell = Command::new("cmd");
+    #[cfg(target_os = "windows")]
+    shell.args(["/C", command]);
 
     #[cfg(not(target_os = "windows"))]
-    let output = Command::new("sh")
-        .args(["-c", command])
-        .output()
-        .map_err(|e| MoxidizeError::Other(format!("Cannot execute SpawnVm command: {}", e)))?;
+    let mut shell = Command::new("sh");
+    #[cfg(not(target_os = "windows"))]
+    shell.args(["-c", command]);
 
-    if output.status.success() {
+    let output = process::run_bounded(shell, DEFAULT_PROCESS_TIMEOUT, token, true)?;
+
+    if output.success {
         return Ok(());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let code = output.status.code().map(|v| v.to_string()).unwrap_or_else(|| "signal".into());
+    let code = output.code.map(|v| v.to_string()).unwrap_or_else(|| "signal".into());
     Err(MoxidizeError::Other(format!(
         "SpawnVm command failed (exit={}): stdout='{}' stderr='{}'",
         code,

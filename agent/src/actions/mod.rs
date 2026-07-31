@@ -24,6 +24,7 @@ pub mod condition;
 pub mod assert_file;
 pub mod script;
 pub mod registry;
+pub mod process;
 
 /// Returned by `execute_action` to let the caller distinguish an in-progress
 /// async action from a synchronously completed one.
@@ -107,52 +108,52 @@ pub fn execute_action(
 
         TestActionType::Execute => {
             let params = parameters.clone();
-            state.spawn_action(move || execute::execute_command(&params));
+            state.spawn_action(move |token| execute::execute_command(&params, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::Download => {
             let params = parameters.clone();
-            state.spawn_action(move || download::execute_download(&params));
+            state.spawn_action(move |token| download::execute_download(&params, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::UploadArtifact => {
             let params = parameters.clone();
-            state.spawn_action(move || upload::upload_artifact(&params));
+            state.spawn_action(move |_token| upload::upload_artifact(&params));
             return ActionResult::Pending;
         }
 
         TestActionType::Install => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move || installation::execute_install(&params, &effects_tx));
+            state.spawn_action(move |token| installation::execute_install(&params, &effects_tx, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::Uninstall => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move || installation::execute_uninstall(&params, &effects_tx));
+            state.spawn_action(move |token| installation::execute_uninstall(&params, &effects_tx, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::InstallWithError => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move || installation::execute_install_with_error(&params, &effects_tx));
+            state.spawn_action(move |token| installation::execute_install_with_error(&params, &effects_tx, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::WaitForCondition => {
             let params = parameters.clone();
-            state.spawn_action(move || condition::wait_for_condition(&params));
+            state.spawn_action(move |token| condition::wait_for_condition(&params, &token));
             return ActionResult::Pending;
         }
 
         TestActionType::RunScript => {
             let params = parameters.clone();
-            state.spawn_action(move || script::run_script(&params));
+            state.spawn_action(move |token| script::run_script(&params, &token));
             return ActionResult::Pending;
         }
 
@@ -164,7 +165,7 @@ pub fn execute_action(
                     .map(|t| (t.id.clone(), t.command.clone()))
                     .collect()
             };
-            state.spawn_action(move || spawn::spawn_vm_with_commands(&params, spawn_commands));
+            state.spawn_action(move |token| spawn::spawn_vm_with_commands(&params, spawn_commands, &token));
             return ActionResult::Pending;
         }
 

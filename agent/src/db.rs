@@ -13,10 +13,15 @@ pub struct AgentRegistrationInfo {
     pub tags: Vec<String>,
 }
 
+/// Tracked installers/managed files are scoped to the whole scene, not the
+/// individual phase within it — a phase change alone must not tear down
+/// software an earlier phase in the *same* scene installed, since a common
+/// scenario shape is exactly Install (phase N) -> verify (phase N+1) ->
+/// Uninstall (phase N+2). Only `scene_id` is part of the identity; unlike
+/// `phase_index`, changing it means the scene genuinely ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PhaseExecutionKey {
+pub struct SceneExecutionKey {
     pub scene_id: u32,
-    pub phase_index: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,14 +30,14 @@ pub struct TrackedInstaller {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PhaseExecutionState {
-    pub key: PhaseExecutionKey,
+pub struct SceneExecutionState {
+    pub key: SceneExecutionKey,
     pub installers: Vec<TrackedInstaller>,
     pub managed_files: Vec<PathBuf>,
 }
 
-impl PhaseExecutionState {
-    fn new(key: PhaseExecutionKey) -> Self {
+impl SceneExecutionState {
+    fn new(key: SceneExecutionKey) -> Self {
         Self {
             key,
             installers: Vec::new(),
@@ -44,7 +49,10 @@ impl PhaseExecutionState {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Database {
     pub current_task : Option<AgentTaskInternal>,
-    pub phase_execution: Option<PhaseExecutionState>,
+    // Field name kept as `phase_execution` (not renamed to match `SceneExecutionState`)
+    // so existing on-disk `state.db` files from before the scene-scoping change still
+    // deserialize instead of silently discarding all persisted state on upgrade.
+    pub phase_execution: Option<SceneExecutionState>,
     pub parameters : ScenarioParameters,
     pub commands : Vec<CustomAction>,
     pub g_variables : ScenarioVariables,
@@ -172,64 +180,66 @@ impl Database {
         self.save();
     }
 
-    pub fn has_active_phase_execution(&self) -> bool {
+    pub fn has_active_scene_execution(&self) -> bool {
         self.phase_execution.is_some()
     }
 
     pub fn should_cleanup_before_task(&self, task: &AgentTask) -> bool {
-        match (&self.phase_execution, Self::phase_key_for_task(task)) {
+        match (&self.phase_execution, Self::scene_key_for_task(task)) {
             (Some(active), Some(next)) => active.key != next,
             (Some(_), None) => true,
             _ => false,
         }
     }
 
-    pub fn begin_phase_for_task(&mut self, task: &AgentTask) {
-        let Some(next) = Self::phase_key_for_task(task) else {
+    pub fn begin_scene_for_task(&mut self, task: &AgentTask) {
+        let Some(next) = Self::scene_key_for_task(task) else {
             return;
         };
         if self.phase_execution.as_ref().map(|state| &state.key) == Some(&next) {
             return;
         }
-        self.phase_execution = Some(PhaseExecutionState::new(next));
+        self.phase_execution = Some(SceneExecutionState::new(next));
         self.needs_save = true;
     }
 
-    pub fn take_phase_execution(&mut self) -> Option<PhaseExecutionState> {
-        let phase_execution = self.phase_execution.take();
+    pub fn take_scene_execution(&mut self) -> Option<SceneExecutionState> {
+        let scene_execution = self.phase_execution.take();
         self.needs_save = true;
-        phase_execution
+        scene_execution
     }
 
     pub fn record_installer(&mut self, installer: String) {
-        let Some(phase_execution) = self.phase_execution.as_mut() else {
+        let Some(scene_execution) = self.phase_execution.as_mut() else {
             return;
         };
-        if phase_execution.installers.iter().any(|tracked| tracked.installer == installer) {
+        if scene_execution.installers.iter().any(|tracked| tracked.installer == installer) {
             return;
         }
-        phase_execution.installers.push(TrackedInstaller { installer });
+        scene_execution.installers.push(TrackedInstaller { installer });
         self.needs_save = true;
     }
 
     pub fn record_managed_file(&mut self, path: PathBuf) {
-        let Some(phase_execution) = self.phase_execution.as_mut() else {
+        let Some(scene_execution) = self.phase_execution.as_mut() else {
             return;
         };
-        if phase_execution.managed_files.iter().any(|tracked| tracked == &path) {
+        if scene_execution.managed_files.iter().any(|tracked| tracked == &path) {
             return;
         }
-        phase_execution.managed_files.push(path);
+        scene_execution.managed_files.push(path);
         self.needs_save = true;
     }
 
-    fn phase_key_for_task(task: &AgentTask) -> Option<PhaseExecutionKey> {
+    /// `None` opts a task out of scene tracking entirely (its own past
+    /// behavior, preserved): a task with no phase index triggers cleanup of
+    /// whatever scene was active, the same as a genuine scene change would.
+    fn scene_key_for_task(task: &AgentTask) -> Option<SceneExecutionKey> {
         if task.phase_index == NO_PHASE_INDEX {
             return None;
         }
-        Some(PhaseExecutionKey {
+        Some(SceneExecutionKey {
             scene_id: task.scene_id,
-            phase_index: task.phase_index,
         })
     }
 }
@@ -269,11 +279,8 @@ mod tests {
     #[test]
     fn should_roundtrip_phase_execution() {
         let db = Database {
-            phase_execution: Some(PhaseExecutionState {
-                key: PhaseExecutionKey {
-                    scene_id: 1,
-                    phase_index: 2,
-                },
+            phase_execution: Some(SceneExecutionState {
+                key: SceneExecutionKey { scene_id: 1 },
                 installers: vec![TrackedInstaller {
                     installer: "installer.msi".to_string(),
                 }],
@@ -283,11 +290,10 @@ mod tests {
         };
         let raw = serde_json::to_string(&db).unwrap();
         let restored: Database = serde_json::from_str(&raw).unwrap();
-        let phase_execution = restored.phase_execution.unwrap();
-        assert_eq!(phase_execution.key.scene_id, 1);
-        assert_eq!(phase_execution.key.phase_index, 2);
-        assert_eq!(phase_execution.installers[0].installer, "installer.msi");
-        assert_eq!(phase_execution.managed_files[0], PathBuf::from("downloaded/file.txt"));
+        let scene_execution = restored.phase_execution.unwrap();
+        assert_eq!(scene_execution.key.scene_id, 1);
+        assert_eq!(scene_execution.installers[0].installer, "installer.msi");
+        assert_eq!(scene_execution.managed_files[0], PathBuf::from("downloaded/file.txt"));
     }
 
     // ── managed_env_vars ─────────────────────────────────────────────────────
@@ -322,42 +328,56 @@ mod tests {
     fn no_cleanup_when_same_phase_key() {
         let mut db = Database::default();
         let task = make_task(0, 1);
-        db.begin_phase_for_task(&task);
+        db.begin_scene_for_task(&task);
         assert!(!db.should_cleanup_before_task(&task));
     }
 
     #[test]
     fn cleanup_when_different_scene() {
         let mut db = Database::default();
-        db.begin_phase_for_task(&make_task(0, 0));
+        db.begin_scene_for_task(&make_task(0, 0));
         assert!(db.should_cleanup_before_task(&make_task(1, 0)));
     }
 
     #[test]
-    fn cleanup_when_different_phase_index() {
+    fn no_cleanup_when_same_scene_different_phase_index() {
+        // The core scene-scoping behavior: installing in phase 0 and moving to
+        // phase 1 of the SAME scene must not trigger cleanup — an Install ->
+        // ServiceIsRunning -> Uninstall flow across phases of one scene must
+        // not have its install silently torn down before ServiceIsRunning runs.
         let mut db = Database::default();
-        db.begin_phase_for_task(&make_task(0, 0));
-        assert!(db.should_cleanup_before_task(&make_task(0, 1)));
+        db.begin_scene_for_task(&make_task(0, 0));
+        assert!(!db.should_cleanup_before_task(&make_task(0, 1)));
     }
 
     #[test]
     fn cleanup_when_task_has_no_phase_index() {
         let mut db = Database::default();
-        db.begin_phase_for_task(&make_task(0, 0));
+        db.begin_scene_for_task(&make_task(0, 0));
         assert!(db.should_cleanup_before_task(&make_task(0, NO_PHASE_INDEX)));
     }
 
-    // ── begin_phase_for_task ──────────────────────────────────────────────────
+    // ── begin_scene_for_task ──────────────────────────────────────────────────
 
     #[test]
-    fn begin_phase_is_idempotent() {
+    fn begin_scene_is_idempotent() {
         let mut db = Database::default();
         let task = make_task(0, 0);
-        db.begin_phase_for_task(&task);
+        db.begin_scene_for_task(&task);
         db.record_installer("app.msi".into());
-        db.begin_phase_for_task(&task); // same key — must not reset state
+        db.begin_scene_for_task(&task); // same key — must not reset state
         let state = db.phase_execution.as_ref().unwrap();
-        assert_eq!(state.installers.len(), 1, "phase state must not be reset on repeated call");
+        assert_eq!(state.installers.len(), 1, "scene state must not be reset on repeated call");
+    }
+
+    #[test]
+    fn installers_persist_across_phase_change_within_same_scene() {
+        let mut db = Database::default();
+        db.begin_scene_for_task(&make_task(0, 0));
+        db.record_installer("app.msi".into());
+        db.begin_scene_for_task(&make_task(0, 1)); // phase changed, scene did not
+        let state = db.phase_execution.as_ref().unwrap();
+        assert_eq!(state.installers.len(), 1, "tracked installer must survive a phase change within the same scene");
     }
 
     // ── record_installer / record_managed_file ────────────────────────────────
@@ -365,7 +385,7 @@ mod tests {
     #[test]
     fn record_installer_deduplicates() {
         let mut db = Database::default();
-        db.begin_phase_for_task(&make_task(0, 0));
+        db.begin_scene_for_task(&make_task(0, 0));
         db.record_installer("app.msi".into());
         db.record_installer("app.msi".into());
         assert_eq!(db.phase_execution.as_ref().unwrap().installers.len(), 1);
@@ -374,7 +394,7 @@ mod tests {
     #[test]
     fn record_managed_file_deduplicates() {
         let mut db = Database::default();
-        db.begin_phase_for_task(&make_task(0, 0));
+        db.begin_scene_for_task(&make_task(0, 0));
         db.record_managed_file(PathBuf::from("file.txt"));
         db.record_managed_file(PathBuf::from("file.txt"));
         assert_eq!(db.phase_execution.as_ref().unwrap().managed_files.len(), 1);

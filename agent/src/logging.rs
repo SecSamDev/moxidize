@@ -23,7 +23,7 @@ pub fn init_logging() -> Option<Receiver<String>> {
     let config = Config::builder()
         .appender(Appender::builder().build("agent", Box::new(requests)))
         .appender(Appender::builder().build("api", Box::new(apiappender)))
-        .build(Root::builder().appender("agent").appender("api").build(LevelFilter::Info))
+        .build(Root::builder().appender("agent").appender("api").build(LevelFilter::Debug))
         .unwrap();
 
     let _handle = log4rs::init_config(config).unwrap();
@@ -49,7 +49,7 @@ pub fn init_logging() -> Option<Receiver<String>> {
         .appender(Appender::builder().build("stdout", Box::new(stdout)))
         .appender(Appender::builder().build("agent", Box::new(requests)))
         .appender(Appender::builder().build("api", Box::new(apiappender)))
-        .build(Root::builder().appender("agent").appender("stdout").appender("api").build(LevelFilter::Info))
+        .build(Root::builder().appender("agent").appender("stdout").appender("api").build(LevelFilter::Debug))
         .unwrap();
 
     let _handle = log4rs::init_config(config).unwrap();

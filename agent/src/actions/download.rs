@@ -3,11 +3,11 @@ use std::{io::Read as _, path::PathBuf};
 use moxidize_core::{action::download::DownloadParameters, err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
 use sha2::{Digest, Sha256};
 
-use crate::api;
+use crate::{api, common::CancellationToken};
 
-pub fn execute_download(parameters: &TestParameters) -> MoxidizeResult<()> {
+pub fn execute_download(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
     let params: DownloadParameters = parameters.try_into()?;
-    let downloaded = api::download_file(&params.artifact_name)?;
+    let downloaded = api::download_file(&params.artifact_name, token)?;
 
     if let Some(expected) = &params.expected_sha256 {
         verify_sha256(&downloaded, expected)?;

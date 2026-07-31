@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, process::Command};
 
 use moxidize_core::{api::agent::{BuildCommand, BuildResult, BuildTask}, err::{MoxidizeError, MoxidizeResult}};
 
-use crate::{api, state::AgentState};
+use crate::{api, common::CancellationToken, state::AgentState};
 
 const BUILDER_COMMANDS_ENV: &str = "AGENT_BUILDER_COMMANDS";
 
@@ -39,8 +39,11 @@ fn run_build(task: &BuildTask, state: &AgentState) -> MoxidizeResult<String> {
     std::fs::create_dir_all(&output_dir)
         .map_err(|e| MoxidizeError::Other(format!("Cannot create output dir: {}", e)))?;
 
-    // Download source archive from the server's file store
-    let downloaded = api::download_file(&task.source_url)?;
+    // Download source archive from the server's file store. `execute_build`
+    // runs synchronously on the main WS loop, not via spawn_action, so there's
+    // no external cancellation to wire in — a fresh, never-signalled token
+    // just leaves this bounded by download_file's own per-attempt timeout.
+    let downloaded = api::download_file(&task.source_url, &CancellationToken::new())?;
     let archive_name = std::path::Path::new(&task.source_url)
         .file_name()
         .and_then(|n| n.to_str())

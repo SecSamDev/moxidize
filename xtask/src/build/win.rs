@@ -27,19 +27,19 @@ pub fn build_server(params : BuildParameters) {
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
+    let project_dir = super::server_dir();
     for binary in SERVER_BINARIES {
         // Clean up first old binaries. Necessary for signing
-        let executable = super::executable_path(binary, &params);
+        let executable = project_dir.join(super::executable_path(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
-        let executable = super::executable_path_release(binary, &params);
+        let executable = project_dir.join(super::executable_path_release(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
     }
 
-    let project_dir = super::server_dir();
     let args = server_args(&params);
     let cargo_build = super::cargo_command(&params, &project_dir, &args);
     assert!(cargo_build.success());
@@ -62,29 +62,31 @@ pub fn build_installer(params : BuildParameters) {
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
+    let project_dir = super::agent_dir();
     for binary in AGENT_BINARIES {
         // Clean up first old binaries. Necessary for signing
-        let executable = super::executable_path(binary, &params);
+        let executable = project_dir.join(super::executable_path(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
-        let executable = super::executable_path_release(binary, &params);
+        let executable = project_dir.join(super::executable_path_release(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
     }
 
     build_agent(params.clone());
-    // Copy to release
+    // Copy to release — anchored to project_dir since that's the cargo build
+    // subprocess's own current_dir, which is where CARGO_TARGET_DIR's
+    // relative "./target" actually resolved to.
     for binary in AGENT_BINARIES {
-        let from = super::executable_path(binary, &params);
-        let to = super::executable_path_release(binary, &params);
+        let from = project_dir.join(super::executable_path(binary, &params));
+        let to = project_dir.join(super::executable_path_release(binary, &params));
         if from.exists() {
             let _ = std::fs::copy(from, to);
         }
     }
 
-    let project_dir = super::agent_dir();
     let args = agent_installer_args(&params);
     let cargo_build = super::cargo_command(&params, &project_dir, &args);
     assert!(cargo_build.success());
@@ -107,19 +109,19 @@ pub fn build_agent(params : BuildParameters) {
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
+    let project_dir = super::agent_dir();
     for binary in AGENT_BINARIES {
         // Clean up first old binaries. Necessary for signing
-        let executable = super::executable_path(binary, &params);
+        let executable = project_dir.join(super::executable_path(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
-        let executable = super::executable_path_release(binary, &params);
+        let executable = project_dir.join(super::executable_path_release(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
     }
 
-    let project_dir = super::agent_dir();
     let args = agent_args(&params);
     let cargo_build = super::cargo_command(&params, &project_dir, &args);
     assert!(cargo_build.success());
@@ -142,19 +144,19 @@ pub fn build_user(params : BuildParameters) {
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
 
+    let project_dir = super::user_dir();
     for binary in USER_BINARIES {
         // Clean up first old binaries. Necessary for signing
-        let executable = super::executable_path(binary, &params);
+        let executable = project_dir.join(super::executable_path(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
-        let executable = super::executable_path_release(binary, &params);
+        let executable = project_dir.join(super::executable_path_release(binary, &params));
         if executable.exists() {
             let _ = std::fs::remove_file(&executable);
         }
     }
 
-    let project_dir = super::user_dir();
     let args = user_args(&params);
     let cargo_build = super::cargo_command(&params, &project_dir, &args);
     assert!(cargo_build.success());

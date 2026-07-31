@@ -10,7 +10,7 @@ pub fn load_agent_token() -> MoxidizeResult<String> {
     // Try environment variable first
     if let Ok(token) = std::env::var("MOXIDIZE_TOKEN") {
         if !token.is_empty() {
-            log::info!("Agent token loaded from MOXIDIZE_TOKEN environment variable");
+            log::debug!("Agent token loaded from MOXIDIZE_TOKEN environment variable");
             return Ok(token);
         }
     }
@@ -24,15 +24,16 @@ pub fn load_agent_token() -> MoxidizeResult<String> {
             .to_string();
         
         if !token.is_empty() {
-            log::info!("Agent token loaded from file: {}", token_path.display());
+            log::debug!("Agent token loaded from file: {}", token_path.display());
             return Ok(token);
         }
     }
 
     // No token found
-    Err(MoxidizeError::Other(
-        "No agent token found. Set MOXIDIZE_TOKEN env var or place token in ~/.config/moxidize/agent.token".to_string()
-    ))
+    Err(MoxidizeError::Other(format!(
+        "No agent token found. Set MOXIDIZE_TOKEN env var or place token in {}",
+        token_path.display()
+    )))
 }
 
 /// Enrollment token compiled into this binary at build time (see

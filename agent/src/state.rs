@@ -6,11 +6,12 @@ use std::{
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use moxidize_core::{api::agent::AppLog, common::hash_params_and_actions, err::MoxidizeResult};
 
-use crate::{common::{MetricCalculator, StateEffect, StopCommand}, db::{Database, PhaseExecutionState}};
+use crate::{common::{CancellationToken, MetricCalculator, StateEffect, StopCommand}, db::{Database, SceneExecutionState}, watchdog::ConnectionWatchdog};
 
 pub const SERVER_ADDRESS : &str = env!("SERVER_ADDRESS");
 pub const SERVER_PORT : &str = env!("SERVER_PORT");
@@ -35,12 +36,20 @@ pub struct AgentState {
     pub process_metrics: BTreeMap<u32, (Arc<AtomicBool>, Arc<Mutex<MetricCalculator>>)>,
     /// Result receiver for a long-running action running on a background thread.
     pub pending_action: Option<Receiver<MoxidizeResult<()>>>,
+    /// Cancellation flag shared with the thread behind `pending_action`, so it
+    /// can be told to stop instead of only being forgotten about.
+    pending_cancel: Option<CancellationToken>,
     /// Sender side of the state-effect channel. Cloned into spawned action threads.
     pub state_effects_tx: SyncSender<StateEffect>,
     state_effects_rx: Receiver<StateEffect>,
     /// Current task ID shared with WatchLog watcher threads for live attribution.
     /// `u32::MAX` means no active task.
     pub current_task_id: Arc<AtomicU32>,
+    /// Tracks time since the last frame was read from the WS connection, so a
+    /// silently-dropped connection (NAT/firewall/load-balancer) can be detected
+    /// and force a reconnect instead of waiting on a socket that will never
+    /// produce another byte.
+    connection_watchdog: ConnectionWatchdog,
 }
 
 impl AgentState {
@@ -61,18 +70,47 @@ impl AgentState {
             service_metrics: BTreeMap::new(),
             process_metrics: BTreeMap::new(),
             pending_action: None,
+            pending_cancel: None,
             state_effects_tx,
             state_effects_rx,
             current_task_id: Arc::new(AtomicU32::new(u32::MAX)),
+            connection_watchdog: ConnectionWatchdog::new(Instant::now()),
         }
     }
 
+    /// Record that a frame was just read from the WS connection, resetting the
+    /// staleness clock. Call this on every successful `client.read()`, even for
+    /// frames that don't parse into an `AgentResponse` (e.g. Ping) — any byte
+    /// arriving at all proves the connection is still alive.
+    pub fn mark_connection_alive(&mut self) {
+        self.connection_watchdog.mark_alive(Instant::now());
+    }
+
+    /// Reset the watchdog when a new WS connection is established, so time
+    /// spent on the previous (possibly long-dead) connection doesn't carry over.
+    pub fn reset_connection_watchdog(&mut self) {
+        self.connection_watchdog = ConnectionWatchdog::new(Instant::now());
+    }
+
+    /// Returns true if nothing has been read from the connection for longer
+    /// than `timeout`.
+    pub fn connection_is_stale(&self, timeout: Duration) -> bool {
+        self.connection_watchdog.is_stale(Instant::now(), timeout)
+    }
+
     /// Spawn a closure on a background thread and register its result channel.
-    /// The main loop will poll `poll_pending_action()` on each iteration.
-    pub fn spawn_action<F: FnOnce() -> MoxidizeResult<()> + Send + 'static>(&mut self, f: F) {
+    /// The main loop will poll `poll_pending_action()` on each iteration. `f`
+    /// receives a `CancellationToken` it should check periodically (via the
+    /// shared `actions::process::run_bounded` helper for anything that spawns
+    /// a child process) so `clear_pending_action` can make it stop promptly
+    /// instead of only forgetting about it.
+    pub fn spawn_action<F: FnOnce(CancellationToken) -> MoxidizeResult<()> + Send + 'static>(&mut self, f: F) {
         let (tx, rx) = sync_channel::<MoxidizeResult<()>>(1);
-        std::thread::spawn(move || { let _ = tx.send(f()); });
+        let token = CancellationToken::new();
+        let token_for_thread = token.clone();
+        std::thread::spawn(move || { let _ = tx.send(f(token_for_thread)); });
         self.pending_action = Some(rx);
+        self.pending_cancel = Some(token);
     }
 
     /// Returns true if a background action thread is currently registered.
@@ -96,11 +134,18 @@ impl AgentState {
             },
         };
         self.pending_action = None;
+        self.pending_cancel = None;
         Some(result)
     }
 
-    /// Discard any pending action thread (e.g. on task timeout or agent shutdown).
+    /// Stop the current pending action, if any: signal its cancellation token
+    /// so the background thread (and any child process it's waiting on) can
+    /// exit promptly instead of running until its own internal bound elapses,
+    /// then forget the action (e.g. on task timeout or agent shutdown).
     pub fn clear_pending_action(&mut self) {
+        if let Some(token) = self.pending_cancel.take() {
+            token.cancel();
+        }
         self.pending_action = None;
     }
 
@@ -154,20 +199,20 @@ impl AgentState {
         hash_params_and_actions(&self.db.parameters, &self.db.commands, &self.db.g_variables)
     }
 
-    pub fn has_active_phase_execution(&self) -> bool {
-        self.db.has_active_phase_execution()
+    pub fn has_active_scene_execution(&self) -> bool {
+        self.db.has_active_scene_execution()
     }
 
     pub fn should_cleanup_before_task(&self, task: &moxidize_core::tasks::AgentTask) -> bool {
         self.db.should_cleanup_before_task(task)
     }
 
-    pub fn begin_phase_for_task(&mut self, task: &moxidize_core::tasks::AgentTask) {
-        self.db.begin_phase_for_task(task);
+    pub fn begin_scene_for_task(&mut self, task: &moxidize_core::tasks::AgentTask) {
+        self.db.begin_scene_for_task(task);
     }
 
-    pub fn take_phase_execution(&mut self) -> Option<PhaseExecutionState> {
-        self.db.take_phase_execution()
+    pub fn take_scene_execution(&mut self) -> Option<SceneExecutionState> {
+        self.db.take_scene_execution()
     }
 
     pub fn record_installer(&mut self, installer: String) {

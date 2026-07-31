@@ -33,6 +33,7 @@ pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentSt
     }
     state.service_metrics.insert(service_name.clone(), (stopper.clone(), calc.clone()));
 
+    log::debug!("Metrics: starting sampling thread for service '{}' ({} active)", service_name, state.service_metrics.len());
     run_metrics_loop(stopper, calc, parameters.sampling_frequency, LinuxServiceReader {
         service_name,
         prev_ticks: 0,
@@ -62,6 +63,7 @@ pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentSt
     }
     state.process_metrics.insert(pid, (stopper.clone(), calc.clone()));
 
+    log::debug!("Metrics: starting sampling thread for PID {} ({} active)", pid, state.process_metrics.len());
     run_metrics_loop(stopper, calc, params.sampling_frequency, LinuxProcessReader {
         pid,
         prev_ticks: 0,

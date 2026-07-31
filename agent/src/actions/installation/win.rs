@@ -1,57 +1,66 @@
-use std::{path::Path, sync::mpsc::SyncSender};
+use std::{path::Path, process::Command, sync::mpsc::SyncSender, time::Duration};
 
 use moxidize_core::{action::install::{InstallParameters, InstallWithErrorParameters}, err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
 
-use crate::common::{create_file_path_in_workspace, StateEffect};
+use crate::{actions::process, common::{create_file_path_in_workspace, CancellationToken, StateEffect}};
 
 use super::shared;
 
-pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+/// Upper bound on how long a single msiexec invocation may run. Windows
+/// Installer normally exits on its own well before this; the bound exists so a
+/// custom action that pops UI on a non-interactive window station (msiexec
+/// inherits this agent's stdio by default, and this agent runs as a Windows
+/// service in Session 0) can't leave the spawned process — and the background
+/// thread waiting on it — running forever.
+const MSI_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Run `command` (expected to be an msiexec invocation) to completion via the
+/// shared bounded/cancellable runner, so a hung child gets killed on
+/// `MSI_TIMEOUT` or as soon as the task itself is cancelled — either way it no
+/// longer leaks the process and this thread forever.
+fn run_msiexec(command: Command, token: &CancellationToken) -> MoxidizeResult<i32> {
+    let output = process::run_bounded(command, MSI_TIMEOUT, token, false)?;
+    Ok(output.code.unwrap_or_default())
+}
+
+pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let log_location = create_file_path_in_workspace("install.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
-    let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
+    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
     command.arg("/i").arg(&file_location).arg("/qn").arg("/l*v").arg(&log_location);
     for (param, value) in &parameters.parameters {
         command.arg(format!("{}={}", param, value));
     }
-    let status = command
-        .status()
-        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
-        .code()
-        .unwrap_or_default();
+    let status = run_msiexec(command, token)?;
     ensure_msi_success(status)?;
     let _ = effects_tx.send(StateEffect::RecordInstaller(parameters.installer.clone()));
     log::info!("Installed {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let log_location = create_file_path_in_workspace("uninstall.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
-    uninstall_installer_at_path(&file_location, &log_location, true)?;
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
+    uninstall_installer_at_path(&file_location, &log_location, true, token)?;
     log::info!("Uninstalled {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallWithErrorParameters = parameters.try_into()?;
     let log_location = create_file_path_in_workspace("install_with_error.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
-    let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
+    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
     command.arg("/i").arg(&file_location).arg("/qn").arg("/l*v").arg(&log_location);
     for (param, value) in parameters.parameters {
         command.arg(format!("{}={}", param, value));
     }
-    let install_status = command
-        .status()
-        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
-        .code()
-        .unwrap_or_default();
+    let install_status = run_msiexec(command, token)?;
     if install_status != parameters.error {
         return Err(MoxidizeError::Other(format!(
             "Expected install error code {} but got {} ({})",
@@ -65,20 +74,20 @@ pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &Sync
 }
 
 pub fn cleanup_tracked_installer(installer: &str) -> MoxidizeResult<()> {
-    let (file_location, log_location) = shared::download_for_cleanup(installer)?;
-    let result = uninstall_installer_at_path(&file_location, &log_location, false);
+    // Runs synchronously on the main loop during a phase transition, not on a
+    // spawn_action background thread — there's nothing external to cancel it,
+    // so a fresh token that's never signalled just leaves MSI_TIMEOUT as the bound.
+    let token = CancellationToken::new();
+    let (file_location, log_location) = shared::download_for_cleanup(installer, &token)?;
+    let result = uninstall_installer_at_path(&file_location, &log_location, false, &token);
     shared::remove_cleanup_files(&file_location, &log_location);
     result
 }
 
-fn uninstall_installer_at_path(installer_path: &Path, log_location: &Path, fail_on_missing: bool) -> MoxidizeResult<()> {
-    let mut command = std::process::Command::new(r"C:\Windows\System32\msiexec.exe");
+fn uninstall_installer_at_path(installer_path: &Path, log_location: &Path, fail_on_missing: bool, token: &CancellationToken) -> MoxidizeResult<()> {
+    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
     command.arg("/x").arg(installer_path).arg("/qn").arg("/l*v").arg(log_location);
-    let status = command
-        .status()
-        .map_err(|e| MoxidizeError::Other(format!("msiexec launch failed: {}", e)))?
-        .code()
-        .unwrap_or_default();
+    let status = run_msiexec(command, token)?;
     ensure_uninstall_status(status, fail_on_missing)
 }
 
