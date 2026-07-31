@@ -544,24 +544,19 @@ impl ServerServices for ProductionService {
             if let Some(mut task) = Self::get_task_from_run(&db, run_id, &requesting_agent) {
                 task.agent = agent.to_string();
                 let rid = run_id.clone();
-                // H1: track whether this agent has already received context for this run.
-                // `insert` returns true when the run_id was newly added → first task → send context.
-                let is_first_task_for_run = db.agent_runs
-                    .entry(agent.to_string())
-                    .or_default()
-                    .insert(rid.clone());
-                let scenario_context = if is_first_task_for_run {
-                    db.runs.get(&rid).map(|run| {
-                        let lab = run.scenario.lab.as_ref();
-                        moxidize_core::tasks::TaskScenarioContext {
-                            parameters: run.scenario.scenario.merge_parameters_with_lab(lab),
-                            variables: run.scenario.scenario.merge_variables_with_lab(lab),
-                            custom_actions: run.scenario.scenario.actions.clone(),
-                        }
-                    })
-                } else {
-                    None
-                };
+                db.agent_runs.entry(agent.to_string()).or_default().insert(rid.clone());
+                // Always attach scenario_context rather than only on the "first" task for
+                // this run: reservation (above) can be recorded even if the WebSocket drops
+                // before the agent durably applies the context, and a reconnect's run-restore
+                // logic would otherwise treat the run as already seen and never resend it.
+                let scenario_context = db.runs.get(&rid).map(|run| {
+                    let lab = run.scenario.lab.as_ref();
+                    moxidize_core::tasks::TaskScenarioContext {
+                        parameters: run.scenario.scenario.merge_parameters_with_lab(lab),
+                        variables: run.scenario.scenario.merge_variables_with_lab(lab),
+                        custom_actions: run.scenario.scenario.actions.clone(),
+                    }
+                });
                 task.scenario_context = scenario_context;
                 if let Some(run) = db.runs.get_mut(&rid) {
                     if task.required_role.is_executor() {

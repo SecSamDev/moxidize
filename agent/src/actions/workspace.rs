@@ -1,11 +1,7 @@
 use moxidize_core::{action::names::{APP_FOLDER_PATH, ENV_VAR_NAME, ENV_VAR_VALUE, ENV_VARS_MAP}, err::{MoxidizeError, MoxidizeResult}, parameters::{TestParameter, TestParameters}};
 
-use crate::common::{create_file_in_app_temp, create_file_in_temp};
-
 pub fn clean_tmp_folder() -> MoxidizeResult<()> {
-    let temp_dir = create_file_in_temp("").parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("temp"));
+    let temp_dir = std::env::current_dir().unwrap_or_default().join("temp");
     if temp_dir.exists() {
         std::fs::remove_dir_all(&temp_dir)
             .map_err(|e| MoxidizeError::Io(format!("Cannot clean temp folder {}: {}", temp_dir.display(), e)))?;
@@ -22,10 +18,7 @@ pub fn clean_app_folder(parameters: &TestParameters) -> MoxidizeResult<()> {
         .and_then(|p| { let r: Result<&str, _> = p.try_into(); r.ok().map(|v: &str| v.to_string()) })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            create_file_in_app_temp("")
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
+            std::env::current_dir().unwrap_or_default().join("app_temp").to_string_lossy().to_string()
         });
     let path = std::path::PathBuf::from(&folder);
     if path.exists() {
