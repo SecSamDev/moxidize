@@ -1,12 +1,22 @@
-use std::{collections::LinkedList, io, io::stdout};
+use std::{
+    collections::{BTreeMap, LinkedList},
+    io,
+    io::stdout,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use crossterm::{
     event::{self, Event, KeyCode},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
-use moxidize_core::api::user_actions::{
-    CreateScenario, LogSubscription, StartScenario, UserAction, UserActionResponse,
+use moxidize_core::api::{
+    agent::AgentStatus,
+    run::RunSummary,
+    user_actions::{
+        CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction,
+        UserActionResponse,
+    },
 };
 use ratatui::{
     prelude::*,
@@ -18,22 +28,72 @@ use crate::{
     transport::{process_message, send_action, WsClient},
 };
 
-const COMMAND_LIST: &[[&str; 2]] = &[
-    ["List Agents", "List all agents"],
-    ["All Agent logs", "Shows all agent logs"],
-    ["Agent logs", "Shows an agent logs"],
-    ["Stop agent logs", "Stops receiving agent logs"],
-    ["All App logs", "Shows app logs of all agent"],
-    ["App logs", "Shows app logs of an agent"],
-    ["Stop app logs", "Stops receiving app logs"],
-    ["Create scenario", "Creates a new testing scenario"],
-    ["Start scenario", "Starts a testing scenario"],
-    ["Stop scenario", "Stops a testing scenario"],
-    ["List scenarios", "List all file scenario"],
-    ["List test scenarios", "List all testing scenarios"],
-    ["Backup", "Saves the server state"],
-    ["Report", "Generates a markdown report"],
-    ["Exit", "Exits the interface"],
+/// An entry in the vim-style `/` command line: a snake_case name, its help text,
+/// and which tabs it's offered on (empty = global, offered on every tab).
+struct PaletteCommand {
+    name: &'static str,
+    description: &'static str,
+    tabs: &'static [AppTab],
+}
+
+const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand { name: "refresh", description: "Re-fetches agents & runs immediately", tabs: &[] },
+    PaletteCommand { name: "list_agents", description: "Refreshes the Agents tab", tabs: &[AppTab::Agents] },
+    PaletteCommand { name: "agent_logs_all", description: "Shows all agent logs", tabs: &[AppTab::Agents, AppTab::Logs] },
+    PaletteCommand {
+        name: "agent_logs",
+        description: "Shows an agent's logs <agent_id> (uses the selected agent on the Agents tab if omitted)",
+        tabs: &[AppTab::Agents, AppTab::Logs],
+    },
+    PaletteCommand { name: "stop_agent_logs", description: "Stops receiving agent logs", tabs: &[AppTab::Agents, AppTab::Logs] },
+    PaletteCommand { name: "app_logs_all", description: "Shows app logs of all agents", tabs: &[AppTab::Agents, AppTab::Logs] },
+    PaletteCommand {
+        name: "app_logs",
+        description: "Shows app logs of an agent <agent_id> (uses the selected agent on the Agents tab if omitted)",
+        tabs: &[AppTab::Agents, AppTab::Logs],
+    },
+    PaletteCommand { name: "stop_app_logs", description: "Stops receiving app logs", tabs: &[AppTab::Agents, AppTab::Logs] },
+    PaletteCommand {
+        name: "create_scenario",
+        description: "Creates a new testing scenario <id> <base_id> (base_id defaults to the selected scenario)",
+        tabs: &[AppTab::Scenarios],
+    },
+    PaletteCommand {
+        name: "start_scenario",
+        description: "Starts a testing scenario <id> (uses the selected scenario if omitted)",
+        tabs: &[AppTab::Scenarios],
+    },
+    PaletteCommand {
+        name: "start_scenario_all_labs",
+        description: "Starts a scenario <id> across every lab (uses the selected scenario if omitted)",
+        tabs: &[AppTab::Scenarios],
+    },
+    PaletteCommand {
+        name: "quick_run",
+        description: "quick_run [id] [key=value ...] (id defaults to selection; var:key=value sets a variable)",
+        tabs: &[AppTab::Scenarios],
+    },
+    PaletteCommand { name: "stop_scenario", description: "Stops the active testing scenario", tabs: &[] },
+    PaletteCommand {
+        name: "stop_run",
+        description: "Stops a run <run_id> (uses the selected run on the Runs tab if omitted)",
+        tabs: &[AppTab::Runs],
+    },
+    PaletteCommand { name: "list_scenarios", description: "List all file scenarios", tabs: &[AppTab::Scenarios] },
+    PaletteCommand { name: "list_test_scenarios", description: "List all testing scenarios", tabs: &[AppTab::Scenarios] },
+    PaletteCommand { name: "reload_scenarios", description: "Hot-reloads scenario YAML files", tabs: &[AppTab::Scenarios] },
+    PaletteCommand {
+        name: "remove_agent",
+        description: "Removes an agent <agent_id> (uses the selected agent on the Agents tab if omitted)",
+        tabs: &[AppTab::Agents],
+    },
+    PaletteCommand { name: "backup", description: "Saves the server state <name>", tabs: &[] },
+    PaletteCommand {
+        name: "report",
+        description: "Generates a markdown report [run_id] (uses the selected run on the Runs tab if omitted)",
+        tabs: &[],
+    },
+    PaletteCommand { name: "exit", description: "Exits the interface", tabs: &[] },
 ];
 
 const ASCII_ART: &str = r#"
@@ -45,12 +105,61 @@ const ASCII_ART: &str = r#"
         \/              \/         \/           \/     \/
 "#;
 
-#[derive(PartialEq, Eq, Default)]
-enum SelectedWindow {
+const TAB_TITLES: &[&str] = &["Dashboard", "Agents", "Runs", "Scenarios", "Logs"];
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(PartialEq, Eq, Default, Clone, Copy)]
+enum AppTab {
     #[default]
-    Commands,
+    Dashboard,
+    Agents,
+    Runs,
+    Scenarios,
+    Logs,
+}
+
+impl AppTab {
+    fn index(self) -> usize {
+        match self {
+            AppTab::Dashboard => 0,
+            AppTab::Agents => 1,
+            AppTab::Runs => 2,
+            AppTab::Scenarios => 3,
+            AppTab::Logs => 4,
+        }
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i {
+            0 => AppTab::Dashboard,
+            1 => AppTab::Agents,
+            2 => AppTab::Runs,
+            3 => AppTab::Scenarios,
+            _ => AppTab::Logs,
+        }
+    }
+
+    fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % TAB_TITLES.len())
+    }
+
+    fn prev(self) -> Self {
+        Self::from_index((self.index() + TAB_TITLES.len() - 1) % TAB_TITLES.len())
+    }
+}
+
+#[derive(PartialEq, Eq, Default, Clone, Copy)]
+enum LogsFocus {
+    #[default]
     AgentLogs,
     AppLogs,
+}
+
+#[derive(PartialEq, Eq, Default, Clone, Copy)]
+enum ScenarioListFocus {
+    #[default]
+    File,
+    Testing,
 }
 
 pub fn run_tui(client: WsClient) -> io::Result<()> {
@@ -65,30 +174,46 @@ pub fn run_tui(client: WsClient) -> io::Result<()> {
 }
 
 struct UserApp {
-    position: usize,
+    tab: AppTab,
+    logs_focus: LogsFocus,
+    scenarios_focus: ScenarioListFocus,
+    agents_i: usize,
+    runs_i: usize,
+    scenarios_i: usize,
     agent_logs_i: usize,
     app_logs_i: usize,
     exit: bool,
     client: WsClient,
+    agents: Vec<AgentStatus>,
+    runs: Vec<RunSummary>,
+    scenarios: Vec<String>,
+    testing_scenarios: Vec<String>,
     app_logs: LinkedList<[String; 2]>,
     agent_logs: LinkedList<[String; 2]>,
     output: LinkedList<String>,
     input: bool,
     input_text: String,
     command_state: CommandState,
-    window: SelectedWindow,
     current_agent_completion: (u32, u32),
     current_agent: Option<String>,
     current_app: Option<String>,
     show_help: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    last_refresh: Instant,
 }
 
 enum CommandState {
     None,
     CreateScenario(CreateScenarioState),
     StartScenario(SelectScenarioState),
+    StartScenarioAllLabs(SelectScenarioState),
+    QuickRun(SelectScenarioState),
     AgentLogs(SelectAgentState),
     AppLogs(SelectAgentState),
+    RemoveAgent(SelectAgentState),
+    StopRun(SelectRunState),
     Backup(BackupName),
 }
 
@@ -109,6 +234,11 @@ struct SelectAgentState {
 }
 
 #[derive(Default)]
+struct SelectRunState {
+    run_id: Option<String>,
+}
+
+#[derive(Default)]
 struct BackupName {
     name: Option<String>,
 }
@@ -116,26 +246,39 @@ struct BackupName {
 impl UserApp {
     fn new(client: WsClient) -> Self {
         Self {
+            tab: AppTab::Dashboard,
+            logs_focus: LogsFocus::AgentLogs,
+            scenarios_focus: ScenarioListFocus::File,
             exit: false,
-            position: 0,
             client,
+            agents: Vec::new(),
+            runs: Vec::new(),
+            scenarios: Vec::new(),
+            testing_scenarios: Vec::new(),
             app_logs: LinkedList::new(),
             agent_logs: LinkedList::new(),
             output: LinkedList::new(),
             input: false,
             input_text: String::with_capacity(32),
             command_state: CommandState::None,
-            window: SelectedWindow::Commands,
+            agents_i: 0,
+            runs_i: 0,
+            scenarios_i: 0,
             agent_logs_i: 0,
             app_logs_i: 0,
             current_agent_completion: (0, 0),
             current_agent: None,
             current_app: None,
             show_help: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            last_refresh: Instant::now(),
         }
     }
 
     fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        self.initial_load();
         while !self.exit {
             terminal.draw(|frame| self.render_frame(frame))?;
             self.handle_events()?;
@@ -143,23 +286,292 @@ impl UserApp {
         Ok(())
     }
 
+    /// Fetches everything the tabs need up front, rather than waiting on the
+    /// 2s auto-refresh (which only covers Agents/Runs) or a manual palette command.
+    fn initial_load(&mut self) {
+        self.send(&UserAction::EnumerateAgents);
+        self.send(&UserAction::ListRuns);
+        self.send(&UserAction::EnumerateScenarios);
+        self.send(&UserAction::EnumerateTestingScenarios);
+    }
+
+    /// The command name typed so far (everything before the first space) and
+    /// any whitespace-separated arguments after it.
+    fn parse_query(&self) -> (&str, Vec<String>) {
+        let mut parts = self.palette_query.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        let args = parts.map(str::to_string).collect();
+        (name, args)
+    }
+
+    fn filtered_palette(&self) -> Vec<usize> {
+        let (name_query, _) = self.parse_query();
+        let q = name_query.to_lowercase();
+        PALETTE_COMMANDS
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.tabs.is_empty() || c.tabs.contains(&self.tab))
+            .filter(|(_, c)| q.is_empty() || c.name.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn render_frame(&self, frame: &mut Frame) {
-        // Outer layout: main content area + 1-line status bar at the bottom
         let outer_layout = Layout::new(
             Direction::Vertical,
-            [Constraint::Min(0), Constraint::Length(1)],
+            [
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(6),
+                Constraint::Length(1),
+            ],
         )
         .split(frame.size());
 
-        let mut pos = 0;
-        let commands = COMMAND_LIST.iter().map(|v| {
-            let mut row = Row::new(*v).white();
-            if pos == self.position {
-                row = row.light_yellow();
+        self.render_tab_bar(frame, outer_layout[0]);
+
+        match self.tab {
+            AppTab::Dashboard => self.render_dashboard(frame, outer_layout[1]),
+            AppTab::Agents => self.render_agents(frame, outer_layout[1]),
+            AppTab::Runs => self.render_runs(frame, outer_layout[1]),
+            AppTab::Scenarios => self.render_scenarios(frame, outer_layout[1]),
+            AppTab::Logs => self.render_logs(frame, outer_layout[1]),
+        }
+
+        self.render_console(frame, outer_layout[2]);
+        self.render_status_bar(frame, outer_layout[3]);
+
+        if self.show_help {
+            self.render_help(frame);
+        }
+        if self.palette_open {
+            self.render_palette(frame);
+        }
+    }
+
+    fn render_tab_bar(&self, frame: &mut Frame, area: Rect) {
+        let spans: Vec<Span> = TAB_TITLES
+            .iter()
+            .enumerate()
+            .flat_map(|(i, title)| {
+                let text = format!(" {}:{} ", i + 1, title);
+                let span = if AppTab::from_index(i) == self.tab {
+                    Span::styled(text, Style::new().light_yellow().bold())
+                } else {
+                    Span::styled(text, Style::new().white())
+                };
+                [span, Span::raw("|")]
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn render_dashboard(&self, frame: &mut Frame, area: Rect) {
+        let connected = self.agents.iter().filter(|a| a.connected).count();
+        let total = self.agents.len();
+        let running = self.runs.iter().filter(|r| format!("{:?}", r.state) == "Running").count();
+        let completed = self
+            .runs
+            .iter()
+            .filter(|r| format!("{:?}", r.state) == "Completed")
+            .count();
+        let failed = self.runs.iter().filter(|r| format!("{:?}", r.state) == "Failed").count();
+
+        let mut lines: Vec<Line> = ASCII_ART.trim().lines().map(Line::from).collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!("Agents: {}/{} connected", connected, total)));
+        lines.push(Line::from(format!(
+            "Runs: {} total  ({} running, {} completed, {} failed)",
+            self.runs.len(),
+            running,
+            completed,
+            failed
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Press '/' for the command line, '?' for help, 1-5 to switch tabs."));
+
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" Dashboard ").style(border_style())),
+            area,
+        );
+    }
+
+    fn render_agents(&self, frame: &mut Frame, area: Rect) {
+        let now = now_ms();
+        let rows = self.agents.iter().enumerate().map(|(i, a)| {
+            let status = if a.connected {
+                Span::styled("Connected", Style::new().green())
+            } else {
+                Span::styled("Disconnected", Style::new().red())
+            };
+            let last_seen = format_last_seen(a.connected, a.last_seen_ms, now);
+            let os: &str = a.agent.os.clone().into();
+            let role: &str = a.agent.role.clone().into();
+            let row = Row::new(vec![
+                Cell::from(a.agent.id.clone()),
+                Cell::from(a.agent.hostname.clone()),
+                Cell::from(role.to_string()),
+                Cell::from(os.to_string()),
+                Cell::from(status),
+                Cell::from(last_seen),
+            ]);
+            if i == self.agents_i {
+                row.light_yellow()
+            } else {
+                row.white()
             }
-            pos += 1;
-            row
         });
+        let widths = [
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+            Constraint::Percentage(15),
+            Constraint::Percentage(10),
+            Constraint::Percentage(15),
+            Constraint::Percentage(20),
+        ];
+        frame.render_widget(
+            Table::new(rows, widths)
+                .header(Row::new(vec!["ID", "Hostname", "Role", "OS", "Status", "Last seen"]).bold())
+                .block(Block::bordered().title(" Agents ").style(border_style())),
+            area,
+        );
+    }
+
+    fn render_runs(&self, frame: &mut Frame, area: Rect) {
+        let rows = self.runs.iter().enumerate().map(|(i, r)| {
+            let row = Row::new(vec![
+                Cell::from(r.run_id.clone()),
+                Cell::from(r.scenario.clone()),
+                Cell::from(format!("{:?}", r.state)),
+                Cell::from(progress_bar(r.completed_tasks, r.total_tasks)),
+            ]);
+            if i == self.runs_i {
+                row.light_yellow()
+            } else {
+                row.white()
+            }
+        });
+        let widths = [
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(15),
+            Constraint::Percentage(35),
+        ];
+        frame.render_widget(
+            Table::new(rows, widths)
+                .header(Row::new(vec!["Run ID", "Scenario", "State", "Progress"]).bold())
+                .block(Block::bordered().title(" Runs ").style(border_style())),
+            area,
+        );
+    }
+
+    fn render_scenarios(&self, frame: &mut Frame, area: Rect) {
+        let split = Layout::new(
+            Direction::Vertical,
+            [Constraint::Percentage(50), Constraint::Percentage(50)],
+        )
+        .split(area);
+
+        let file_focused = self.scenarios_focus == ScenarioListFocus::File;
+        let file_rows = self.scenarios.iter().enumerate().map(|(i, s)| {
+            let row = Row::new(vec![s.as_str()]);
+            if file_focused && i == self.scenarios_i {
+                row.light_yellow()
+            } else {
+                row.white()
+            }
+        });
+        let file_block = Block::bordered().title(" File Scenarios ").style(border_style());
+        frame.render_widget(
+            Table::new(file_rows, [Constraint::Percentage(100)])
+                .block(if file_focused { file_block.blue() } else { file_block }),
+            split[0],
+        );
+
+        let testing_focused = self.scenarios_focus == ScenarioListFocus::Testing;
+        let testing_rows = self.testing_scenarios.iter().enumerate().map(|(i, s)| {
+            let row = Row::new(vec![s.as_str()]);
+            if testing_focused && i == self.scenarios_i {
+                row.light_yellow()
+            } else {
+                row.white()
+            }
+        });
+        let testing_block = Block::bordered().title(" Testing Scenarios ").style(border_style());
+        frame.render_widget(
+            Table::new(testing_rows, [Constraint::Percentage(100)])
+                .block(if testing_focused { testing_block.blue() } else { testing_block }),
+            split[1],
+        );
+    }
+
+    fn render_logs(&self, frame: &mut Frame, area: Rect) {
+        let split = Layout::new(
+            Direction::Vertical,
+            [Constraint::Percentage(50), Constraint::Percentage(50)],
+        )
+        .split(area);
+
+        let agent_rows = self
+            .agent_logs
+            .iter()
+            .skip(self.agent_logs_i)
+            .map(|v| Row::new(vec![v[0].as_str(), v[1].as_str()]).white());
+        let agent_scroll = format!(
+            "{}/{} | \u{2195} {}/{}",
+            self.current_agent_completion.0,
+            self.current_agent_completion.1,
+            self.agent_logs_i,
+            self.agent_logs.len()
+        );
+        frame.render_widget(
+            if self.logs_focus == LogsFocus::AgentLogs {
+                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                    Block::bordered()
+                        .style(border_style())
+                        .title(format!(" Agent Logs ({}) ", self.current_agent.as_deref().unwrap_or("-")))
+                        .title_bottom(agent_scroll.as_str())
+                        .blue(),
+                )
+            } else {
+                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                    Block::bordered()
+                        .style(border_style())
+                        .title(format!(" Agent Logs ({}) ", self.current_agent.as_deref().unwrap_or("-")))
+                        .title_bottom(agent_scroll.as_str()),
+                )
+            },
+            split[0],
+        );
+
+        let app_rows = self
+            .app_logs
+            .iter()
+            .skip(self.app_logs_i)
+            .map(|v| Row::new(vec![v[0].as_str(), v[1].as_str()]).white());
+        let app_scroll = format!("\u{2195} {}/{}", self.app_logs_i, self.app_logs.len());
+        frame.render_widget(
+            if self.logs_focus == LogsFocus::AppLogs {
+                Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                    Block::bordered()
+                        .style(border_style())
+                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-")))
+                        .title_bottom(app_scroll.as_str())
+                        .blue(),
+                )
+            } else {
+                Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                    Block::bordered()
+                        .style(border_style())
+                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-")))
+                        .title_bottom(app_scroll.as_str()),
+                )
+            },
+            split[1],
+        );
+    }
+
+    fn render_console(&self, frame: &mut Frame, area: Rect) {
         let output_rows = self.output.iter().map(|v| Row::new(vec![v.as_str()]));
         let output_rows = ConsoleIterator::new(
             output_rows,
@@ -169,126 +581,16 @@ impl UserApp {
                 None
             },
         );
-        let app_rows = self
-            .app_logs
-            .iter()
-            .skip(self.app_logs_i)
-            .map(|v| Row::new(vec![v[0].as_str(), v[1].as_str()]).white());
-        let agent_rows = self
-            .agent_logs
-            .iter()
-            .skip(self.agent_logs_i)
-            .map(|v| Row::new(vec![v[0].as_str(), v[1].as_str()]).white());
-
-        let main_layout = Layout::new(
-            Direction::Horizontal,
-            [Constraint::Percentage(30), Constraint::Percentage(70)],
-        )
-        .split(outer_layout[0]);
-
-        let left_panel = Layout::new(
-            Direction::Vertical,
-            [Constraint::Percentage(50), Constraint::Percentage(50)],
-        )
-        .split(main_layout[0]);
-
-        frame.render_widget(
-            if self.window == SelectedWindow::Commands {
-                Table::new(commands, [Constraint::Min(20), Constraint::Percentage(100)])
-                    .block(Block::bordered().style(border_style()).blue())
-            } else {
-                Table::new(commands, [Constraint::Min(20), Constraint::Percentage(100)])
-                    .block(Block::bordered().style(border_style()))
-            },
-            left_panel[0],
-        );
         frame.render_widget(
             Table::new(output_rows, [Constraint::Percentage(100)])
-                .block(Block::bordered().style(border_style())),
-            left_panel[1],
+                .block(Block::bordered().title(" Console ").style(border_style())),
+            area,
         );
+    }
 
-        let right_panel = Layout::new(
-            Direction::Vertical,
-            [Constraint::Min(7), Constraint::Percentage(100)],
-        )
-        .split(main_layout[1]);
-
-        let right_panel_bottom = Layout::new(
-            Direction::Vertical,
-            [Constraint::Percentage(50), Constraint::Percentage(50)],
-        )
-        .split(right_panel[1]);
-
-        frame.render_widget(
-            Paragraph::new(ASCII_ART.trim())
-                .block(Block::default().set_style(border_style()).borders(Borders::ALL)),
-            right_panel[0],
-        );
-
-        let agent_scroll = format!(
-            "{}/{} | \u{2195} {}/{}",
-            self.current_agent_completion.0,
-            self.current_agent_completion.1,
-            self.agent_logs_i,
-            self.agent_logs.len()
-        );
-        frame.render_widget(
-            if self.window == SelectedWindow::AgentLogs {
-                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
-                    Block::bordered()
-                        .style(border_style())
-                        .title(format!(
-                            " Agent Logs ({}) ",
-                            self.current_agent.as_deref().unwrap_or("-")
-                        ))
-                        .title_bottom(agent_scroll.as_str())
-                        .blue(),
-                )
-            } else {
-                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
-                    Block::bordered()
-                        .style(border_style())
-                        .title(format!(
-                            " Agent Logs ({}) ",
-                            self.current_agent.as_deref().unwrap_or("-")
-                        ))
-                        .title_bottom(agent_scroll.as_str()),
-                )
-            },
-            right_panel_bottom[0],
-        );
-
-        let app_scroll = format!("\u{2195} {}/{}", self.app_logs_i, self.app_logs.len());
-        frame.render_widget(
-            if self.window == SelectedWindow::AppLogs {
-                Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
-                    Block::bordered()
-                        .style(border_style())
-                        .title(format!(
-                            " App Logs ({}) ",
-                            self.current_app.as_deref().unwrap_or("-")
-                        ))
-                        .title_bottom(app_scroll.as_str())
-                        .blue(),
-                )
-            } else {
-                Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
-                    Block::bordered()
-                        .style(border_style())
-                        .title(format!(
-                            " App Logs ({}) ",
-                            self.current_app.as_deref().unwrap_or("-")
-                        ))
-                        .title_bottom(app_scroll.as_str()),
-                )
-            },
-            right_panel_bottom[1],
-        );
-
-        // Status bar: shows active subscriptions, completion progress, and help hint
+    fn render_status_bar(&self, frame: &mut Frame, area: Rect) {
         let status = format!(
-            " Agent: {}  |  App: {}  |  Completion: {}/{}  |  ? for help ",
+            " Agent: {}  |  App: {}  |  Completion: {}/{}  |  '/' commands  |  '?' help ",
             self.current_agent.as_deref().unwrap_or("none"),
             self.current_app.as_deref().unwrap_or("none"),
             self.current_agent_completion.0,
@@ -296,162 +598,241 @@ impl UserApp {
         );
         frame.render_widget(
             Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
-            outer_layout[1],
+            area,
+        );
+    }
+
+    fn render_help(&self, frame: &mut Frame) {
+        let area = centered_rect(58, 60, frame.size());
+        frame.render_widget(Clear, area);
+        let help_text = "  Key Bindings\n\n\
+                          q           Quit\n\
+                          ?           Toggle this help\n\
+                          /           Open command line\n\
+                          1-5         Jump to a tab\n\
+                          Tab/S-Tab   Cycle tabs\n\
+                          \u{2191} / \u{2193}       Scroll active tab's list / logs\n\
+                          \u{2190} / \u{2192}       Switch Agent/App logs focus (Logs tab)\n\
+                          Enter       Run selection / confirm input\n\
+                          Esc         Close palette / cancel input\n\
+                          Backspace   Delete character";
+        frame.render_widget(
+            Paragraph::new(help_text).block(
+                Block::bordered()
+                    .title(" Help (press any key to close) ")
+                    .style(border_style()),
+            ),
+            area,
+        );
+    }
+
+    fn render_palette(&self, frame: &mut Frame) {
+        let area = centered_rect(60, 70, frame.size());
+        frame.render_widget(Clear, area);
+        let layout = Layout::new(
+            Direction::Vertical,
+            [Constraint::Length(3), Constraint::Min(0)],
+        )
+        .split(area);
+
+        frame.render_widget(
+            Paragraph::new(format!("/{}", self.palette_query))
+                .block(Block::bordered().title(" Command Line ").style(border_style())),
+            layout[0],
         );
 
-        // Help overlay — rendered last so it appears on top of everything
-        if self.show_help {
-            let area = centered_rect(54, 60, frame.size());
-            frame.render_widget(Clear, area);
-            let help_text = "  Key Bindings\n\n\
-                              q           Quit\n\
-                              ?           Toggle this help\n\
-                              \u{2191} / \u{2193}       Navigate commands / scroll logs\n\
-                              \u{2190} / \u{2192}       Switch panels\n\
-                              Enter       Execute command / confirm input\n\
-                              Esc         Cancel current input\n\
-                              Backspace   Delete character";
-            frame.render_widget(
-                Paragraph::new(help_text).block(
-                    Block::bordered()
-                        .title(" Help (press any key to close) ")
-                        .style(border_style()),
-                ),
-                area,
-            );
-        }
-    }
-
-    fn handle_events_commands(&mut self) -> io::Result<()> {
-        self.check_executed_command();
-        if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == event::KeyEventKind::Press {
-                    // Any keypress dismisses the help overlay
-                    if self.show_help {
-                        self.show_help = false;
-                        return Ok(());
-                    }
-                    if self.input {
-                        if key.code == KeyCode::Esc {
-                            self.input = false;
-                            self.input_text.clear();
-                            self.command_state = CommandState::None;
-                            self.show_text("[Cancelled]".into());
-                        } else if key.code == KeyCode::Backspace {
-                            self.input_text.pop();
-                        } else if key.code == KeyCode::Enter {
-                            self.input = false;
-                        } else if let KeyCode::Char(c) = key.code {
-                            self.input_text.push(c);
-                        }
-                    } else if key.code == KeyCode::Char('q') {
-                        self.exit = true;
-                        return Ok(());
-                    } else if key.code == KeyCode::Char('?') {
-                        self.show_help = true;
-                    } else if key.code == KeyCode::Up {
-                        if self.position > 0 {
-                            self.position -= 1;
-                        } else {
-                            self.position = COMMAND_LIST.len() - 1;
-                        }
-                    } else if key.code == KeyCode::Down {
-                        self.position += 1;
-                        if self.position >= COMMAND_LIST.len() {
-                            self.position = 0;
-                        }
-                    } else if key.code == KeyCode::Left {
-                        self.left_window();
-                    } else if key.code == KeyCode::Right {
-                        self.right_window();
-                    } else if key.code == KeyCode::Enter {
-                        self.execute_command();
-                    }
-                }
+        let indices = self.filtered_palette();
+        let rows = indices.iter().enumerate().map(|(row_i, &cmd_i)| {
+            let c = &PALETTE_COMMANDS[cmd_i];
+            let row = Row::new(vec![c.name, c.description]);
+            if row_i == self.palette_selected {
+                row.light_yellow()
+            } else {
+                row.white()
             }
-        }
-        Ok(())
-    }
-
-    fn left_window(&mut self) {
-        let nw = match self.window {
-            SelectedWindow::Commands => SelectedWindow::AppLogs,
-            SelectedWindow::AgentLogs => SelectedWindow::Commands,
-            SelectedWindow::AppLogs => SelectedWindow::AgentLogs,
-        };
-        self.window = nw;
-    }
-
-    fn right_window(&mut self) {
-        let nw = match self.window {
-            SelectedWindow::Commands => SelectedWindow::AgentLogs,
-            SelectedWindow::AgentLogs => SelectedWindow::AppLogs,
-            SelectedWindow::AppLogs => SelectedWindow::Commands,
-        };
-        self.window = nw;
-    }
-
-    fn handle_events_agent_logs(&mut self) -> io::Result<()> {
-        if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == event::KeyEventKind::Press {
-                    if key.code == KeyCode::Up {
-                        if self.agent_logs_i > 0 {
-                            self.agent_logs_i -= 1;
-                        } else {
-                            self.agent_logs_i = self.agent_logs.len().saturating_sub(1);
-                        }
-                    } else if key.code == KeyCode::Down {
-                        self.agent_logs_i = self.agent_logs_i.saturating_add(1);
-                        if self.agent_logs_i >= self.agent_logs.len() {
-                            self.agent_logs_i = 0;
-                        }
-                    } else if key.code == KeyCode::Left {
-                        self.left_window();
-                    } else if key.code == KeyCode::Right {
-                        self.right_window();
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_events_app_logs(&mut self) -> io::Result<()> {
-        if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == event::KeyEventKind::Press {
-                    if key.code == KeyCode::Up {
-                        if self.app_logs_i > 0 {
-                            self.app_logs_i -= 1;
-                        } else {
-                            self.app_logs_i = self.app_logs.len().saturating_sub(1);
-                        }
-                    } else if key.code == KeyCode::Down {
-                        self.app_logs_i += 1;
-                        if self.app_logs_i >= self.app_logs.len() {
-                            self.app_logs_i = 0;
-                        }
-                    } else if key.code == KeyCode::Left {
-                        self.left_window();
-                    } else if key.code == KeyCode::Right {
-                        self.right_window();
-                    }
-                }
-            }
-        }
-        Ok(())
+        });
+        frame.render_widget(
+            Table::new(rows, [Constraint::Percentage(40), Constraint::Percentage(60)])
+                .block(Block::bordered().style(border_style())),
+            layout[1],
+        );
     }
 
     fn handle_events(&mut self) -> io::Result<()> {
-        match self.window {
-            SelectedWindow::Commands => self.handle_events_commands()?,
-            SelectedWindow::AgentLogs => self.handle_events_agent_logs()?,
-            SelectedWindow::AppLogs => self.handle_events_app_logs()?,
-        };
+        self.check_executed_command();
+        self.maybe_auto_refresh();
+        if event::poll(std::time::Duration::from_millis(50))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == event::KeyEventKind::Press {
+                    self.handle_key(key.code);
+                }
+            }
+        }
         self.receive_data();
         Ok(())
+    }
+
+    fn maybe_auto_refresh(&mut self) {
+        if self.last_refresh.elapsed() >= REFRESH_INTERVAL {
+            self.last_refresh = Instant::now();
+            self.send(&UserAction::EnumerateAgents);
+            self.send(&UserAction::ListRuns);
+        }
+    }
+
+    fn handle_key(&mut self, code: KeyCode) {
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        if self.palette_open {
+            self.handle_palette_key(code);
+            return;
+        }
+        if self.input {
+            self.handle_input_key(code);
+            return;
+        }
+        match code {
+            KeyCode::Char('q') => self.exit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_palette(),
+            KeyCode::Char('1') => self.tab = AppTab::Dashboard,
+            KeyCode::Char('2') => self.tab = AppTab::Agents,
+            KeyCode::Char('3') => self.tab = AppTab::Runs,
+            KeyCode::Char('4') => self.tab = AppTab::Scenarios,
+            KeyCode::Char('5') => self.tab = AppTab::Logs,
+            KeyCode::Tab => self.tab = self.tab.next(),
+            KeyCode::BackTab => self.tab = self.tab.prev(),
+            KeyCode::Up => self.scroll_active(true),
+            KeyCode::Down => self.scroll_active(false),
+            KeyCode::Left | KeyCode::Right => {
+                if self.tab == AppTab::Logs {
+                    self.logs_focus = match self.logs_focus {
+                        LogsFocus::AgentLogs => LogsFocus::AppLogs,
+                        LogsFocus::AppLogs => LogsFocus::AgentLogs,
+                    };
+                } else if self.tab == AppTab::Scenarios {
+                    self.scenarios_focus = match self.scenarios_focus {
+                        ScenarioListFocus::File => ScenarioListFocus::Testing,
+                        ScenarioListFocus::Testing => ScenarioListFocus::File,
+                    };
+                    self.scenarios_i = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_input_key(&mut self, code: KeyCode) {
+        if code == KeyCode::Esc {
+            self.input = false;
+            self.input_text.clear();
+            self.command_state = CommandState::None;
+            self.show_text("[Cancelled]".into());
+        } else if code == KeyCode::Backspace {
+            self.input_text.pop();
+        } else if code == KeyCode::Enter {
+            self.input = false;
+        } else if let KeyCode::Char(c) = code {
+            self.input_text.push(c);
+        }
+    }
+
+    fn handle_palette_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.palette_open = false;
+                self.palette_query.clear();
+                self.palette_selected = 0;
+            }
+            KeyCode::Backspace => {
+                self.palette_query.pop();
+                self.palette_selected = 0;
+            }
+            KeyCode::Up => {
+                if self.palette_selected > 0 {
+                    self.palette_selected -= 1;
+                }
+            }
+            KeyCode::Down => {
+                let len = self.filtered_palette().len();
+                if self.palette_selected + 1 < len {
+                    self.palette_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                let (typed_name, args) = self.parse_query();
+                let typed_name = typed_name.to_string();
+                let resolved = if PALETTE_COMMANDS.iter().any(|c| c.name == typed_name) {
+                    Some(typed_name)
+                } else {
+                    let indices = self.filtered_palette();
+                    indices
+                        .get(self.palette_selected)
+                        .map(|&i| PALETTE_COMMANDS[i].name.to_string())
+                };
+                self.palette_open = false;
+                self.palette_query.clear();
+                self.palette_selected = 0;
+                if let Some(name) = resolved {
+                    self.run_command(&name, args);
+                }
+            }
+            KeyCode::Char(c) => {
+                self.palette_query.push(c);
+                self.palette_selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+    }
+
+    fn scroll_active(&mut self, up: bool) {
+        match self.tab {
+            AppTab::Agents => scroll_index(&mut self.agents_i, self.agents.len(), up),
+            AppTab::Runs => scroll_index(&mut self.runs_i, self.runs.len(), up),
+            AppTab::Scenarios => match self.scenarios_focus {
+                ScenarioListFocus::File => scroll_index(&mut self.scenarios_i, self.scenarios.len(), up),
+                ScenarioListFocus::Testing => {
+                    scroll_index(&mut self.scenarios_i, self.testing_scenarios.len(), up)
+                }
+            },
+            AppTab::Logs => match self.logs_focus {
+                LogsFocus::AgentLogs => scroll_index(&mut self.agent_logs_i, self.agent_logs.len(), up),
+                LogsFocus::AppLogs => scroll_index(&mut self.app_logs_i, self.app_logs.len(), up),
+            },
+            _ => {}
+        }
+    }
+
+    fn contextual_agent_id(&self) -> Option<String> {
+        if self.tab != AppTab::Agents {
+            return None;
+        }
+        self.agents.get(self.agents_i).map(|a| a.agent.id.clone())
+    }
+
+    fn contextual_run_id(&self) -> Option<String> {
+        if self.tab != AppTab::Runs {
+            return None;
+        }
+        self.runs.get(self.runs_i).map(|r| r.run_id.clone())
+    }
+
+    fn contextual_scenario_id(&self) -> Option<String> {
+        if self.tab != AppTab::Scenarios {
+            return None;
+        }
+        match self.scenarios_focus {
+            ScenarioListFocus::File => self.scenarios.get(self.scenarios_i).cloned(),
+            ScenarioListFocus::Testing => self.testing_scenarios.get(self.scenarios_i).cloned(),
+        }
     }
 
     fn get_input_text(&mut self) -> String {
@@ -490,6 +871,20 @@ impl UserApp {
                 }
                 completed = true;
             }
+            CommandState::StartScenarioAllLabs(ss) => {
+                if ss.id.is_none() {
+                    to_show.push(txt.clone());
+                    ss.id = Some(txt);
+                }
+                completed = true;
+            }
+            CommandState::QuickRun(ss) => {
+                if ss.id.is_none() {
+                    to_show.push(txt.clone());
+                    ss.id = Some(txt);
+                }
+                completed = true;
+            }
             CommandState::AgentLogs(ss) => {
                 if ss.name.is_none() {
                     to_show.push(txt.clone());
@@ -501,6 +896,20 @@ impl UserApp {
                 if ss.name.is_none() {
                     to_show.push(txt.clone());
                     ss.name = Some(txt);
+                }
+                completed = true;
+            }
+            CommandState::RemoveAgent(ss) => {
+                if ss.name.is_none() {
+                    to_show.push(txt.clone());
+                    ss.name = Some(txt);
+                }
+                completed = true;
+            }
+            CommandState::StopRun(ss) => {
+                if ss.run_id.is_none() {
+                    to_show.push(txt.clone());
+                    ss.run_id = Some(txt);
                 }
                 completed = true;
             }
@@ -525,6 +934,12 @@ impl UserApp {
                     self.create_sceanario(ls.id.unwrap(), ls.base_id.unwrap())
                 }
                 CommandState::StartScenario(ss) => self.start_sceanario(ss.id.unwrap()),
+                CommandState::StartScenarioAllLabs(ss) => {
+                    self.start_scenario_all_labs(ss.id.unwrap())
+                }
+                CommandState::QuickRun(ss) => {
+                    self.quick_run(ss.id.unwrap(), BTreeMap::new(), BTreeMap::new())
+                }
                 CommandState::Backup(v) => {
                     self.do_backup(v.name.unwrap());
                 }
@@ -534,31 +949,84 @@ impl UserApp {
                 CommandState::AgentLogs(v) => {
                     self.start_agent_logs(v.name.unwrap());
                 }
+                CommandState::RemoveAgent(v) => {
+                    self.remove_agent(v.name.unwrap());
+                }
+                CommandState::StopRun(v) => {
+                    self.stop_run(v.run_id.unwrap());
+                }
             }
         }
     }
 
-    fn execute_command(&mut self) {
-        let cmd = match COMMAND_LIST.get(self.position) {
-            Some(v) => v[0],
-            None => return,
-        };
-        match cmd {
-            "List Agents" => self.list_agents(),
-            "All Agent logs" => self.start_all_agent_logs(),
-            "Agent logs" => self.init_agent_logs(),
-            "Stop agent logs" => self.stop_agent_logs(),
-            "All App logs" => self.start_all_app_logs(),
-            "App logs" => self.init_app_logs(),
-            "Stop app logs" => self.stop_app_logs(),
-            "Create scenario" => self.init_creating_scenario(),
-            "Start scenario" => self.init_start_scenario(),
-            "Stop scenario" => self.stop_sceanario(),
-            "List scenarios" => self.list_scenarios(),
-            "List test scenarios" => self.list_test_scenarios(),
-            "Backup" => self.init_backup(),
-            "Report" => self.report(),
-            "Exit" => self.exit = true,
+    fn run_command(&mut self, name: &str, args: Vec<String>) {
+        let first_arg = || args.first().cloned();
+        match name {
+            "refresh" => {
+                self.send(&UserAction::EnumerateAgents);
+                self.send(&UserAction::ListRuns);
+            }
+            "list_agents" => self.send(&UserAction::EnumerateAgents),
+            "agent_logs_all" => self.start_all_agent_logs(),
+            "agent_logs" => match first_arg().or_else(|| self.contextual_agent_id()) {
+                Some(id) => self.start_agent_logs(id),
+                None => self.init_agent_logs(),
+            },
+            "stop_agent_logs" => self.stop_agent_logs(),
+            "app_logs_all" => self.start_all_app_logs(),
+            "app_logs" => match first_arg().or_else(|| self.contextual_agent_id()) {
+                Some(id) => self.start_app_logs(id),
+                None => self.init_app_logs(),
+            },
+            "stop_app_logs" => self.stop_app_logs(),
+            "create_scenario" => {
+                let id = args.first().cloned();
+                let base_id = args.get(1).cloned().or_else(|| self.contextual_scenario_id());
+                match (id, base_id) {
+                    (Some(id), Some(base_id)) => self.create_sceanario(id, base_id),
+                    (Some(id), None) => self.init_creating_scenario_with_id(id),
+                    (None, _) => self.init_creating_scenario(),
+                }
+            }
+            "start_scenario" => match first_arg().or_else(|| self.contextual_scenario_id()) {
+                Some(id) => self.start_sceanario(id),
+                None => self.init_start_scenario(),
+            },
+            "start_scenario_all_labs" => match first_arg().or_else(|| self.contextual_scenario_id()) {
+                Some(id) => self.start_scenario_all_labs(id),
+                None => self.init_start_scenario_all_labs(),
+            },
+            "quick_run" => match first_arg().or_else(|| self.contextual_scenario_id()) {
+                Some(id) => {
+                    // Any args after the scenario id are `key=value` overrides;
+                    // prefix a key with `var:` to set a scenario variable instead of a parameter.
+                    let rest = if !args.is_empty() { args.get(1..).unwrap_or(&[]) } else { &args[..] };
+                    let (parameter_overrides, variable_overrides) = parse_kv_overrides(rest);
+                    self.quick_run(id, parameter_overrides, variable_overrides);
+                }
+                None => self.init_quick_run(),
+            },
+            "stop_scenario" => self.stop_sceanario(),
+            "stop_run" => match first_arg().or_else(|| self.contextual_run_id()) {
+                Some(id) => self.stop_run(id),
+                None => self.init_stop_run(),
+            },
+            "list_scenarios" => self.list_scenarios(),
+            "list_test_scenarios" => self.list_test_scenarios(),
+            "reload_scenarios" => self.send(&UserAction::ReloadScenarios),
+            "remove_agent" => match first_arg().or_else(|| self.contextual_agent_id()) {
+                Some(id) => self.remove_agent(id),
+                None => self.init_remove_agent(),
+            },
+            "backup" => match first_arg() {
+                Some(name) => self.do_backup(name),
+                None => self.init_backup(),
+            },
+            "report" => {
+                let run_id = first_arg().or_else(|| self.contextual_run_id());
+                self.send(&UserAction::Report(run_id));
+            }
+            "exit" => self.exit = true,
             _ => {}
         }
     }
@@ -609,10 +1077,7 @@ impl UserApp {
                     return;
                 }
                 UserActionResponse::EnumerateAgents(v) => {
-                    for s in v {
-                        self.show_text(format!("- {}", s));
-                    }
-                    self.show_text("Agents:".into());
+                    self.agents = v;
                     return;
                 }
                 UserActionResponse::BackupDB(v) => {
@@ -629,10 +1094,7 @@ impl UserApp {
                     self.show_text(format!("Stop run {}", result_to_string(v)));
                 }
                 UserActionResponse::ListRuns(v) => {
-                    for run_id in v {
-                        self.show_text(format!("- {}", run_id));
-                    }
-                    self.show_text("Runs:".into());
+                    self.runs = v;
                     return;
                 }
                 UserActionResponse::CreateScenario(v) => {
@@ -642,17 +1104,11 @@ impl UserApp {
                     self.show_text(format!("Remove agent {}", result_to_string(v)));
                 }
                 UserActionResponse::EnumerateScenarios(v) => {
-                    for s in v {
-                        self.show_text(format!("- {}", s));
-                    }
-                    self.show_text("Scenarios:".into());
+                    self.scenarios = v;
                     return;
                 }
                 UserActionResponse::EnumerateTestingScenarios(v) => {
-                    for s in v {
-                        self.show_text(format!("- {}", s));
-                    }
-                    self.show_text("Testing Scenarios:".into());
+                    self.testing_scenarios = v;
                     return;
                 }
                 UserActionResponse::Report(rprt) => {
@@ -720,10 +1176,6 @@ impl UserApp {
         self.send(&UserAction::EnumerateScenarios);
     }
 
-    fn list_agents(&mut self) {
-        self.send(&UserAction::EnumerateAgents);
-    }
-
     fn list_test_scenarios(&mut self) {
         self.send(&UserAction::EnumerateTestingScenarios);
     }
@@ -749,6 +1201,30 @@ impl UserApp {
         self.show_text("Agent Name?".into());
     }
 
+    fn init_remove_agent(&mut self) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::RemoveAgent(SelectAgentState::default());
+        self.show_text("Agent ID to remove?".into());
+    }
+
+    fn init_stop_run(&mut self) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::StopRun(SelectRunState::default());
+        self.show_text("Run ID to stop?".into());
+    }
+
+    fn init_creating_scenario_with_id(&mut self, id: String) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::CreateScenario(CreateScenarioState {
+            id: Some(id),
+            base_id: None,
+        });
+        self.show_text("Base scenario ID?".into());
+    }
+
     fn create_sceanario(&mut self, id: String, base_id: String) {
         self.send(&UserAction::CreateScenario(CreateScenario { base_id, id }));
     }
@@ -760,12 +1236,52 @@ impl UserApp {
         self.show_text("Scenario ID?".into());
     }
 
+    fn init_start_scenario_all_labs(&mut self) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::StartScenarioAllLabs(SelectScenarioState::default());
+        self.show_text("Scenario ID?".into());
+    }
+
+    fn init_quick_run(&mut self) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::QuickRun(SelectScenarioState::default());
+        self.show_text("Scenario ID?".into());
+    }
+
     fn start_sceanario(&mut self, id: String) {
         self.send(&UserAction::StartScenario(StartScenario { id, lab: None }));
     }
 
+    fn start_scenario_all_labs(&mut self, id: String) {
+        self.send(&UserAction::StartScenarioAllLabs(id));
+    }
+
+    fn quick_run(
+        &mut self,
+        scenario_id: String,
+        parameter_overrides: BTreeMap<String, String>,
+        variable_overrides: BTreeMap<String, String>,
+    ) {
+        self.send(&UserAction::QuickRun(QuickRunConfig {
+            scenario_id: Some(scenario_id),
+            parameter_overrides,
+            variable_overrides,
+            ..Default::default()
+        }));
+    }
+
     fn stop_sceanario(&mut self) {
         self.send(&UserAction::StopScenario);
+    }
+
+    fn stop_run(&mut self, run_id: String) {
+        self.send(&UserAction::StopRun(run_id));
+    }
+
+    fn remove_agent(&mut self, agent_id: String) {
+        self.send(&UserAction::RemoveAgent(agent_id));
     }
 
     fn init_backup(&mut self) {
@@ -778,10 +1294,80 @@ impl UserApp {
     fn do_backup(&mut self, name: String) {
         self.send(&UserAction::BackupDB(name));
     }
+}
 
-    fn report(&mut self) {
-        self.send(&UserAction::Report(None));
+/// Parses `key=value` tokens (as passed after a scenario id to `quick_run`) into
+/// parameter/variable override maps. A `var:` prefix on the key routes it to
+/// variable overrides instead of parameter overrides. Tokens without `=` are skipped.
+fn parse_kv_overrides(tokens: &[String]) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut parameter_overrides = BTreeMap::new();
+    let mut variable_overrides = BTreeMap::new();
+    for token in tokens {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        if let Some(var_key) = key.strip_prefix("var:") {
+            variable_overrides.insert(var_key.to_string(), value.to_string());
+        } else {
+            parameter_overrides.insert(key.to_string(), value.to_string());
+        }
     }
+    (parameter_overrides, variable_overrides)
+}
+
+fn scroll_index(i: &mut usize, len: usize, up: bool) {
+    if len == 0 {
+        *i = 0;
+        return;
+    }
+    if up {
+        *i = if *i > 0 { *i - 1 } else { len - 1 };
+    } else {
+        *i += 1;
+        if *i >= len {
+            *i = 0;
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn format_last_seen(connected: bool, last_seen_ms: Option<i64>, now: i64) -> String {
+    if connected {
+        return "-".into();
+    }
+    match last_seen_ms {
+        None => "never".into(),
+        Some(ts) => {
+            let secs = ((now - ts).max(0)) / 1000;
+            if secs < 60 {
+                format!("{}s ago", secs)
+            } else if secs < 3600 {
+                format!("{}m ago", secs / 60)
+            } else if secs < 86_400 {
+                format!("{}h ago", secs / 3600)
+            } else {
+                format!("{}d ago", secs / 86_400)
+            }
+        }
+    }
+}
+
+fn progress_bar(completed: usize, total: usize) -> String {
+    if total == 0 {
+        return "n/a".into();
+    }
+    let ratio = completed as f64 / total as f64;
+    let pct = (ratio * 100.0).round() as u32;
+    let filled = (ratio * 10.0).round() as usize;
+    let filled = filled.min(10);
+    let bar: String = "\u{2588}".repeat(filled) + &"\u{2591}".repeat(10 - filled);
+    format!("{} {}% ({}/{})", bar, pct, completed, total)
 }
 
 fn border_style() -> Style {

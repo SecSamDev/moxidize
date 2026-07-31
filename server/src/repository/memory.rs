@@ -20,14 +20,7 @@ impl MemoryRepository {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub enum RunState {
-    #[default]
-    Running,
-    Completed,
-    Failed,
-    Aborted,
-}
+pub use moxidize_core::api::run::RunState;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ActiveRun {

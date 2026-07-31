@@ -47,9 +47,9 @@ impl InMemoryTokenStore {
         }
     }
 
-    /// Create a store that loads existing API keys and agent tokens from
-    /// `path` on startup and saves them back on `save()`. Session tokens are
-    /// ephemeral and are intentionally not persisted.
+    /// Create a store that loads existing tokens (including user sessions) from
+    /// `path` on startup and saves them back on `save()`. Expired tokens are
+    /// dropped on load rather than kept around indefinitely.
     pub fn with_persist_path(path: PathBuf) -> Self {
         let mut initial: HashMap<String, TokenMetadata> = HashMap::new();
         if path.exists() {
@@ -59,10 +59,8 @@ impl InMemoryTokenStore {
                         let now = now_unix_secs();
                         let count_before = loaded.len();
                         for (k, v) in loaded {
-                            if matches!(v.token_type, TokenType::ApiKey | TokenType::Agent | TokenType::Enrollment) {
-                                if v.expires_at.map_or(true, |exp| exp > now) {
-                                    initial.insert(k, v);
-                                }
+                            if v.expires_at.map_or(true, |exp| exp > now) {
+                                initial.insert(k, v);
                             }
                         }
                         log::info!("Loaded {}/{} persisted token(s) from {}", initial.len(), count_before, path.display());
@@ -208,10 +206,7 @@ impl TokenStore for InMemoryTokenStore {
             .read()
             .await
             .iter()
-            .filter(|(_, meta)| {
-                matches!(meta.token_type, TokenType::ApiKey | TokenType::Agent | TokenType::Enrollment)
-                    && meta.expires_at.map_or(true, |exp| exp > now)
-            })
+            .filter(|(_, meta)| meta.expires_at.map_or(true, |exp| exp > now))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         match serde_json::to_string(&snapshot) {

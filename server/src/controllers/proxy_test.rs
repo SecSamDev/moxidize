@@ -71,13 +71,14 @@ impl ServerServices for MockServerServices {
     fn stop_run(&self, _run_id: &str) -> MoxidizeResult<()> { Ok(()) }
     fn stop_testing_scenario(&self) -> MoxidizeResult<()> { Ok(()) }
     fn list_runs(&self) -> Vec<String> { vec![] }
+    fn list_run_summaries(&self) -> Vec<moxidize_core::api::run::RunSummary> { vec![] }
     fn total_tasks_in_run(&self, _run_id: &str) -> u32 { 0 }
     fn create_testing_scenario(&self, _id: String, _scenario: &str) -> MoxidizeResult<()> { Ok(()) }
     fn get_testing_scenario(&self, _id: &str) -> MoxidizeResult<TestScenario> { Err(MoxidizeError::NotFound("not found".to_string())) }
     fn get_scenario(&self, _id: &str) -> MoxidizeResult<TestScenario> { Err(MoxidizeError::NotFound("not found".to_string())) }
     fn list_testing_scenarios(&self) -> Vec<String> { vec![] }
     fn list_scenarios(&self) -> Vec<String> { vec![] }
-    fn list_agents(&self) -> Vec<String> { vec![] }
+    fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus> { vec![] }
 
     fn set_task_as_executed(&self, task: AgentTaskResult) {
         self.completed_tasks.lock().unwrap().push(task);
@@ -88,6 +89,8 @@ impl ServerServices for MockServerServices {
     }
 
     fn generate_report(&self, _run_id: Option<&str>) -> MoxidizeResult<TestingReport> { Err(MoxidizeError::NotFound("not found".to_string())) }
+
+    fn get_run_tasks(&self, _run_id: &str) -> Option<crate::services::RunTasksResponse> { None }
     fn report_agent_versions(&self, _agent: &str, _report: moxidize_core::api::agent::SoftwareVersionReport) -> MoxidizeResult<Vec<moxidize_core::api::agent::SoftwareVersion>> {
         Ok(vec![])
     }

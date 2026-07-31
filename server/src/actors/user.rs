@@ -173,7 +173,7 @@ fn stop_run(run_id: String, state: &ServerState) -> Option<UserActionResponse> {
     Some(UserActionResponse::StopRun(res))
 }
 fn list_runs(state: &ServerState) -> Option<UserActionResponse> {
-    let runs = state.services.list_runs();
+    let runs = state.services.list_run_summaries();
     Some(UserActionResponse::ListRuns(runs))
 }
 fn stop_scenario(state : &ServerState) -> Option<UserActionResponse> {

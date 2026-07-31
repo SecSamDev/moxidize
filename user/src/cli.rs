@@ -681,7 +681,11 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::EnumerateAgents(v) => {
             println!("Agents:");
             for item in v {
-                println!("- {item}");
+                let status = if item.connected { "connected" } else { "disconnected" };
+                println!(
+                    "- {} ({}) [{}] last_seen_ms={:?}",
+                    item.agent.id, item.agent.hostname, status, item.last_seen_ms
+                );
             }
         }
         UserActionResponse::EnumerateScenarios(v) => {
@@ -720,7 +724,10 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::ListRuns(v) => {
             println!("Runs:");
             for item in v {
-                println!("- {item}");
+                println!(
+                    "- {} scenario={} state={:?} {}/{} tasks",
+                    item.run_id, item.scenario, item.state, item.completed_tasks, item.total_tasks
+                );
             }
         }
         UserActionResponse::CreateScenario(v) => println!("Create scenario {}", result_to_string(v)),

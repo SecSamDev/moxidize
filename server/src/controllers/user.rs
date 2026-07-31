@@ -108,6 +108,7 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
             "error": "failed to create session"
         }));
     }
+    state.token_store.save().await;
 
     HttpResponse::Ok().json(AuthResponse {
         token: token_string,

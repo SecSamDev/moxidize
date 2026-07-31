@@ -61,6 +61,9 @@ pub trait ServerServices: Send + Sync {
     /// List active run IDs
     fn list_runs(&self) -> Vec<String>;
 
+    /// Returns a brief summary (task counts + completion) for every active run.
+    fn list_run_summaries(&self) -> Vec<RunSummary>;
+
     /// Number of tasks in a specific run
     fn total_tasks_in_run(&self, run_id: &str) -> u32;
 
@@ -79,8 +82,9 @@ pub trait ServerServices: Send + Sync {
 
     /// List all file scenarios
     fn list_scenarios(&self) -> Vec<String>;
-    /// List all agents
-    fn list_agents(&self) -> Vec<String>;
+    /// List all known agents (registered, whether currently connected or not),
+    /// with live connection status and last-seen timestamp.
+    fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus>;
     /// Sets a task as executed
     fn set_task_as_executed(&self, task : AgentTaskResult);
 
@@ -134,15 +138,7 @@ pub trait ServerServices: Send + Sync {
     fn db_snapshot(&self) -> crate::repository::memory::Database;
 }
 
-#[derive(Debug, serde::Serialize)]
-pub struct RunSummary {
-    pub run_id: String,
-    pub scenario: String,
-    pub total_tasks: usize,
-    pub completed_tasks: usize,
-    pub pending_tasks: usize,
-    pub state: crate::repository::memory::RunState,
-}
+pub use moxidize_core::api::run::RunSummary;
 
 /// Per-task detail for `GET /_user/runs/{run_id}/tasks`.
 #[derive(Debug, serde::Serialize)]

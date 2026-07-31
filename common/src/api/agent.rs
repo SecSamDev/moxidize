@@ -7,6 +7,17 @@ use crate::{action::CustomAction, parameters::ScenarioParameters, tasks::{AgentT
 /// allowing for rolling upgrades.
 pub const PROTOCOL_VERSION: u8 = 1;
 
+/// Connection status for an agent, as reported to the user CLI: the last-known
+/// `ConnectAgent` info plus whether it's currently connected and when it was last seen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub agent: ConnectAgent,
+    pub connected: bool,
+    /// Millisecond epoch timestamp of the last heartbeat/message from this agent.
+    #[serde(default)]
+    pub last_seen_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectAgent {
     pub id : String,

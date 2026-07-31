@@ -3,7 +3,7 @@ use std::{cell::RefCell, io::{Read, Write}, path::PathBuf, sync::OnceLock};
 use moxidize_core::err::{MoxidizeError, MoxidizeResult};
 use reqwest::Certificate;
 
-use crate::state::{SERVER_ADDRESS, SERVER_PORT};
+use crate::{state::{SERVER_ADDRESS, SERVER_PORT}, sys_info::get_system_uuid};
 
 
 /// CA certificate compiled into the binary at build time (zero-config fallback).
@@ -92,16 +92,18 @@ fn download_file_with_auth(file_name: &str, token: &str) -> MoxidizeResult<PathB
     let destination = std::env::current_dir().unwrap_or_default().join(file_name);
     let tmp_path = destination.with_extension("tmp");
     let file_url = format!("https://{}:{}/_agent/file/{}", SERVER_ADDRESS, SERVER_PORT, file_name);
+    let agent_id = get_system_uuid()?;
     let res = CLIENT.with_borrow(|v| {
         v.get(&file_url)
             .header("Authorization", format!("Bearer {}", token))
+            .header("Agent-Id", agent_id)
             .send()
     }).map_err(|e| MoxidizeError::Io(format!("Network error downloading '{}': {}", file_name, e)))?;
     let mut res = match res.error_for_status() {
         Ok(v) => v,
         Err(e) => {
             let status = e.status();
-            return Err(if matches!(status, Some(s) if s == reqwest::StatusCode::UNAUTHORIZED) {
+            return Err(if matches!(status, Some(s) if s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN) {
                 MoxidizeError::Unauthorized(format!("Not authorized to download '{}'", file_name))
             } else if matches!(status, Some(s) if s == reqwest::StatusCode::NOT_FOUND) {
                 MoxidizeError::NotFound(format!("File '{}' not found on server", file_name))
@@ -146,9 +148,11 @@ fn upload_file_with_auth(file_name : &str, location : PathBuf, token: &str) -> M
     let mut file = std::fs::File::open(&location).map_err(|e| MoxidizeError::Other(format!("Cannot open file {}: {}", location.to_str().unwrap_or_default(), e)))?;
     let mut buffer = Vec::with_capacity(100_000);
     file.read_to_end(&mut buffer).map_err(|e| MoxidizeError::Other(format!("Cannot read file {}: {}", location.to_str().unwrap_or_default(), e)))?;
+    let agent_id = get_system_uuid()?;
     let res = CLIENT.with_borrow(|v| {
         v.post(&file_url)
             .header("Authorization", format!("Bearer {}", token))
+            .header("Agent-Id", agent_id)
             .body(buffer)
             .send()
     }).map_err(|e| MoxidizeError::Other(format!("Error uploading file {}: {}", file_name, e)))?;

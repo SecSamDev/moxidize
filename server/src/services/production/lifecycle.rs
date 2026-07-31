@@ -48,6 +48,29 @@ pub(super) fn mark_task_failed(
     });
 }
 
+/// Unbind singleton scene keys, reservations, and task requirements held by an
+/// agent so another agent can claim them and orphaned tasks get re-queued.
+pub(super) fn clear_agent_run_bindings(db: &mut Database, id: &str) {
+    let removed_binding_suffix = format!(":agent:{id}");
+    for run in db.runs.values_mut() {
+        run.reserved_tasks.retain(|_, owner| owner != id);
+        run.pending_spawns.retain(|_, pending| pending.spawner_id != id);
+        run.scene_agents.retain(|_, owner| owner != id);
+        for task in run.scenario.tasks.iter_mut() {
+            if task.required_agent_id.as_ref().is_some_and(|req| req == id) {
+                task.required_agent_id = None;
+            }
+            if task.binding_key.ends_with(&removed_binding_suffix) {
+                task.binding_key = format!("scene:{}", task.scene_id);
+            }
+        }
+    }
+}
+
+/// Releases a disconnected agent's run bindings quickly so active runs don't
+/// stall waiting on it. Does NOT remove the agent from `registered_agents` —
+/// that roster is pruned separately, and much later, by
+/// `prune_stale_registered_agents`.
 pub(super) fn evict_stale_agents(db: &mut Database) {
     const STALE_TIMEOUT_MS: i64 = 120_000;
     let now = now_milliseconds();
@@ -70,24 +93,49 @@ pub(super) fn evict_stale_agents(db: &mut Database) {
         } else {
             log::info!("Clearing grace-period reservations for disconnected agent: {}", id);
         }
+        db.agent_runs.remove(&id);
+        clear_agent_run_bindings(db, &id);
+    }
+}
+
+/// How long an agent can go without a heartbeat before it is dropped from the
+/// registered roster entirely. Deliberately much longer than
+/// `evict_stale_agents`'s timeout: that job frees up run bindings quickly,
+/// while this one only forgets the agent once it's clearly not coming back.
+const AGENT_ROSTER_RETENTION_MS: i64 = 3 * 24 * 60 * 60 * 1_000; // 3 days
+
+/// Remove agents from the registered roster once they've had no heartbeat for
+/// AGENT_ROSTER_RETENTION_MS. Agents that never sent a heartbeat at all (e.g.
+/// registered via HTTP but never opened a WS) are left alone — same
+/// no-timestamp-means-not-stale rule as `evict_stale_agents`.
+pub(super) fn prune_stale_registered_agents(db: &mut Database) {
+    let now = now_milliseconds();
+    let expired: Vec<String> = db
+        .registered_agents
+        .keys()
+        .filter(|id| {
+            !db.agents.contains_key(id.as_str())
+                && db
+                    .agent_last_seen
+                    .get(id.as_str())
+                    .map(|&last| now - last > AGENT_ROSTER_RETENTION_MS)
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    for id in expired {
+        log::info!(
+            "Removing agent {} from registered roster after {} days without connecting",
+            id,
+            AGENT_ROSTER_RETENTION_MS / 86_400_000
+        );
         db.registered_agents.remove(&id);
         db.agent_runs.remove(&id);
-        let removed_binding_suffix = format!(":agent:{id}");
-        for run in db.runs.values_mut() {
-            run.reserved_tasks.retain(|_, owner| owner != &id);
-            run.pending_spawns.retain(|_, pending| pending.spawner_id != id);
-            // Unbind singleton scene keys held by the dead agent so another agent can claim them.
-            run.scene_agents.retain(|_, owner| owner != &id);
-            // Clear agent-specific task requirements and binding keys tied to this agent.
-            for task in run.scenario.tasks.iter_mut() {
-                if task.required_agent_id.as_ref().is_some_and(|req| req == &id) {
-                    task.required_agent_id = None;
-                }
-                if task.binding_key.ends_with(&removed_binding_suffix) {
-                    task.binding_key = format!("scene:{}", task.scene_id);
-                }
-            }
-        }
+        db.software_versions.remove(&id);
+        db.last_version_report.remove(&id);
+        db.agent_last_seen.remove(&id);
+        clear_agent_run_bindings(db, &id);
     }
 }
 
@@ -246,4 +294,65 @@ pub(super) fn prune_completed_runs(db: &mut Database) {
             RunState::Running => true,
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moxidize_core::api::agent::ConnectAgent;
+
+    fn register(db: &mut Database, id: &str, last_seen_ms_ago: Option<i64>) {
+        db.registered_agents.insert(
+            id.to_string(),
+            ConnectAgent { id: id.to_string(), ..Default::default() },
+        );
+        if let Some(ago) = last_seen_ms_ago {
+            db.agent_last_seen.insert(id.to_string(), now_milliseconds() - ago);
+        }
+    }
+
+    const FOUR_MINUTES_MS: i64 = 4 * 60 * 1_000;
+    const FOUR_DAYS_MS: i64 = 4 * 24 * 60 * 60 * 1_000;
+
+    #[test]
+    fn evict_stale_agents_keeps_disconnected_agent_in_roster() {
+        let mut db = Database::default();
+        register(&mut db, "agent-1", Some(FOUR_MINUTES_MS));
+
+        evict_stale_agents(&mut db);
+
+        assert!(db.registered_agents.contains_key("agent-1"));
+    }
+
+    #[test]
+    fn prune_stale_registered_agents_removes_after_retention_window() {
+        let mut db = Database::default();
+        register(&mut db, "agent-1", Some(FOUR_DAYS_MS));
+
+        prune_stale_registered_agents(&mut db);
+
+        assert!(!db.registered_agents.contains_key("agent-1"));
+        assert!(!db.agent_last_seen.contains_key("agent-1"));
+    }
+
+    #[test]
+    fn prune_stale_registered_agents_ignores_recently_seen_agent() {
+        let mut db = Database::default();
+        register(&mut db, "agent-1", Some(FOUR_MINUTES_MS));
+
+        prune_stale_registered_agents(&mut db);
+
+        assert!(db.registered_agents.contains_key("agent-1"));
+    }
+
+    #[test]
+    fn agent_with_no_heartbeat_is_untouched_by_either_job() {
+        let mut db = Database::default();
+        register(&mut db, "agent-1", None);
+
+        evict_stale_agents(&mut db);
+        prune_stale_registered_agents(&mut db);
+
+        assert!(db.registered_agents.contains_key("agent-1"));
+    }
 }

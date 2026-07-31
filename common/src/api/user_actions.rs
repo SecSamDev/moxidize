@@ -4,7 +4,7 @@ use serde::{Serialize, Deserialize};
 
 use crate::err::MoxidizeResult;
 
-use super::{agent::AppLog, Log, TestingReport};
+use super::{agent::{AgentStatus, AppLog}, run::RunSummary, Log, TestingReport};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum UserAction {
@@ -80,11 +80,11 @@ pub enum UserActionResponse {
     QuickRunStarted(MoxidizeResult<String>),
     StopScenario(MoxidizeResult<()>),
     StopRun(MoxidizeResult<()>),
-    ListRuns(Vec<String>),
+    ListRuns(Vec<RunSummary>),
     CreateScenario(MoxidizeResult<()>),
     EnumerateScenarios(Vec<String>),
     EnumerateTestingScenarios(Vec<String>),
-    EnumerateAgents(Vec<String>),
+    EnumerateAgents(Vec<AgentStatus>),
     RemoveAgent(MoxidizeResult<()>),
     Report(TestingReport),
     #[default]

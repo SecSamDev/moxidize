@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod user_actions;
 pub mod agent;
 pub mod auth;
+pub mod run;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Log {

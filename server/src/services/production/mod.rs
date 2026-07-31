@@ -45,6 +45,7 @@ impl ProductionService {
                     lifecycle::expire_pending_builds(&mut db);
                     lifecycle::expire_unmatched_tasks(&mut db);
                     lifecycle::evict_stale_agents(&mut db);
+                    lifecycle::prune_stale_registered_agents(&mut db);
                     lifecycle::prune_completed_runs(&mut db);
                 }
             });
@@ -379,6 +380,24 @@ fn render_report_markdown(data: &ReportData) -> String {
     out
 }
 
+fn build_run_summary(run_id: &str, run: &crate::repository::memory::ActiveRun) -> super::RunSummary {
+    let total_tasks = run.scenario.tasks.len();
+    let completed_tasks = run
+        .state
+        .values()
+        .map(|s| s.results.len())
+        .sum::<usize>()
+        .min(total_tasks);
+    super::RunSummary {
+        run_id: run_id.to_string(),
+        scenario: run.scenario.name.clone(),
+        total_tasks,
+        completed_tasks,
+        pending_tasks: total_tasks.saturating_sub(completed_tasks),
+        state: run.run_state.clone(),
+    }
+}
+
 impl ServerServices for ProductionService {
     fn backup_db(&self, location: &str) -> MoxidizeResult<()> {
         let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
@@ -453,22 +472,7 @@ impl ServerServices for ProductionService {
         db.agent_runs.remove(id);
         db.software_versions.remove(id);
         db.last_version_report.remove(id);
-
-        let removed_binding_suffix = format!(":agent:{id}");
-        for run in db.runs.values_mut() {
-            run.reserved_tasks.retain(|_, owner| owner != id);
-            run.pending_spawns.retain(|_, pending| pending.spawner_id != id);
-            run.scene_agents.retain(|_, owner| owner != id);
-
-            for task in run.scenario.tasks.iter_mut() {
-                if task.required_agent_id.as_ref().is_some_and(|required| required == id) {
-                    task.required_agent_id = None;
-                }
-                if task.binding_key.ends_with(&removed_binding_suffix) {
-                    task.binding_key = format!("scene:{}", task.scene_id);
-                }
-            }
-        }
+        lifecycle::clear_agent_run_bindings(&mut db, id);
 
         Ok(())
     }
@@ -1177,9 +1181,20 @@ impl ServerServices for ProductionService {
         })
     }
 
-    fn list_agents(&self) -> Vec<String> {
+    fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus> {
         let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
-        db.registered_agents.keys().map(|v| v.to_string()).collect()
+        db.registered_agents
+            .iter()
+            .map(|(id, registered)| {
+                let connected = db.agents.contains_key(id);
+                let agent = db.agents.get(id).cloned().unwrap_or_else(|| registered.clone());
+                moxidize_core::api::agent::AgentStatus {
+                    agent,
+                    connected,
+                    last_seen_ms: db.agent_last_seen.get(id).copied(),
+                }
+            })
+            .collect()
     }
 
     fn report_agent_versions(
@@ -1404,21 +1419,12 @@ impl ServerServices for ProductionService {
     fn get_run_summary(&self, run_id: &str) -> Option<super::RunSummary> {
         let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
         let run = db.runs.get(run_id)?;
-        let total_tasks = run.scenario.tasks.len();
-        let completed_tasks = run
-            .state
-            .values()
-            .map(|s| s.results.len())
-            .sum::<usize>()
-            .min(total_tasks);
-        Some(super::RunSummary {
-            run_id: run_id.to_string(),
-            scenario: run.scenario.name.clone(),
-            total_tasks,
-            completed_tasks,
-            pending_tasks: total_tasks.saturating_sub(completed_tasks),
-            state: run.run_state.clone(),
-        })
+        Some(build_run_summary(run_id, run))
+    }
+
+    fn list_run_summaries(&self) -> Vec<super::RunSummary> {
+        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        db.runs.iter().map(|(run_id, run)| build_run_summary(run_id, run)).collect()
     }
 
     fn agent_has_reserved_task(&self, agent_id: &str) -> bool {
