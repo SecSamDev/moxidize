@@ -101,6 +101,7 @@ impl Database {
             result : None,
             start : 0,
             trace_id: v.trace_id,
+            run_id: v.run_id,
         });
         // Critical: persist before executing so a crash doesn't re-request the same task.
         self.save();

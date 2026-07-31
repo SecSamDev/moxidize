@@ -25,6 +25,8 @@ pub struct AgentTaskInternal {
     pub result : Option<Result<(), MoxidizeError>>,
     #[serde(default)]
     pub trace_id: String,
+    #[serde(default)]
+    pub run_id: String,
 }
 
 pub enum StopCommand {
@@ -84,7 +86,7 @@ impl From<AgentTaskInternal> for AgentTaskResult {
             parameters : v.parameters,
             result : v.result.unwrap_or_else(|| Ok(())),
             start : v.start,
-            run_id : String::new()
+            run_id : v.run_id
         }
     }
 }
@@ -161,7 +163,7 @@ impl From<&AgentTaskInternal> for AgentTaskResult {
             parameters : v.parameters.clone(),
             result : v.result.clone().unwrap_or_else(|| Ok(())),
             start : v.start,
-            run_id : String::new()
+            run_id : v.run_id.clone()
         }
     }
 }

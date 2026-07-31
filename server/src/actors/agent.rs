@@ -1,7 +1,7 @@
 use std::{fs::File, io::Write};
 
 use actix::{
-    Actor, Addr, AsyncContext, Handler, Message, StreamHandler
+    Actor, ActorContext, Addr, AsyncContext, Handler, Message, StreamHandler
 };
 use actix_web_actors::ws;
 use moxidize_core::api::{agent::{AgentRequest, AgentResponse}, Log};
@@ -126,6 +126,16 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
         let data = match &msg {
             Ok(ws::Message::Text(text)) => process_agent_message(text.as_bytes()),
             Ok(ws::Message::Binary(bin)) => process_agent_message(bin),
+            Ok(ws::Message::Ping(bytes)) => {
+                ctx.pong(bytes);
+                return;
+            }
+            Ok(ws::Message::Pong(_)) => return,
+            Ok(ws::Message::Close(reason)) => {
+                ctx.close(reason.clone());
+                ctx.stop();
+                return;
+            }
             _ => {
                 ctx.close(None);
                 return;
