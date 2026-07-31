@@ -148,6 +148,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             UserAction::RemoveAgent(agent_id) => remove_agent(agent_id, &self.state),
             UserAction::CreateScenario(v) => create_scenario(v, &self.state),
             UserAction::ReloadScenarios => reload_scenarios(&self.state),
+            UserAction::ResyncTestingScenario(id) => resync_testing_scenario(id, &self.state),
             _ => return
         };
         if let Some(res) = res {
@@ -203,6 +204,11 @@ fn list_testing_scenarios(state : &ServerState) -> Option<UserActionResponse> {
 fn generate_report(run_id: Option<String>, state: &ServerState) -> Option<UserActionResponse> {
     let rprt = state.services.generate_report(run_id.as_deref()).ok()?;
     Some(UserActionResponse::Report(rprt))
+}
+
+fn resync_testing_scenario(id: String, state: &ServerState) -> Option<UserActionResponse> {
+    let res = state.services.resync_testing_scenario(&id);
+    Some(UserActionResponse::ResyncTestingScenario(res))
 }
 
 fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {

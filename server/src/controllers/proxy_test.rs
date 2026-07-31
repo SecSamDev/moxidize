@@ -76,8 +76,9 @@ impl ServerServices for MockServerServices {
     fn create_testing_scenario(&self, _id: String, _scenario: &str) -> MoxidizeResult<()> { Ok(()) }
     fn get_testing_scenario(&self, _id: &str) -> MoxidizeResult<TestScenario> { Err(MoxidizeError::NotFound("not found".to_string())) }
     fn get_scenario(&self, _id: &str) -> MoxidizeResult<TestScenario> { Err(MoxidizeError::NotFound("not found".to_string())) }
-    fn list_testing_scenarios(&self) -> Vec<String> { vec![] }
-    fn list_scenarios(&self) -> Vec<String> { vec![] }
+    fn list_testing_scenarios(&self) -> Vec<moxidize_core::scenario::TestingScenarioSummary> { vec![] }
+    fn list_scenarios(&self) -> Vec<moxidize_core::scenario::ScenarioSummary> { vec![] }
+    fn resync_testing_scenario(&self, _id: &str) -> MoxidizeResult<()> { Ok(()) }
     fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus> { vec![] }
 
     fn set_task_as_executed(&self, task: AgentTaskResult) {

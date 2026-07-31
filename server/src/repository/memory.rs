@@ -124,6 +124,10 @@ pub struct Database {
     #[serde(default)]
     pub runs: BTreeMap<String, ActiveRun>,
     pub scenarios : BTreeMap<String, TestScenario>,
+    /// Provenance of each testing scenario: which file scenario it was cloned from
+    /// and a content hash of that source at clone time, used to detect divergence.
+    #[serde(default)]
+    pub scenario_origins: BTreeMap<String, ScenarioOrigin>,
     #[serde(default)]
     pub software_versions: BTreeMap<String, BTreeMap<String, SoftwareVersion>>,
     #[serde(default)]
@@ -147,6 +151,14 @@ pub struct Database {
     /// VMs queued for deprovisioning: maps spawner_id → list of vm_ids
     #[serde(default)]
     pub pending_deprovisions: BTreeMap<String, VecDeque<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ScenarioOrigin {
+    /// Name of the file scenario this testing scenario was cloned from.
+    pub base: String,
+    /// Hash of the base file scenario's content (with `name` cleared) at clone/resync time.
+    pub base_hash: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

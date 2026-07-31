@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Serialize, Deserialize};
 
 use crate::err::MoxidizeResult;
+use crate::scenario::{ScenarioSummary, TestingScenarioSummary};
 
 use super::{agent::{AgentStatus, AppLog}, run::RunSummary, Log, TestingReport};
 
@@ -30,6 +31,8 @@ pub enum UserAction {
     Report(Option<String>),
     /// Hot-reload scenario YAML files from the scenarios/ directory
     ReloadScenarios,
+    /// Re-clone a testing scenario's content from its base file scenario
+    ResyncTestingScenario(String),
     #[default]
     None
 }
@@ -82,11 +85,12 @@ pub enum UserActionResponse {
     StopRun(MoxidizeResult<()>),
     ListRuns(Vec<RunSummary>),
     CreateScenario(MoxidizeResult<()>),
-    EnumerateScenarios(Vec<String>),
-    EnumerateTestingScenarios(Vec<String>),
+    EnumerateScenarios(Vec<ScenarioSummary>),
+    EnumerateTestingScenarios(Vec<TestingScenarioSummary>),
     EnumerateAgents(Vec<AgentStatus>),
     RemoveAgent(MoxidizeResult<()>),
     Report(TestingReport),
+    ResyncTestingScenario(MoxidizeResult<()>),
     #[default]
     None
 }

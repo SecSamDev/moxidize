@@ -691,14 +691,21 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::EnumerateScenarios(v) => {
             println!("Scenarios:");
             for item in v {
-                println!("- {item}");
+                println!(
+                    "- {} (scenes={}, labs={}): {}",
+                    item.name, item.scene_count, item.laboratory_count, item.description
+                );
             }
         }
         UserActionResponse::RemoveAgent(v) => println!("Remove agent {}", result_to_string(v)),
         UserActionResponse::EnumerateTestingScenarios(v) => {
             println!("Testing Scenarios:");
             for item in v {
-                println!("- {item}");
+                let base = item.base.as_deref().unwrap_or("-");
+                println!(
+                    "- {} (base={base}, status={:?}, scenes={}, labs={}): {}",
+                    item.id, item.status, item.scene_count, item.laboratory_count, item.description
+                );
             }
         }
         UserActionResponse::BackupDB(v) => println!("Server Backup status {}", result_to_string(v)),
@@ -731,6 +738,7 @@ fn print_response(response: UserActionResponse, as_json: bool) {
             }
         }
         UserActionResponse::CreateScenario(v) => println!("Create scenario {}", result_to_string(v)),
+        UserActionResponse::ResyncTestingScenario(v) => println!("Resync scenario {}", result_to_string(v)),
         UserActionResponse::Report(rprt) => {
             match persist_report(&rprt.id, &rprt.report) {
                 Ok(file_name) => println!("Generated report {file_name}"),

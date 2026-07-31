@@ -1,7 +1,7 @@
 pub mod production;
 pub mod auth;
 pub mod credentials;
-use moxidize_core::{api::{agent::{BuildResult, BuildTask, ConnectAgent, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmStatusReport}, user_actions::QuickRunConfig, TestingReport}, err::MoxidizeResult, scenario::TestScenario, tasks::{AgentTask, AgentTaskResult}};
+use moxidize_core::{api::{agent::{BuildResult, BuildTask, ConnectAgent, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmStatusReport}, user_actions::QuickRunConfig, TestingReport}, err::MoxidizeResult, scenario::{ScenarioSummary, TestScenario, TestingScenarioSummary}, tasks::{AgentTask, AgentTaskResult}};
 
 pub trait ServerServices: Send + Sync {
     /// Gets the remote server when intercepting requests
@@ -77,11 +77,14 @@ pub trait ServerServices: Send + Sync {
     /// Gets a scenario from a file
     fn get_scenario(&self, id : &str) -> MoxidizeResult<TestScenario>;
 
-    /// List all testing scenarios
-    fn list_testing_scenarios(&self) -> Vec<String>;
+    /// List all testing scenarios with their base scenario and sync status
+    fn list_testing_scenarios(&self) -> Vec<TestingScenarioSummary>;
 
     /// List all file scenarios
-    fn list_scenarios(&self) -> Vec<String>;
+    fn list_scenarios(&self) -> Vec<ScenarioSummary>;
+
+    /// Re-clones a testing scenario's content from its current base file scenario.
+    fn resync_testing_scenario(&self, id: &str) -> MoxidizeResult<()>;
     /// List all known agents (registered, whether currently connected or not),
     /// with live connection status and last-seen timestamp.
     fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus>;

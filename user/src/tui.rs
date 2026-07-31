@@ -10,13 +10,16 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
-use moxidize_core::api::{
-    agent::AgentStatus,
-    run::RunSummary,
-    user_actions::{
-        CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction,
-        UserActionResponse,
+use moxidize_core::{
+    api::{
+        agent::AgentStatus,
+        run::RunSummary,
+        user_actions::{
+            CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction,
+            UserActionResponse,
+        },
     },
+    scenario::{ScenarioSummary, ScenarioSyncStatus, TestingScenarioSummary},
 };
 use ratatui::{
     prelude::*,
@@ -82,6 +85,11 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { name: "list_scenarios", description: "List all file scenarios", tabs: &[AppTab::Scenarios] },
     PaletteCommand { name: "list_test_scenarios", description: "List all testing scenarios", tabs: &[AppTab::Scenarios] },
     PaletteCommand { name: "reload_scenarios", description: "Hot-reloads scenario YAML files", tabs: &[AppTab::Scenarios] },
+    PaletteCommand {
+        name: "resync_scenario",
+        description: "Resyncs a testing scenario <id> from its base file scenario (uses the selected testing scenario if omitted)",
+        tabs: &[AppTab::Scenarios],
+    },
     PaletteCommand {
         name: "remove_agent",
         description: "Removes an agent <agent_id> (uses the selected agent on the Agents tab if omitted)",
@@ -186,8 +194,8 @@ struct UserApp {
     client: WsClient,
     agents: Vec<AgentStatus>,
     runs: Vec<RunSummary>,
-    scenarios: Vec<String>,
-    testing_scenarios: Vec<String>,
+    scenarios: Vec<ScenarioSummary>,
+    testing_scenarios: Vec<TestingScenarioSummary>,
     app_logs: LinkedList<[String; 2]>,
     agent_logs: LinkedList<[String; 2]>,
     output: LinkedList<String>,
@@ -474,32 +482,67 @@ impl UserApp {
 
         let file_focused = self.scenarios_focus == ScenarioListFocus::File;
         let file_rows = self.scenarios.iter().enumerate().map(|(i, s)| {
-            let row = Row::new(vec![s.as_str()]);
+            let row = Row::new(vec![
+                Cell::from(s.name.clone()),
+                Cell::from(truncate_text(&s.description, 100)),
+                Cell::from(s.scene_count.to_string()),
+                Cell::from(s.laboratory_count.to_string()),
+            ]);
             if file_focused && i == self.scenarios_i {
                 row.light_yellow()
             } else {
                 row.white()
             }
         });
+        let file_widths = [
+            Constraint::Percentage(15),
+            Constraint::Percentage(65),
+            Constraint::Percentage(10),
+            Constraint::Percentage(10),
+        ];
         let file_block = Block::bordered().title(" File Scenarios ").style(border_style());
         frame.render_widget(
-            Table::new(file_rows, [Constraint::Percentage(100)])
+            Table::new(file_rows, file_widths)
+                .header(Row::new(vec!["Name", "Description", "Scenes", "Labs"]).bold())
                 .block(if file_focused { file_block.blue() } else { file_block }),
             split[0],
         );
 
         let testing_focused = self.scenarios_focus == ScenarioListFocus::Testing;
         let testing_rows = self.testing_scenarios.iter().enumerate().map(|(i, s)| {
-            let row = Row::new(vec![s.as_str()]);
+            let base = s.base.clone().unwrap_or_else(|| "-".to_string());
+            let status = match s.status {
+                ScenarioSyncStatus::InSync => Span::styled("In Sync", Style::new().green()),
+                ScenarioSyncStatus::Diverged => Span::styled("Diverged", Style::new().yellow()),
+                ScenarioSyncStatus::BaseMissing => Span::styled("Base Missing", Style::new().red()),
+                ScenarioSyncStatus::NoBase => Span::styled("No Base", Style::new().gray()),
+            };
+            let row = Row::new(vec![
+                Cell::from(s.id.clone()),
+                Cell::from(base),
+                Cell::from(status),
+                Cell::from(truncate_text(&s.description, 100)),
+                Cell::from(s.scene_count.to_string()),
+                Cell::from(s.laboratory_count.to_string()),
+            ]);
             if testing_focused && i == self.scenarios_i {
                 row.light_yellow()
             } else {
                 row.white()
             }
         });
+        let testing_widths = [
+            Constraint::Percentage(12),
+            Constraint::Percentage(12),
+            Constraint::Percentage(10),
+            Constraint::Percentage(56),
+            Constraint::Percentage(5),
+            Constraint::Percentage(5),
+        ];
         let testing_block = Block::bordered().title(" Testing Scenarios ").style(border_style());
         frame.render_widget(
-            Table::new(testing_rows, [Constraint::Percentage(100)])
+            Table::new(testing_rows, testing_widths)
+                .header(Row::new(vec!["Id", "Base", "Sync", "Description", "Scenes", "Labs"]).bold())
                 .block(if testing_focused { testing_block.blue() } else { testing_block }),
             split[1],
         );
@@ -830,8 +873,8 @@ impl UserApp {
             return None;
         }
         match self.scenarios_focus {
-            ScenarioListFocus::File => self.scenarios.get(self.scenarios_i).cloned(),
-            ScenarioListFocus::Testing => self.testing_scenarios.get(self.scenarios_i).cloned(),
+            ScenarioListFocus::File => self.scenarios.get(self.scenarios_i).map(|s| s.name.clone()),
+            ScenarioListFocus::Testing => self.testing_scenarios.get(self.scenarios_i).map(|s| s.id.clone()),
         }
     }
 
@@ -854,8 +897,10 @@ impl UserApp {
                 if ls.id.is_none() {
                     to_show.push(txt.clone());
                     ls.id = Some(txt);
-                    to_show.push("Base scenario ID?".into());
-                    self.input = true;
+                    if ls.base_id.is_none() {
+                        to_show.push("Base scenario ID?".into());
+                        self.input = true;
+                    }
                 } else if ls.base_id.is_none() {
                     to_show.push(txt.clone());
                     ls.base_id = Some(txt);
@@ -985,7 +1030,8 @@ impl UserApp {
                 match (id, base_id) {
                     (Some(id), Some(base_id)) => self.create_sceanario(id, base_id),
                     (Some(id), None) => self.init_creating_scenario_with_id(id),
-                    (None, _) => self.init_creating_scenario(),
+                    (None, Some(base_id)) => self.init_creating_scenario_with_base(base_id),
+                    (None, None) => self.init_creating_scenario(),
                 }
             }
             "start_scenario" => match first_arg().or_else(|| self.contextual_scenario_id()) {
@@ -1014,6 +1060,10 @@ impl UserApp {
             "list_scenarios" => self.list_scenarios(),
             "list_test_scenarios" => self.list_test_scenarios(),
             "reload_scenarios" => self.send(&UserAction::ReloadScenarios),
+            "resync_scenario" => match first_arg().or_else(|| self.contextual_scenario_id()) {
+                Some(id) => self.send(&UserAction::ResyncTestingScenario(id)),
+                None => self.show_text("resync_scenario: no testing scenario id given or selected".to_string()),
+            },
             "remove_agent" => match first_arg().or_else(|| self.contextual_agent_id()) {
                 Some(id) => self.remove_agent(id),
                 None => self.init_remove_agent(),
@@ -1110,6 +1160,10 @@ impl UserApp {
                 UserActionResponse::EnumerateTestingScenarios(v) => {
                     self.testing_scenarios = v;
                     return;
+                }
+                UserActionResponse::ResyncTestingScenario(v) => {
+                    self.show_text(format!("Resync scenario {}", result_to_string(v)));
+                    self.send(&UserAction::EnumerateTestingScenarios);
                 }
                 UserActionResponse::Report(rprt) => {
                     match persist_report(&rprt.id, &rprt.report) {
@@ -1225,6 +1279,16 @@ impl UserApp {
         self.show_text("Base scenario ID?".into());
     }
 
+    fn init_creating_scenario_with_base(&mut self, base_id: String) {
+        self.input = true;
+        self.input_text.clear();
+        self.command_state = CommandState::CreateScenario(CreateScenarioState {
+            id: None,
+            base_id: Some(base_id.clone()),
+        });
+        self.show_text(format!("Base scenario: {base_id}. Scenario ID?"));
+    }
+
     fn create_sceanario(&mut self, id: String, base_id: String) {
         self.send(&UserAction::CreateScenario(CreateScenario { base_id, id }));
     }
@@ -1335,6 +1399,15 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or("");
+    if first_line.chars().count() <= max_chars {
+        first_line.to_string()
+    } else {
+        format!("{}…", first_line.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    }
 }
 
 fn format_last_seen(connected: bool, last_seen_ms: Option<i64>, now: i64) -> String {

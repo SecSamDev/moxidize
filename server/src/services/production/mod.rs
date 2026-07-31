@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use crate::{
-    repository::memory::{ActiveRun, MemoryRepository, PendingSpawnRequest, QueuedTriggeredRun, TriggeredScenarioExecution},
+    repository::memory::{ActiveRun, MemoryRepository, PendingSpawnRequest, QueuedTriggeredRun, ScenarioOrigin, TriggeredScenarioExecution},
     utils::now_milliseconds,
 };
 
@@ -11,9 +13,19 @@ use moxidize_core::{
     api::{agent::{AgentRole, BuildResult, BuildTask, ConnectAgent, Os, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmTemplate}, user_actions::QuickRunConfig, ReportData, SceneReport, SceneTaskReport, TaskAgentResult, TestingReport},
     err::{MoxidizeError, MoxidizeResult},
     parameters::{TestParameter, TestParameters},
-    scenario::{BuildConfig, EnvironmentSelector, LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, ScenePreparationActions, TestScene, TestScenario},
+    scenario::{BuildConfig, EnvironmentSelector, LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, ScenePreparationActions, ScenarioSummary, ScenarioSyncStatus, TestScene, TestScenario, TestingScenarioSummary},
     tasks::{AgentTask, AgentTaskResult, TaskState},
 };
+
+/// Hashes a scenario's content, ignoring `name`, so renaming a clone doesn't count as a change.
+fn scenario_content_hash(scenario: &TestScenario) -> u64 {
+    let mut normalized = scenario.clone();
+    normalized.name = String::new();
+    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
 
 mod lifecycle;
 mod matching;
@@ -442,6 +454,54 @@ impl ServerServices for ProductionService {
                 );
                 db.agent_runs.insert(info.id.clone(), restored_runs);
             }
+        } else if !info.hostname.is_empty() {
+            // A machine can re-enroll under a brand new agent id after actions like
+            // Uninstall reset its identity (e.g. a wiped machine-id/token). If a
+            // previous identity for this same hostname is still holding task
+            // reservations, hand them over — otherwise those tasks are reserved to
+            // an id that will never reconnect, and the scenario queue is stuck
+            // forever waiting on them (see `get_task_from_run`'s ownership filter).
+            let previous_ids: Vec<String> = db
+                .registered_agents
+                .iter()
+                .filter(|(id, a)| id.as_str() != info.id && a.hostname == info.hostname)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !previous_ids.is_empty() {
+                let mut adopted_runs: BTreeSet<String> = BTreeSet::new();
+                for (run_id, run) in db.runs.iter_mut() {
+                    let mut adopted = false;
+                    for owner in run.reserved_tasks.values_mut() {
+                        if previous_ids.contains(owner) {
+                            *owner = info.id.clone();
+                            adopted = true;
+                        }
+                    }
+                    // Scene/phase bindings also pin a task's binding_key to whichever
+                    // agent id first claimed it — carry those over too, or the new
+                    // identity will fail `task_binding_allows_agent` and the task
+                    // will be filtered out despite the reservation now matching.
+                    for bound_agent in run.scene_agents.values_mut() {
+                        if previous_ids.contains(bound_agent) {
+                            *bound_agent = info.id.clone();
+                            adopted = true;
+                        }
+                    }
+                    if adopted {
+                        adopted_runs.insert(run_id.clone());
+                    }
+                }
+                if !adopted_runs.is_empty() {
+                    log::info!(
+                        "Agent {} (hostname '{}') adopted {} run(s)' reservations from previous identity/identities {:?}",
+                        info.id, info.hostname, adopted_runs.len(), previous_ids
+                    );
+                    db.agent_runs
+                        .entry(info.id.clone())
+                        .or_default()
+                        .extend(adopted_runs);
+                }
+            }
         }
 
         db.registered_agents.insert(info.id.clone(), info.clone());
@@ -814,7 +874,9 @@ impl ServerServices for ProductionService {
             return Err(MoxidizeError::Other(format!("Scenario {} alredy exists", id)));
         }
         let mut scenario_base = self.get_scenario(scenario)?;
+        let base_hash = scenario_content_hash(&scenario_base);
         scenario_base.name = id.to_string();
+        db.scenario_origins.insert(id.clone(), ScenarioOrigin { base: scenario.to_string(), base_hash });
         db.scenarios.insert(id, scenario_base);
         Ok(())
     }
@@ -837,18 +899,68 @@ impl ServerServices for ProductionService {
         Err(MoxidizeError::NotFound("not found".to_string()))
     }
 
-    fn list_testing_scenarios(&self) -> Vec<String> {
+    fn list_testing_scenarios(&self) -> Vec<TestingScenarioSummary> {
         let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
-        db.scenarios.keys().map(|v| v.clone()).collect()
+        db.scenarios
+            .iter()
+            .map(|(id, scenario)| {
+                let origin = db.scenario_origins.get(id);
+                let (base, status) = match origin {
+                    None => (None, ScenarioSyncStatus::NoBase),
+                    Some(origin) => {
+                        let status = match self.get_scenario(&origin.base) {
+                            Err(_) => ScenarioSyncStatus::BaseMissing,
+                            Ok(current) => {
+                                if scenario_content_hash(&current) == origin.base_hash {
+                                    ScenarioSyncStatus::InSync
+                                } else {
+                                    ScenarioSyncStatus::Diverged
+                                }
+                            }
+                        };
+                        (Some(origin.base.clone()), status)
+                    }
+                };
+                TestingScenarioSummary {
+                    id: id.clone(),
+                    base,
+                    status,
+                    description: scenario.description.clone(),
+                    scene_count: scenario.scenes.len(),
+                    laboratory_count: scenario.laboratories.len(),
+                }
+            })
+            .collect()
     }
 
-    fn list_scenarios(&self) -> Vec<String> {
+    fn resync_testing_scenario(&self, id: &str) -> MoxidizeResult<()> {
+        let base = {
+            let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+            if !db.scenarios.contains_key(id) {
+                return Err(MoxidizeError::NotFound("resource not found".to_string()));
+            }
+            match db.scenario_origins.get(id) {
+                Some(origin) => origin.base.clone(),
+                None => return Err(MoxidizeError::Other(format!("Testing scenario {} has no recorded base scenario", id))),
+            }
+        };
+        let mut fresh = self.get_scenario(&base)?;
+        let base_hash = scenario_content_hash(&fresh);
+        fresh.name = id.to_string();
+        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        db.scenarios.insert(id.to_string(), fresh);
+        db.scenario_origins.insert(id.to_string(), ScenarioOrigin { base, base_hash });
+        db.save();
+        Ok(())
+    }
+
+    fn list_scenarios(&self) -> Vec<ScenarioSummary> {
         self.repo
             .scenarios
             .read()
             .unwrap()
             .iter()
-            .map(|v| v.name.clone())
+            .map(ScenarioSummary::from)
             .collect()
     }
 
@@ -1582,6 +1694,50 @@ mod tst {
         });
 
         assert!(service.get_next_task_for_agent("tester-1").is_none());
+    }
+
+    #[test]
+    fn should_adopt_reservation_from_same_hostname_on_reenroll() {
+        // Regression test: an Uninstall-then-reinstall cycle can wipe the agent's
+        // stable id, causing it to self-enroll as a brand new agent. Without
+        // reservation adoption, the task it was mid-executing stays reserved to
+        // the old (now-dead) id forever, and the scenario queue is stuck.
+        let service = mk_service(vec![mk_task(1, false)]);
+        service.register_new_agent(ConnectAgent {
+            id: "old-machine-id".into(),
+            hostname: "workstation-1".into(),
+            os: Os::Windows,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: Vec::new(),
+            role: AgentRole::RunExecutor,
+            capabilities: AgentCapabilities::default(),
+        });
+        // Original identity picks up and gets reserved the only task.
+        let task = service.get_next_task_for_agent("old-machine-id");
+        assert!(task.is_some());
+
+        // Machine reinstalls, wiping its identity, and reconnects under a new id
+        // with the same hostname — it should adopt the orphaned reservation.
+        service.register_new_agent(ConnectAgent {
+            id: "new-machine-id".into(),
+            hostname: "workstation-1".into(),
+            os: Os::Windows,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: Vec::new(),
+            role: AgentRole::RunExecutor,
+            capabilities: AgentCapabilities::default(),
+        });
+
+        let redispatched = service.get_next_task_for_agent("new-machine-id");
+        assert!(
+            redispatched.is_some(),
+            "new identity should be able to pick up the task orphaned by the old identity"
+        );
+        assert_eq!(redispatched.unwrap().id, 1);
     }
 
     #[test]

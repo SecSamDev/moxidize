@@ -127,10 +127,19 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
             Ok(ws::Message::Text(text)) => process_agent_message(text.as_bytes()),
             Ok(ws::Message::Binary(bin)) => process_agent_message(bin),
             Ok(ws::Message::Ping(bytes)) => {
+                self.state.services.record_agent_heartbeat(&self.id);
                 ctx.pong(bytes);
                 return;
             }
-            Ok(ws::Message::Pong(_)) => return,
+            Ok(ws::Message::Pong(_)) => {
+                // Reply to our own keepalive ping (`started`, every 30s). This is the
+                // only traffic a healthy agent may produce while a long-running task
+                // (limit up to several minutes) is in flight, so it must count as
+                // liveness — otherwise `evict_stale_agents`'s 120s timeout fires on a
+                // perfectly healthy connection and the agent stops receiving tasks.
+                self.state.services.record_agent_heartbeat(&self.id);
+                return;
+            }
             Ok(ws::Message::Close(reason)) => {
                 ctx.close(reason.clone());
                 ctx.stop();

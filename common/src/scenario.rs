@@ -231,6 +231,50 @@ pub struct TestScenario {
     pub builds: Vec<BuildConfig>,
 }
 
+/// Divergence status of a testing scenario relative to the file scenario it was created from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenarioSyncStatus {
+    /// Content matches the current file scenario it was cloned from.
+    InSync,
+    /// The file scenario it was cloned from has since changed on disk.
+    Diverged,
+    /// The file scenario it was cloned from no longer exists.
+    BaseMissing,
+    /// No base scenario is recorded (e.g. created before this tracking existed).
+    NoBase,
+}
+
+/// Summary row for a file scenario, as shown in scenario listings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenarioSummary {
+    pub name: String,
+    pub description: String,
+    pub scene_count: usize,
+    pub laboratory_count: usize,
+}
+
+/// Summary row for a testing scenario, as shown in scenario listings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestingScenarioSummary {
+    pub id: String,
+    pub base: Option<String>,
+    pub status: ScenarioSyncStatus,
+    pub description: String,
+    pub scene_count: usize,
+    pub laboratory_count: usize,
+}
+
+impl From<&TestScenario> for ScenarioSummary {
+    fn from(scenario: &TestScenario) -> Self {
+        Self {
+            name: scenario.name.clone(),
+            description: scenario.description.clone(),
+            scene_count: scenario.scenes.len(),
+            laboratory_count: scenario.laboratories.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LaboratoryAgentSlot {
     #[serde(default)]
