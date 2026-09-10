@@ -6,13 +6,13 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-use crate::common::StateEffect;
+use crate::common::{CancellationToken, StateEffect};
 
 use super::shared;
 
-pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, false)?;
     if status != 0 {
         return Err(MoxidizeError::Other(format!("Installer exited with status {}", status)));
@@ -22,9 +22,9 @@ pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<Stat
     Ok(())
 }
 
-pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, true)?;
     if status != 0 {
         return Err(MoxidizeError::Other(format!("Uninstaller exited with status {}", status)));
@@ -33,9 +33,9 @@ pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<St
     Ok(())
 }
 
-pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>) -> MoxidizeResult<()> {
+pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
     let parameters: InstallWithErrorParameters = parameters.try_into()?;
-    let file_location = shared::download_and_track(effects_tx, &parameters.installer)?;
+    let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, false)?;
     if status != parameters.error {
         return Err(MoxidizeError::Other(format!(
@@ -47,7 +47,10 @@ pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &Sync
 }
 
 pub fn cleanup_tracked_installer(installer: &str) -> MoxidizeResult<()> {
-    let (file_location, log_location) = shared::download_for_cleanup(installer)?;
+    // Runs synchronously on the main loop during a phase transition, not on a
+    // spawn_action background thread — there's nothing external to cancel it.
+    let token = CancellationToken::new();
+    let (file_location, log_location) = shared::download_for_cleanup(installer, &token)?;
     let result = run_installer(&file_location, &Default::default(), true).map(|_| ());
     shared::remove_cleanup_files(&file_location, &log_location);
     result
