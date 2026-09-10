@@ -102,3 +102,20 @@ const DEFAULT_TEMPLATE: &str = r#"# {{scenario_name}}
 **Scene result:** {{passed}}/{{total}}
 
 {{/each}}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moxidize_core::err::MoxidizeError;
+
+    #[test]
+    fn should_format_ok_result_as_ok() {
+        assert_eq!(result_to_string(Ok(())), "OK");
+    }
+
+    #[test]
+    fn should_format_err_result_with_err_prefix() {
+        let result = result_to_string(Err(MoxidizeError::Other("boom".to_string())));
+        assert!(result.starts_with("ERR: "));
+    }
+}

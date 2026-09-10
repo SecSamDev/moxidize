@@ -751,3 +751,35 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::None => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_parse_key_value_pairs_and_skip_malformed_entries() {
+        let result = parse_kv_pairs(vec!["a=1".into(), "malformed".into(), "b=2".into()]);
+
+        let expected: std::collections::BTreeMap<String, String> =
+            [("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())]
+                .into_iter()
+                .collect();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn should_return_empty_map_for_empty_input() {
+        let result = parse_kv_pairs(Vec::new());
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn should_reject_blank_value_in_require_non_empty() {
+        assert!(!require_non_empty("field", "   "));
+    }
+
+    #[test]
+    fn should_accept_non_empty_value_in_require_non_empty() {
+        assert!(require_non_empty("field", "value"));
+    }
+}
