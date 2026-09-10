@@ -74,19 +74,28 @@ pub fn save_agent_token(token: &str) -> MoxidizeResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // MOXIDIZE_TOKEN is process-wide state; cargo runs tests in this file on
+    // separate threads by default, so both tests must hold this lock while
+    // they set/read/clear it or they race each other.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_load_token_from_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("MOXIDIZE_TOKEN", "Agent::test_token_123");
         let token = load_agent_token();
+        std::env::remove_var("MOXIDIZE_TOKEN");
         assert!(token.is_ok());
         assert_eq!(token.unwrap(), "Agent::test_token_123");
     }
 
     #[test]
     fn test_missing_token_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("MOXIDIZE_TOKEN");
-        // Don't create a file, so it should fail
-        // This test is best-effort since file I/O depends on environment
+        // No token file exists in the crate's cwd either, so this must fail.
+        assert!(load_agent_token().is_err());
     }
 }
