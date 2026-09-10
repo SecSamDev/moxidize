@@ -66,7 +66,7 @@ async fn connect_user(req: HttpRequest, stream: web::Payload, state: Data<Server
 
 #[tracing::instrument(skip_all, fields(username = %req.username))]
 async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) -> impl Responder {
-    let credentials = state.credentials.read().unwrap();
+    let credentials = state.credentials.read().unwrap_or_else(|p| p.into_inner());
     if let Err(e) = credentials.verify_credentials(&req.username, &req.password) {
         log::warn!("Failed login attempt for user {}: {}", req.username, e);
         return HttpResponse::Unauthorized().json(serde_json::json!({

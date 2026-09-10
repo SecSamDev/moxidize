@@ -53,7 +53,10 @@ async fn main() -> std::io::Result<()> {
 
     log::info!("Listening on: {}:{}", server_cfg.server_address, server_cfg.server_port);
     let scenarios = Arc::new(RwLock::new(read_test_scenarios(&server_cfg.scenarios_dir)));
-    log::info!("Loaded {} scenarios", scenarios.read().unwrap().len());
+    log::info!(
+        "Loaded {} scenarios",
+        scenarios.read().unwrap_or_else(|p| p.into_inner()).len()
+    );
     let database = read_database();
     let db = database.clone();
     let log_server = LogServer::new().start();

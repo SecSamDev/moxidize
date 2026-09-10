@@ -890,7 +890,11 @@ impl ServerServices for ProductionService {
     }
 
     fn get_scenario(&self, id: &str) -> MoxidizeResult<TestScenario> {
-        let scenarios = self.repo.scenarios.read().unwrap();
+        let scenarios = self
+            .repo
+            .scenarios
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         for scenario in scenarios.iter() {
             if scenario.name == id {
                 return Ok(scenario.clone());
@@ -1411,7 +1415,11 @@ impl ServerServices for ProductionService {
             }
         }
         let count = loaded.len();
-        *self.repo.scenarios.write().unwrap() = loaded;
+        *self
+            .repo
+            .scenarios
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = loaded;
         log::info!("Hot-reloaded {} scenarios from {}", count, location.display());
         Ok(count)
     }
@@ -2511,5 +2519,29 @@ scenes: []
         });
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("byte limit"));
+    }
+
+    #[test]
+    fn should_recover_scenarios_after_read_lock_poisoning() {
+        let known_name = "known-scenario";
+        let scenarios = Arc::new(std::sync::RwLock::new(vec![TestScenario {
+            name: known_name.to_string(),
+            ..Default::default()
+        }]));
+
+        let poison_scenarios = scenarios.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_scenarios.write().unwrap();
+            panic!("deliberately poisoning the scenarios RwLock");
+        })
+        .join();
+        assert!(scenarios.is_poisoned());
+
+        let db = Arc::new(Mutex::new(Database::default()));
+        let service =
+            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios));
+
+        let result = service.get_scenario(known_name);
+        assert_eq!(result.unwrap().name, known_name);
     }
 }
