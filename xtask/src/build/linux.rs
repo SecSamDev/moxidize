@@ -5,13 +5,28 @@ use crate::params::BuildParameters;
 pub fn build_full(params: BuildParameters) {
     let resolved = super::target_dir(&params);
     let mut a_params = params.clone();
-    a_params.target_dir = Some(PathBuf::from(&resolved).join("Agent").to_string_lossy().to_string());
+    a_params.target_dir = Some(
+        PathBuf::from(&resolved)
+            .join("Agent")
+            .to_string_lossy()
+            .to_string(),
+    );
     build_agent(a_params);
     let mut s_params = params.clone();
-    s_params.target_dir = Some(PathBuf::from(&resolved).join("Server").to_string_lossy().to_string());
+    s_params.target_dir = Some(
+        PathBuf::from(&resolved)
+            .join("Server")
+            .to_string_lossy()
+            .to_string(),
+    );
     build_server(s_params.clone());
     let mut u_params = params.clone();
-    u_params.target_dir = Some(PathBuf::from(&resolved).join("User").to_string_lossy().to_string());
+    u_params.target_dir = Some(
+        PathBuf::from(&resolved)
+            .join("User")
+            .to_string_lossy()
+            .to_string(),
+    );
     build_user(u_params.clone());
 }
 

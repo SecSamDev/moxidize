@@ -1,4 +1,7 @@
-use moxidize_core::{err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
+use moxidize_core::{
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::TestParameters,
+};
 
 pub fn restart_host(_parameters: &TestParameters) -> MoxidizeResult<()> {
     std::process::Command::new("systemctl")

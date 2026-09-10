@@ -6,7 +6,10 @@ use moxidize_core::{
 
 use crate::state::AgentState;
 
-pub fn stop_metric_for_service(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn stop_metric_for_service(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let params: StopMetricsForService = parameters.try_into()?;
     let result = {
         if let Some((stopper, calc)) = state.service_metrics.remove(&params.service_name) {
@@ -69,18 +72,40 @@ pub fn stop_metric_for_service(parameters: &TestParameters, state: &mut AgentSta
     Ok(())
 }
 
-pub fn stop_metric_for_process(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn stop_metric_for_process(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let pid = parameters
         .get("pid")
         .and_then(|v| u64::try_from(v).ok())
         .map(|v| v as u32)
         .ok_or_else(|| MoxidizeError::Other("Missing required parameter: pid".into()))?;
-    let max_cpu = parameters.get("metric_max_avg_cpu").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
-    let max_ram = parameters.get("metric_max_avg_ram").and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-    let max_p95_cpu = parameters.get("metric_max_p95_cpu").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
-    let max_p95_ram = parameters.get("metric_max_p95_ram").and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-    let spike_threshold = parameters.get("metric_spike_threshold").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
-    let max_spike_count = parameters.get("metric_max_spike_count").and_then(|v| u64::try_from(v).ok()).map(|v| v as usize).unwrap_or(0);
+    let max_cpu = parameters
+        .get("metric_max_avg_cpu")
+        .and_then(|v| f32::try_from(v).ok())
+        .unwrap_or(0.0);
+    let max_ram = parameters
+        .get("metric_max_avg_ram")
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let max_p95_cpu = parameters
+        .get("metric_max_p95_cpu")
+        .and_then(|v| f32::try_from(v).ok())
+        .unwrap_or(0.0);
+    let max_p95_ram = parameters
+        .get("metric_max_p95_ram")
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let spike_threshold = parameters
+        .get("metric_spike_threshold")
+        .and_then(|v| f32::try_from(v).ok())
+        .unwrap_or(0.0);
+    let max_spike_count = parameters
+        .get("metric_max_spike_count")
+        .and_then(|v| u64::try_from(v).ok())
+        .map(|v| v as usize)
+        .unwrap_or(0);
 
     let result = {
         if let Some((stopper, calc)) = state.process_metrics.remove(&pid) {

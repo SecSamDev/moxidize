@@ -1,21 +1,29 @@
-use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path, sync::{Arc, Mutex, RwLock}};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex, RwLock},
+};
 
-use moxidize_core::{api::agent::{ActiveVm, AgentRole, BuildTask, ConnectAgent, Os, SoftwareVersion}, scenario::TestScenario, tasks::AgentTaskResult};
+use moxidize_core::{
+    api::agent::{ActiveVm, AgentRole, BuildTask, ConnectAgent, Os, SoftwareVersion},
+    scenario::TestScenario,
+    tasks::AgentTaskResult,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::domains::scenario::CalculatedScenario;
 
 #[derive(Clone)]
 pub struct MemoryRepository {
-    pub db : Arc<Mutex<Database>>,
-    pub scenarios : Arc<RwLock<Vec<TestScenario>>>,
+    pub db: Arc<Mutex<Database>>,
+    pub scenarios: Arc<RwLock<Vec<TestScenario>>>,
 }
 
 impl MemoryRepository {
-    pub fn new(db : &Arc<Mutex<Database>>, scenarios : &Arc<RwLock<Vec<TestScenario>>>) -> Self {
+    pub fn new(db: &Arc<Mutex<Database>>, scenarios: &Arc<RwLock<Vec<TestScenario>>>) -> Self {
         Self {
-            db : db.clone(),
-            scenarios : scenarios.clone(),
+            db: db.clone(),
+            scenarios: scenarios.clone(),
         }
     }
 }
@@ -89,8 +97,8 @@ impl ActiveRun {
         let valid = matches!(
             (&self.run_state, &new),
             (RunState::Running, RunState::Completed)
-            | (RunState::Running, RunState::Failed)
-            | (RunState::Running, RunState::Aborted)
+                | (RunState::Running, RunState::Failed)
+                | (RunState::Running, RunState::Aborted)
         );
         if valid {
             self.run_state = new;
@@ -98,7 +106,8 @@ impl ActiveRun {
         } else {
             log::warn!(
                 "Illegal RunState transition {:?} → {:?} ignored",
-                self.run_state, new
+                self.run_state,
+                new
             );
             Err("invalid state transition")
         }
@@ -123,7 +132,7 @@ pub struct ArtifactEntry {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Database {
     /// Currently connected agents keyed by SMBIOS UUID.
-    pub agents : BTreeMap<String, ConnectAgent>,
+    pub agents: BTreeMap<String, ConnectAgent>,
     /// Persisted list of all registered agents keyed by SMBIOS UUID.
     #[serde(default)]
     pub registered_agents: BTreeMap<String, ConnectAgent>,
@@ -133,7 +142,7 @@ pub struct Database {
     /// Active concurrent runs keyed by run_id.
     #[serde(default)]
     pub runs: BTreeMap<String, ActiveRun>,
-    pub scenarios : BTreeMap<String, TestScenario>,
+    pub scenarios: BTreeMap<String, TestScenario>,
     /// Provenance of each testing scenario: which file scenario it was cloned from
     /// and a content hash of that source at clone time, used to detect divergence.
     #[serde(default)]
@@ -200,8 +209,8 @@ pub struct QueuedTriggeredRun {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct AgentSceneState {
-    pub last_task : Option<u32>,
-    pub results : BTreeMap<u32, AgentTaskResult>
+    pub last_task: Option<u32>,
+    pub results: BTreeMap<u32, AgentTaskResult>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -331,7 +340,8 @@ impl Database {
             let agents_doc: AgentsDocument = read_json_document(&split_dir.join(AGENTS_DOC));
             let registered_agents_doc: RegisteredAgentsDocument =
                 read_json_document(&split_dir.join(REGISTERED_AGENTS_DOC));
-            let scenarios_doc: ScenariosDocument = read_json_document(&split_dir.join(SCENARIOS_DOC));
+            let scenarios_doc: ScenariosDocument =
+                read_json_document(&split_dir.join(SCENARIOS_DOC));
             let runs_doc: RunsDocument = read_json_document(&split_dir.join(RUNS_DOC));
             let versions_doc: VersionsDocument = read_json_document(&split_dir.join(VERSIONS_DOC));
             Database {
@@ -353,7 +363,11 @@ impl Database {
         if database.registered_agents.is_empty() {
             database.registered_agents = database.agents.clone();
         }
-        log::info!("Loaded database with scenarios={} and active_runs={}", database.scenarios.len(), database.runs.len());
+        log::info!(
+            "Loaded database with scenarios={} and active_runs={}",
+            database.scenarios.len(),
+            database.runs.len()
+        );
         database
     }
 
@@ -383,7 +397,10 @@ impl Database {
 
         // Write human-readable split files for debugging convenience.
         write_json_document(&split_dir.join(AGENTS_DOC), &agents_doc);
-        write_json_document(&split_dir.join(REGISTERED_AGENTS_DOC), &registered_agents_doc);
+        write_json_document(
+            &split_dir.join(REGISTERED_AGENTS_DOC),
+            &registered_agents_doc,
+        );
         write_json_document(&split_dir.join(SCENARIOS_DOC), &scenarios_doc);
         write_json_document(&split_dir.join(RUNS_DOC), &runs_doc);
         write_json_document(&split_dir.join(VERSIONS_DOC), &versions_doc);
@@ -394,9 +411,9 @@ impl Database {
         write_json_document(&split_dir.join(SNAPSHOT_DOC), self);
     }
 
-    pub fn save_as(&self, name : &str) {
+    pub fn save_as(&self, name: &str) {
         let database = serde_json::to_vec_pretty(&self).unwrap_or_default();
-        let pth = format!("./{}.json",name.replace('.', ""));
+        let pth = format!("./{}.json", name.replace('.', ""));
         std::fs::write(pth, database.as_slice()).unwrap_or_default();
     }
 
@@ -406,7 +423,8 @@ impl Database {
             None => {
                 log::error!(
                     "Cannot record result for task {}: run_id '{}' not found — result discarded",
-                    task.id, task.run_id
+                    task.id,
+                    task.run_id
                 );
                 return;
             }
@@ -416,7 +434,9 @@ impl Database {
             if owner != &task.agent {
                 log::error!(
                     "Task {} was reserved for agent '{}' but '{}' submitted a result — discarding",
-                    task.id, owner, task.agent
+                    task.id,
+                    owner,
+                    task.agent
                 );
                 return;
             }
@@ -424,23 +444,30 @@ impl Database {
         let entry = run.state.entry(task.agent.clone()).or_default();
         // Dedup: ignore if a result was already recorded (e.g., duplicate on reconnect).
         if entry.results.contains_key(&task.id) {
-            log::warn!("Ignoring duplicate CompleteTask for task {} (already recorded)", task.id);
+            log::warn!(
+                "Ignoring duplicate CompleteTask for task {} (already recorded)",
+                task.id
+            );
             return;
         }
         entry.last_task = Some(task.id);
         run.reserved_tasks.remove(&task.id);
         // M1: remove from the dispatch queue so the active scene/phase advances.
-        run.pending_queue.remove(&(task.scene_id, task.phase_index, task.id));
+        run.pending_queue
+            .remove(&(task.scene_id, task.phase_index, task.id));
         entry.results.insert(task.id, task);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use moxidize_core::{action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult};
-    use crate::domains::scenario::CalculatedScenario;
     use super::*;
+    use crate::domains::scenario::CalculatedScenario;
+    use moxidize_core::{
+        action::TestActionType, err::MoxidizeError, parameters::TestParameters,
+        tasks::AgentTaskResult,
+    };
+    use std::collections::BTreeSet;
 
     const RUN: &str = "run-1";
 
@@ -542,11 +569,18 @@ mod tests {
     fn set_task_discards_spoofed_result() {
         let mut db = db_with_run();
         // Reserve task 1 for "agent-a"
-        db.runs.get_mut(RUN).unwrap().reserved_tasks.insert(1, "agent-a".into());
+        db.runs
+            .get_mut(RUN)
+            .unwrap()
+            .reserved_tasks
+            .insert(1, "agent-a".into());
         // "agent-b" tries to submit
         db.set_task(make_result(1, "agent-b"));
         let run = db.runs.get(RUN).unwrap();
-        assert!(run.state.get("agent-b").is_none(), "spoofed result must be discarded");
+        assert!(
+            run.state.get("agent-b").is_none(),
+            "spoofed result must be discarded"
+        );
         // The reservation is still intact
         assert!(run.reserved_tasks.contains_key(&1));
     }
@@ -561,7 +595,11 @@ mod tests {
     #[test]
     fn set_task_removes_entry_from_pending_queue() {
         let mut db = db_with_run();
-        db.runs.get_mut(RUN).unwrap().pending_queue.insert((0, 0, 1));
+        db.runs
+            .get_mut(RUN)
+            .unwrap()
+            .pending_queue
+            .insert((0, 0, 1));
         db.set_task(make_result(1, "agent-a"));
         let run = db.runs.get(RUN).unwrap();
         assert!(!run.pending_queue.contains(&(0, 0, 1)));

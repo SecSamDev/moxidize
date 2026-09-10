@@ -3,8 +3,16 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use actix_web::{http::Uri, web::{self, Data}, HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder, Responder};
-use moxidize_core::{action::TestActionType, err::{MoxidizeError, MoxidizeResult}, tasks::{AgentTask, AgentTaskResult}};
+use actix_web::{
+    http::Uri,
+    web::{self, Data},
+    HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder, Responder,
+};
+use moxidize_core::{
+    action::TestActionType,
+    err::{MoxidizeError, MoxidizeResult},
+    tasks::{AgentTask, AgentTaskResult},
+};
 use reqwest::RequestBuilder;
 use rhai::Scope;
 use serde_json::Value;
@@ -56,7 +64,9 @@ pub fn proxy_config(cfg: &mut web::ServiceConfig) {
 }
 
 async fn proxy_request(
-    req : HttpRequest, stream : web::Payload, state : Data<ServerState>
+    req: HttpRequest,
+    stream: web::Payload,
+    state: Data<ServerState>,
 ) -> impl Responder {
     if let Some(cl_header) = req.headers().get(actix_web::http::header::CONTENT_LENGTH) {
         if cl_header
@@ -72,14 +82,24 @@ async fn proxy_request(
     let start = now_milliseconds();
 
     // Resolve agent first so we can pick the per-run remote server URL.
-    let peer = req.connection_info().peer_addr().unwrap_or_default().to_string();
-    let forwarded_for = req.headers()
+    let peer = req
+        .connection_info()
+        .peer_addr()
+        .unwrap_or_default()
+        .to_string();
+    let forwarded_for = req
+        .headers()
         .get("X-Forwarded-For")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(|s| s.trim().to_string());
     let agent_ip = forwarded_for.as_deref().unwrap_or(&peer);
-    log::debug!("Proxy request: {} {} (agent ip={})", req.method(), req.uri(), agent_ip);
+    log::debug!(
+        "Proxy request: {} {} (agent ip={})",
+        req.method(),
+        req.uri(),
+        agent_ip
+    );
 
     let agent = match state.services.agent_from_ip(agent_ip) {
         Ok(v) => v,
@@ -91,7 +111,9 @@ async fn proxy_request(
 
     // Validate REMOTE_SERVER before forwarding (SSRF prevention).
     // Per-run override takes precedence over scenario-level and env var.
-    let remote_server = match state.services.remote_server_for_agent(&agent.id)
+    let remote_server = match state
+        .services
+        .remote_server_for_agent(&agent.id)
         .or_else(|_| state.services.remote_server())
     {
         Ok(s) if !s.is_empty() => s,
@@ -101,20 +123,23 @@ async fn proxy_request(
         }
     };
     if !is_safe_proxy_target(&remote_server) {
-        log::error!("Proxy SSRF guard: refusing to forward to unsafe target '{}'", remote_server);
+        log::error!(
+            "Proxy SSRF guard: refusing to forward to unsafe target '{}'",
+            remote_server
+        );
         return HttpResponse::BadGateway();
     }
     let client = generate_client(&req, &state);
     let task = state.services.get_next_task_for_agent(&agent.id);
     let bytes = match stream.to_bytes().await {
         Ok(v) => v.as_ref().to_vec(),
-        Err(_) => Vec::new()
+        Err(_) => Vec::new(),
     };
     if let Some(task) = task {
         if let TestActionType::HttpRequest = task.action {
             let script = match task.parameters.get("script") {
                 Some(v) => v.try_into().unwrap_or_default(),
-                None => ""
+                None => "",
             };
             let mut headers = BTreeMap::new();
             for (n, v) in req.headers() {
@@ -126,26 +151,40 @@ async fn proxy_request(
                 None
             };
             let result = evaluate_request_script(&script, headers, body);
-            state.services.set_task_as_executed(make_task_result(task, &agent.id, start, result));
+            state
+                .services
+                .set_task_as_executed(make_task_result(task, &agent.id, start, result));
         }
     }
     let client = client.body(bytes);
     let response = match client.send().await {
         Ok(v) => v,
         Err(e) => {
-            if let Some(task) = state.services.get_next_task_for_agent(&agent.id){
+            if let Some(task) = state.services.get_next_task_for_agent(&agent.id) {
                 if let TestActionType::HttpResponse = task.action {
                     let result = Err(MoxidizeError::Other(e.to_string()));
-                    state.services.set_task_as_executed(make_task_result(task, &agent.id, start, result));
+                    state
+                        .services
+                        .set_task_as_executed(make_task_result(task, &agent.id, start, result));
                 }
             }
-            return HttpResponse::InternalServerError()
+            return HttpResponse::InternalServerError();
         }
     };
     let response_status = response.status();
-    log::debug!("Proxy response: {} {} → {}", req.method(), req.uri(), response_status.as_u16());
+    log::debug!(
+        "Proxy response: {} {} → {}",
+        req.method(),
+        req.uri(),
+        response_status.as_u16()
+    );
     let mut ret = HttpResponseBuilder::new(response_status);
-    let content_type = response.headers().get("Content-Type").map(|v| v.to_str().unwrap_or_default()).unwrap_or_default().to_string();
+    let content_type = response
+        .headers()
+        .get("Content-Type")
+        .map(|v| v.to_str().unwrap_or_default())
+        .unwrap_or_default()
+        .to_string();
 
     let mut headers = BTreeMap::new();
     for (n, v) in response.headers() {
@@ -160,20 +199,27 @@ async fn proxy_request(
         None
     };
 
-    if let Some(task) = state.services.get_next_task_for_agent(&agent.id){
+    if let Some(task) = state.services.get_next_task_for_agent(&agent.id) {
         if let TestActionType::HttpResponse = task.action {
             let script = match task.parameters.get("script") {
                 Some(v) => v.try_into().unwrap_or_default(),
-                None => ""
+                None => "",
             };
             let result = evaluate_response_script(script, headers, response_status.as_u16(), body);
-            state.services.set_task_as_executed(make_task_result(task, &agent.id, start, result));
+            state
+                .services
+                .set_task_as_executed(make_task_result(task, &agent.id, start, result));
         }
     }
     ret
 }
 
-fn make_task_result(task: AgentTask, agent_id: &str, start: i64, result: MoxidizeResult<()>) -> AgentTaskResult {
+fn make_task_result(
+    task: AgentTask,
+    agent_id: &str,
+    start: i64,
+    result: MoxidizeResult<()>,
+) -> AgentTaskResult {
     AgentTaskResult {
         scene_id: task.scene_id,
         phase_index: task.phase_index,
@@ -228,9 +274,13 @@ fn json_to_rhai(value: Value) -> rhai::Dynamic {
     match value {
         Value::Bool(b) => rhai::Dynamic::from(b),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() { rhai::Dynamic::from(i) }
-            else if let Some(f) = n.as_f64() { rhai::Dynamic::from(f) }
-            else { rhai::Dynamic::UNIT }
+            if let Some(i) = n.as_i64() {
+                rhai::Dynamic::from(i)
+            } else if let Some(f) = n.as_f64() {
+                rhai::Dynamic::from(f)
+            } else {
+                rhai::Dynamic::UNIT
+            }
         }
         Value::String(s) => rhai::Dynamic::from(s),
         Value::Array(arr) => {
@@ -286,7 +336,7 @@ pub(crate) fn evaluate_response_script(
     run_rhai_eval(&mut scope, script)
 }
 
-fn generate_client(req : &HttpRequest, state : &ServerState) -> RequestBuilder {
+fn generate_client(req: &HttpRequest, state: &ServerState) -> RequestBuilder {
     let server = state.services.remote_server().unwrap_or_default();
     let uri = req.uri();
     let mut url = Uri::builder();
@@ -302,12 +352,12 @@ fn generate_client(req : &HttpRequest, state : &ServerState) -> RequestBuilder {
     for (name, value) in req.headers() {
         let val = match value.to_str() {
             Ok(v) => v,
-            Err(_) => continue
+            Err(_) => continue,
         };
         let name = name.as_str();
         log::info!("Header: {}", name);
         if name == "Host" {
-            continue
+            continue;
         }
         request = request.header(name, val);
     }

@@ -1,6 +1,12 @@
 use std::path::PathBuf;
 
-use moxidize_core::{api::agent::{AgentRole, RoleRuntimeConfig}, action::CustomAction, parameters::ScenarioParameters, tasks::{AgentTask, NO_PHASE_INDEX}, variables::{ScenarioVariables, TestVariables}};
+use moxidize_core::{
+    action::CustomAction,
+    api::agent::{AgentRole, RoleRuntimeConfig},
+    parameters::ScenarioParameters,
+    tasks::{AgentTask, NO_PHASE_INDEX},
+    variables::{ScenarioVariables, TestVariables},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::common::AgentTaskInternal;
@@ -48,15 +54,15 @@ impl SceneExecutionState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Database {
-    pub current_task : Option<AgentTaskInternal>,
+    pub current_task: Option<AgentTaskInternal>,
     // Field name kept as `phase_execution` (not renamed to match `SceneExecutionState`)
     // so existing on-disk `state.db` files from before the scene-scoping change still
     // deserialize instead of silently discarding all persisted state on upgrade.
     pub phase_execution: Option<SceneExecutionState>,
-    pub parameters : ScenarioParameters,
-    pub commands : Vec<CustomAction>,
-    pub g_variables : ScenarioVariables,
-    pub variables : TestVariables,
+    pub parameters: ScenarioParameters,
+    pub commands: Vec<CustomAction>,
+    pub g_variables: ScenarioVariables,
+    pub variables: TestVariables,
     pub role_config: RoleRuntimeConfig,
     pub registration: AgentRegistrationInfo,
     /// Run ID of the most recently received task; used to detect run switches.
@@ -75,7 +81,7 @@ pub struct Database {
 impl Database {
     pub fn load() -> Database {
         let content = std::fs::read_to_string("./state.db").unwrap_or_default();
-        let database : Database = serde_json::from_str(&content).unwrap_or_default();
+        let database: Database = serde_json::from_str(&content).unwrap_or_default();
         database
     }
     pub fn save(&mut self) {
@@ -92,36 +98,36 @@ impl Database {
     pub fn get_current_task(&self) -> Option<&AgentTaskInternal> {
         self.current_task.as_ref()
     }
-    pub fn update_current_task(&mut self, task : AgentTaskInternal) {
+    pub fn update_current_task(&mut self, task: AgentTaskInternal) {
         self.current_task = Some(task);
         self.needs_save = true;
     }
     pub fn set_current_task(&mut self, task: Option<AgentTask>) {
         self.current_task = task.map(|v| AgentTaskInternal {
-            scene_id : v.scene_id,
-            phase_index : v.phase_index,
-            action : v.action,
-            agent : v.agent,
-            end : None,
-            id : v.id,
-            limit : v.limit,
-            parameters : v.parameters,
-            result : None,
-            start : 0,
+            scene_id: v.scene_id,
+            phase_index: v.phase_index,
+            action: v.action,
+            agent: v.agent,
+            end: None,
+            id: v.id,
+            limit: v.limit,
+            parameters: v.parameters,
+            result: None,
+            start: 0,
             trace_id: v.trace_id,
             run_id: v.run_id,
         });
         // Critical: persist before executing so a crash doesn't re-request the same task.
         self.save();
     }
-    pub fn set_global_parameters(&mut self, params : ScenarioParameters) {
+    pub fn set_global_parameters(&mut self, params: ScenarioParameters) {
         self.parameters = params;
         self.needs_save = true;
     }
     pub fn get_global_parameters(&self) -> &ScenarioParameters {
         &self.parameters
     }
-    pub fn set_global_variables(&mut self, params : ScenarioVariables) {
+    pub fn set_global_variables(&mut self, params: ScenarioVariables) {
         self.variables = (&params).into();
         self.g_variables = params;
         self.needs_save = true;
@@ -213,10 +219,16 @@ impl Database {
         let Some(scene_execution) = self.phase_execution.as_mut() else {
             return;
         };
-        if scene_execution.installers.iter().any(|tracked| tracked.installer == installer) {
+        if scene_execution
+            .installers
+            .iter()
+            .any(|tracked| tracked.installer == installer)
+        {
             return;
         }
-        scene_execution.installers.push(TrackedInstaller { installer });
+        scene_execution
+            .installers
+            .push(TrackedInstaller { installer });
         self.needs_save = true;
     }
 
@@ -224,7 +236,11 @@ impl Database {
         let Some(scene_execution) = self.phase_execution.as_mut() else {
             return;
         };
-        if scene_execution.managed_files.iter().any(|tracked| tracked == &path) {
+        if scene_execution
+            .managed_files
+            .iter()
+            .any(|tracked| tracked == &path)
+        {
             return;
         }
         scene_execution.managed_files.push(path);
@@ -246,10 +262,14 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use moxidize_core::{action::TestActionType, parameters::TestParameters, tasks::{AgentTask, NO_PHASE_INDEX, TaskState}};
-    use moxidize_core::scenario::SceneExecutionStrategy;
-    use moxidize_core::api::agent::AgentRole;
     use super::*;
+    use moxidize_core::api::agent::AgentRole;
+    use moxidize_core::scenario::SceneExecutionStrategy;
+    use moxidize_core::{
+        action::TestActionType,
+        parameters::TestParameters,
+        tasks::{AgentTask, TaskState, NO_PHASE_INDEX},
+    };
 
     fn make_task(scene_id: u32, phase_index: u32) -> AgentTask {
         AgentTask {
@@ -293,7 +313,10 @@ mod tests {
         let scene_execution = restored.phase_execution.unwrap();
         assert_eq!(scene_execution.key.scene_id, 1);
         assert_eq!(scene_execution.installers[0].installer, "installer.msi");
-        assert_eq!(scene_execution.managed_files[0], PathBuf::from("downloaded/file.txt"));
+        assert_eq!(
+            scene_execution.managed_files[0],
+            PathBuf::from("downloaded/file.txt")
+        );
     }
 
     // ── managed_env_vars ─────────────────────────────────────────────────────
@@ -367,7 +390,11 @@ mod tests {
         db.record_installer("app.msi".into());
         db.begin_scene_for_task(&task); // same key — must not reset state
         let state = db.phase_execution.as_ref().unwrap();
-        assert_eq!(state.installers.len(), 1, "scene state must not be reset on repeated call");
+        assert_eq!(
+            state.installers.len(),
+            1,
+            "scene state must not be reset on repeated call"
+        );
     }
 
     #[test]
@@ -377,7 +404,11 @@ mod tests {
         db.record_installer("app.msi".into());
         db.begin_scene_for_task(&make_task(0, 1)); // phase changed, scene did not
         let state = db.phase_execution.as_ref().unwrap();
-        assert_eq!(state.installers.len(), 1, "tracked installer must survive a phase change within the same scene");
+        assert_eq!(
+            state.installers.len(),
+            1,
+            "tracked installer must survive a phase change within the same scene"
+        );
     }
 
     // ── record_installer / record_managed_file ────────────────────────────────

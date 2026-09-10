@@ -7,7 +7,9 @@ use std::{
 };
 
 use moxidize_core::{
-    action::watchlog::WatchLogParameters, api::agent::AppLog, err::{MoxidizeError, MoxidizeResult},
+    action::watchlog::WatchLogParameters,
+    api::agent::AppLog,
+    err::{MoxidizeError, MoxidizeResult},
     parameters::TestParameters,
 };
 
@@ -28,13 +30,17 @@ pub fn start_listening_to_file_changes(
     }
     let agent = get_system_uuid()
         .map_err(|e| MoxidizeError::Other(format!("Cannot get system UUID: {}", e)))?;
-    let file = std::fs::File::open(&parameters.file)
-        .map_err(|e| MoxidizeError::Other(format!("Cannot open log file {}: {}", parameters.file, e)))?;
+    let file = std::fs::File::open(&parameters.file).map_err(|e| {
+        MoxidizeError::Other(format!("Cannot open log file {}: {}", parameters.file, e))
+    })?;
     start_file_watcher(parameters, state, agent, file);
     Ok(())
 }
 
-pub fn stop_listening_to_file_changes(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn stop_listening_to_file_changes(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let parameters: WatchLogParameters = parameters.try_into()?;
     if let Some(stopper) = state.watch_handles.get(&parameters.file) {
         stopper.store(false, Ordering::Relaxed);
@@ -43,7 +49,12 @@ pub fn stop_listening_to_file_changes(parameters: &TestParameters, state: &mut A
     Ok(())
 }
 
-fn start_file_watcher(parameters: WatchLogParameters, state: &mut AgentState, agent: String, mut file: std::fs::File) {
+fn start_file_watcher(
+    parameters: WatchLogParameters,
+    state: &mut AgentState,
+    agent: String,
+    mut file: std::fs::File,
+) {
     let file_name = parameters.file.clone();
     let stopper = Arc::new(AtomicBool::new(true));
     let stpr = stopper.clone();
@@ -58,7 +69,11 @@ fn start_file_watcher(parameters: WatchLogParameters, state: &mut AgentState, ag
     }
     state.watch_handles.insert(file_name.clone(), stpr);
 
-    log::debug!("WatchLog: starting watcher thread for '{}' ({} active)", file_name, state.watch_handles.len());
+    log::debug!(
+        "WatchLog: starting watcher thread for '{}' ({} active)",
+        file_name,
+        state.watch_handles.len()
+    );
     std::thread::spawn(move || {
         let mut buffer = vec![0u8; 1024];
         let mut str_to_send = Vec::with_capacity(1024);
@@ -100,7 +115,7 @@ fn start_file_watcher(parameters: WatchLogParameters, state: &mut AgentState, ag
                         let _ = channel.try_send(AppLog {
                             file: parameters.file.clone(),
                             msg: String::from_utf8_lossy(&str_to_send).into(),
-                            agent : agent.clone(),
+                            agent: agent.clone(),
                             task_id,
                         });
                         str_to_send.clear();

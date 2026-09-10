@@ -17,17 +17,14 @@ pub struct WatchLogParameters {
     pub step: Duration,
 }
 
-
 impl TryFrom<&TestParameters> for WatchLogParameters {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
         let file = get_string_field(params, "watchlog_file")?;
-        let step = get_duration_field(params, "watchlog_step").unwrap_or_else(|_| Duration::from_secs(60));
+        let step =
+            get_duration_field(params, "watchlog_step").unwrap_or_else(|_| Duration::from_secs(60));
 
-        Ok(Self {
-            file,
-            step,
-        })
+        Ok(Self { file, step })
     }
 }
 

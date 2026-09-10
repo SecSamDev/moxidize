@@ -3,7 +3,9 @@ use actix_web::{
     HttpRequest, HttpResponse, Responder,
 };
 use actix_web_actors::ws;
-use moxidize_core::api::agent::{AgentCapabilities, AgentRole, ConnectAgent, VmTemplate, PROTOCOL_VERSION};
+use moxidize_core::api::agent::{
+    AgentCapabilities, AgentRole, ConnectAgent, VmTemplate, PROTOCOL_VERSION,
+};
 use moxidize_core::api::auth::{AuthError, Token, TokenMetadata, TokenType};
 
 use crate::{actors, state::ServerState};
@@ -19,10 +21,15 @@ pub fn agent_config(cfg: &mut web::ServiceConfig) {
 }
 
 async fn connect_agent(
-    req : HttpRequest, stream : web::Payload, state : Data<ServerState>
+    req: HttpRequest,
+    stream: web::Payload,
+    state: Data<ServerState>,
 ) -> impl Responder {
-    let ip = req.peer_addr().map(|v| v.ip().to_string()).unwrap_or_default();
-    
+    let ip = req
+        .peer_addr()
+        .map(|v| v.ip().to_string())
+        .unwrap_or_default();
+
     // Validate agent token
     match validate_agent_token(&req, state.as_ref()).await {
         Err(e) => {
@@ -31,9 +38,10 @@ async fn connect_agent(
         }
         Ok(_) => {}
     }
-    
+
     // Check protocol version; warn rather than reject so rolling upgrades work.
-    let agent_proto = req.headers()
+    let agent_proto = req
+        .headers()
         .get("Moxidize-Protocol-Version")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u8>().ok());
@@ -45,13 +53,21 @@ async fn connect_agent(
 
     let info = match agent_info(&req) {
         Some(v) => v,
-        None => return HttpResponse::Forbidden().finish()
+        None => return HttpResponse::Forbidden().finish(),
     };
-    log::info!("Agent {} on {} connected with ip {ip}", info.id, info.hostname);
+    log::info!(
+        "Agent {} on {} connected with ip {ip}",
+        info.id,
+        info.hostname
+    );
     let id = info.id.clone();
     state.services.register_new_agent(info);
-    ws::start(actors::agent::AgentConnection::new(id, state.as_ref().clone()), &req, stream)
-        .unwrap_or_else(|_| HttpResponse::InternalServerError().finish())
+    ws::start(
+        actors::agent::AgentConnection::new(id, state.as_ref().clone()),
+        &req,
+        stream,
+    )
+    .unwrap_or_else(|_| HttpResponse::InternalServerError().finish())
 }
 
 /// Validate the agent's authentication token
@@ -67,7 +83,9 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
     let token_str = if auth_header.starts_with("Bearer ") {
         &auth_header[7..]
     } else {
-        return Err(AuthError::InvalidFormat("Expected 'Bearer {token}'".to_string()));
+        return Err(AuthError::InvalidFormat(
+            "Expected 'Bearer {token}'".to_string(),
+        ));
     };
 
     // Validate token against store
@@ -130,20 +148,33 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
 /// (compiled into the agent binary) plus its identity headers, and receives
 /// back a brand-new unique Agent token bound to its own agent_id.
 async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
-    let auth_header = match req.headers().get("Authorization").and_then(|v| v.to_str().ok()) {
+    let auth_header = match req
+        .headers()
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+    {
         Some(v) => v,
         None => return HttpResponse::Unauthorized().finish(),
     };
     let token_str = match auth_header.strip_prefix("Bearer ") {
         Some(v) => v,
-        None => return HttpResponse::BadRequest().json(serde_json::json!({ "error": "Expected 'Bearer {token}'" })),
+        None => {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({ "error": "Expected 'Bearer {token}'" }))
+        }
     };
 
     let enrollment = match state.token_store.consume_enrollment_token(token_str).await {
         Ok(v) => v,
         Err(AuthError::TokenNotFound) => return HttpResponse::Unauthorized().finish(),
-        Err(AuthError::TokenExpired) => return HttpResponse::Gone().json(serde_json::json!({ "error": "enrollment token expired" })),
-        Err(AuthError::EnrollmentExhausted) => return HttpResponse::Gone().json(serde_json::json!({ "error": "enrollment token has no remaining uses" })),
+        Err(AuthError::TokenExpired) => {
+            return HttpResponse::Gone()
+                .json(serde_json::json!({ "error": "enrollment token expired" }))
+        }
+        Err(AuthError::EnrollmentExhausted) => {
+            return HttpResponse::Gone()
+                .json(serde_json::json!({ "error": "enrollment token has no remaining uses" }))
+        }
         Err(e) => {
             log::warn!("enroll_agent: enrollment token validation failed: {}", e);
             return HttpResponse::Forbidden().finish();
@@ -152,7 +183,10 @@ async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Respon
 
     let info = match agent_info(&req) {
         Some(v) => v,
-        None => return HttpResponse::BadRequest().json(serde_json::json!({ "error": "missing agent identity headers" })),
+        None => {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({ "error": "missing agent identity headers" }))
+        }
     };
 
     let now = std::time::SystemTime::now()
@@ -174,20 +208,22 @@ async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Respon
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
         log::error!("enroll_agent: failed to mint agent token: {}", e);
-        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to mint agent token" }));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({ "error": "failed to mint agent token" }));
     }
     state.token_store.save().await;
 
     log::info!("Agent {} self-enrolled via enrollment token", info.id);
 
     let role_str: &str = enrollment.role.into();
-    HttpResponse::Ok().json(serde_json::json!({ "agent_token": key_str, "agent_id": info.id, "role": role_str }))
+    HttpResponse::Ok()
+        .json(serde_json::json!({ "agent_token": key_str, "agent_id": info.id, "role": role_str }))
 }
 
 async fn download_file(
     request: HttpRequest,
-    filename : Path<String>,
-    state: Data<ServerState>
+    filename: Path<String>,
+    state: Data<ServerState>,
 ) -> impl Responder {
     // Validate agent token for file download
     match validate_agent_token(&request, state.as_ref()).await {
@@ -199,11 +235,14 @@ async fn download_file(
     }
 
     log::info!("Downloading file: {}", filename);
-    let file_path = std::env::current_dir().unwrap().join("workspace").join(filename.as_str());
+    let file_path = std::env::current_dir()
+        .unwrap()
+        .join("workspace")
+        .join(filename.as_str());
 
     let file = match actix_files::NamedFile::open_async(file_path).await {
         Ok(v) => v,
-        Err(_) => return HttpResponse::NotFound().finish()
+        Err(_) => return HttpResponse::NotFound().finish(),
     };
     file.into_response(&request)
 }
@@ -237,7 +276,7 @@ async fn upload_file(
     HttpResponse::Ok().finish()
 }
 
-fn agent_info(req : &HttpRequest) -> Option<ConnectAgent> {
+fn agent_info(req: &HttpRequest) -> Option<ConnectAgent> {
     let agent_id = req.headers().get("Agent-Id")?.to_str().ok()?;
     let agent_host = req.headers().get("Agent-Host")?.to_str().ok()?;
     let arch = req.headers().get("Agent-Arch")?.to_str().ok()?;
@@ -272,15 +311,22 @@ fn agent_info(req : &HttpRequest) -> Option<ConnectAgent> {
         .map(parse_vm_templates)
         .unwrap_or_default();
     Some(ConnectAgent {
-        id : agent_id.to_string(),
-        hostname : agent_host.to_string(),
-        arch : arch.into(),
-        os : os.into(),
-        os_version : os_version.to_string(),
-        ip : req.connection_info().peer_addr().unwrap_or_default().to_string(),
+        id: agent_id.to_string(),
+        hostname: agent_host.to_string(),
+        arch: arch.into(),
+        os: os.into(),
+        os_version: os_version.to_string(),
+        ip: req
+            .connection_info()
+            .peer_addr()
+            .unwrap_or_default()
+            .to_string(),
         tags,
         role,
-        capabilities: AgentCapabilities { vm_templates, ..Default::default() },
+        capabilities: AgentCapabilities {
+            vm_templates,
+            ..Default::default()
+        },
     })
 }
 

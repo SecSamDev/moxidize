@@ -10,7 +10,7 @@ pub enum Command {
     BuildInstaller(BuildParameters),
     BuildUser(BuildParameters),
     #[default]
-    Testing
+    Testing,
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -18,21 +18,30 @@ pub enum Architecture {
     #[default]
     X64,
     X86,
-    ARM64
+    ARM64,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TargetOs {
     Windows,
     Linux,
-    MacOS
+    MacOS,
 }
 
 impl Default for TargetOs {
     fn default() -> Self {
-        #[cfg(target_os = "windows")] { TargetOs::Windows }
-        #[cfg(target_os = "linux")]   { TargetOs::Linux   }
-        #[cfg(target_os = "macos")]   { TargetOs::MacOS   }
+        #[cfg(target_os = "windows")]
+        {
+            TargetOs::Windows
+        }
+        #[cfg(target_os = "linux")]
+        {
+            TargetOs::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            TargetOs::MacOS
+        }
     }
 }
 
@@ -45,18 +54,18 @@ impl std::str::FromStr for Architecture {
             "x64" => Architecture::X64,
             "x86" => Architecture::X86,
             "arm64" => Architecture::ARM64,
-            _ => return Err("Invalid Architecture param")
+            _ => return Err("Invalid Architecture param"),
         })
     }
 }
 
 impl std::fmt::Display for Architecture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(match self {
-                Architecture::ARM64 => "arm64",
-                Architecture::X64 => "x64",
-                Architecture::X86 => "x86"
-            })
+        f.write_str(match self {
+            Architecture::ARM64 => "arm64",
+            Architecture::X64 => "x64",
+            Architecture::X86 => "x86",
+        })
     }
 }
 
@@ -69,45 +78,44 @@ impl std::str::FromStr for TargetOs {
             "windows" => TargetOs::Windows,
             "linux" => TargetOs::Linux,
             "macos" => TargetOs::MacOS,
-            _ => return Err("Invalid TargetOS param")
+            _ => return Err("Invalid TargetOS param"),
         })
     }
 }
 impl std::fmt::Display for TargetOs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(match self {
-                TargetOs::Windows => "Windows",
-                TargetOs::MacOS => "MacOS",
-                TargetOs::Linux => "Linux"
-            })
+        f.write_str(match self {
+            TargetOs::Windows => "Windows",
+            TargetOs::MacOS => "MacOS",
+            TargetOs::Linux => "Linux",
+        })
     }
 }
 
 #[derive(Debug, Parser, Default, Clone)]
 pub struct BuildParameters {
     #[clap(default_value = "x64", long)]
-    pub architecture : Architecture,
+    pub architecture: Architecture,
     #[clap(long, default_value_t = TargetOs::default())]
-    pub target_os : TargetOs,
+    pub target_os: TargetOs,
     #[clap(long)]
-    pub version : Option<String>,
+    pub version: Option<String>,
     #[clap(long)]
-    pub target_dir : Option<String>,
+    pub target_dir: Option<String>,
     #[clap(default_value = "es", long)]
-    pub language : String,
+    pub language: String,
     /// No windows service
     #[clap(default_value = "false", long)]
-    pub no_service : bool,
+    pub no_service: bool,
     // ----------------- SIGN executable ------------------
     #[clap(long, default_value = "false")]
-    pub sign : bool,
+    pub sign: bool,
     #[clap(long)]
-    pub certificate_thumbprint : Option<String>,
+    pub certificate_thumbprint: Option<String>,
     #[clap(long)]
-    pub timestamp_url : Option<String>,
+    pub timestamp_url: Option<String>,
     #[clap(long)]
-    pub certificate_location : Option<String>,
+    pub certificate_location: Option<String>,
     #[clap(long)]
-    pub certificate_password : Option<String>,
-
+    pub certificate_password: Option<String>,
 }

@@ -1,7 +1,19 @@
-pub mod production;
 pub mod auth;
 pub mod credentials;
-use moxidize_core::{api::{agent::{BuildResult, BuildTask, ConnectAgent, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmStatusReport}, user_actions::QuickRunConfig, TestingReport}, err::MoxidizeResult, scenario::{ScenarioSummary, TestScenario, TestingScenarioSummary}, tasks::{AgentTask, AgentTaskResult}};
+pub mod production;
+use moxidize_core::{
+    api::{
+        agent::{
+            BuildResult, BuildTask, ConnectAgent, RoleRuntimeConfig, SoftwareVersion,
+            SoftwareVersionReport, VmStatusReport,
+        },
+        user_actions::QuickRunConfig,
+        TestingReport,
+    },
+    err::MoxidizeResult,
+    scenario::{ScenarioSummary, TestScenario, TestingScenarioSummary},
+    tasks::{AgentTask, AgentTaskResult},
+};
 
 pub trait ServerServices: Send + Sync {
     /// Gets the remote server when intercepting requests
@@ -11,43 +23,43 @@ pub trait ServerServices: Send + Sync {
     /// Priority: run's `remote_server_url` override → scenario's `remote_server` → Err.
     fn remote_server_for_agent(&self, agent_id: &str) -> MoxidizeResult<String>;
 
-    fn backup_db(&self, location : &str) -> MoxidizeResult<()>;
+    fn backup_db(&self, location: &str) -> MoxidizeResult<()>;
 
     /// Registers a new agent
-    fn register_new_agent(&self, info : ConnectAgent);
+    fn register_new_agent(&self, info: ConnectAgent);
 
     fn get_agent_role_config(&self, id: &str) -> Option<RoleRuntimeConfig>;
 
     /// Removes disconnected agent from current connected list
-    fn unregister_agent(&self, id : &str);
+    fn unregister_agent(&self, id: &str);
 
     /// Explicitly removes an agent from the persisted registry and rebalances pending work.
     fn remove_agent(&self, id: &str) -> MoxidizeResult<()>;
 
-
     /// Updates an agent task
-    fn update_agent_task(&self, task : AgentTask);
+    fn update_agent_task(&self, task: AgentTask);
 
     /// Gets the next scenario task for an agent
-    fn get_next_task_for_agent(&self, agent : &str) -> Option<AgentTask>;
+    fn get_next_task_for_agent(&self, agent: &str) -> Option<AgentTask>;
 
     /// Uploads an agent artifact
-    fn upload_artifact(&self, name : &str, location : &str);
+    fn upload_artifact(&self, name: &str, location: &str);
 
     /// Records an artifact that was uploaded and stored at the given URL path.
     fn record_artifact(&self, name: &str, url: &str);
 
     /// Uploads an agent log
-    fn agent_log(&self, agent : String, file : String, log : String);
+    fn agent_log(&self, agent: String, file: String, log: String);
 
     /// Queues a scenario for testing; returns the new run_id
-    fn execute_testing_scenario(&self, id : String) -> MoxidizeResult<String>;
+    fn execute_testing_scenario(&self, id: String) -> MoxidizeResult<String>;
 
     /// Queues a scenario for testing with a specific lab; returns the new run_id
-    fn start_scenario_with_lab(&self, id : String, lab_id: Option<String>) -> MoxidizeResult<String>;
+    fn start_scenario_with_lab(&self, id: String, lab_id: Option<String>)
+        -> MoxidizeResult<String>;
 
     /// Queues a scenario for testing with all labs; returns the run_ids
-    fn start_scenario_all_labs(&self, id : String) -> MoxidizeResult<Vec<String>>;
+    fn start_scenario_all_labs(&self, id: String) -> MoxidizeResult<Vec<String>>;
 
     /// Start a run from a quick config: resolve scenario by ID or inline YAML, apply overrides, and start
     fn quick_run(&self, config: QuickRunConfig) -> MoxidizeResult<String>;
@@ -68,14 +80,13 @@ pub trait ServerServices: Send + Sync {
     fn total_tasks_in_run(&self, run_id: &str) -> u32;
 
     /// Creates a testing scenario based on a file
-    fn create_testing_scenario(&self, id : String, scenario : &str) -> MoxidizeResult<()>;
+    fn create_testing_scenario(&self, id: String, scenario: &str) -> MoxidizeResult<()>;
 
     /// Gets a testing scenario: scenario created based on a file
-    fn get_testing_scenario(&self, id : &str) -> MoxidizeResult<TestScenario>;
-
+    fn get_testing_scenario(&self, id: &str) -> MoxidizeResult<TestScenario>;
 
     /// Gets a scenario from a file
-    fn get_scenario(&self, id : &str) -> MoxidizeResult<TestScenario>;
+    fn get_scenario(&self, id: &str) -> MoxidizeResult<TestScenario>;
 
     /// List all testing scenarios with their base scenario and sync status
     fn list_testing_scenarios(&self) -> Vec<TestingScenarioSummary>;
@@ -89,14 +100,18 @@ pub trait ServerServices: Send + Sync {
     /// with live connection status and last-seen timestamp.
     fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus>;
     /// Sets a task as executed
-    fn set_task_as_executed(&self, task : AgentTaskResult);
+    fn set_task_as_executed(&self, task: AgentTaskResult);
 
-    fn agent_from_ip(&self, ip : &str) -> MoxidizeResult<ConnectAgent>;
+    fn agent_from_ip(&self, ip: &str) -> MoxidizeResult<ConnectAgent>;
 
     fn generate_report(&self, run_id: Option<&str>) -> MoxidizeResult<TestingReport>;
 
     /// Records software versions reported by a detector agent.
-    fn report_agent_versions(&self, agent: &str, report: SoftwareVersionReport) -> MoxidizeResult<Vec<SoftwareVersion>>;
+    fn report_agent_versions(
+        &self,
+        agent: &str,
+        report: SoftwareVersionReport,
+    ) -> MoxidizeResult<Vec<SoftwareVersion>>;
 
     /// Returns the next pending build task for a builder agent (if any).
     fn next_build_task_for_agent(&self, agent_id: &str) -> Option<BuildTask>;
@@ -117,7 +132,10 @@ pub trait ServerServices: Send + Sync {
     fn update_vm_pool(&self, spawner_id: &str, report: VmStatusReport);
 
     /// Returns the next VM that needs deprovisioning, if any.
-    fn next_deprovision_for_spawner(&self, spawner_id: &str) -> Option<moxidize_core::api::agent::VmDeprovisionRequest>;
+    fn next_deprovision_for_spawner(
+        &self,
+        spawner_id: &str,
+    ) -> Option<moxidize_core::api::agent::VmDeprovisionRequest>;
 
     /// Returns true if the given agent is a VmSpawner.
     fn is_vm_spawner(&self, agent_id: &str) -> bool;

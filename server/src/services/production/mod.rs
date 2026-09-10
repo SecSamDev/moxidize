@@ -1,20 +1,37 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::{
-    repository::{memory::{ActiveRun, PendingSpawnRequest, QueuedTriggeredRun, ScenarioOrigin, TriggeredScenarioExecution}, Repository},
+    repository::{
+        memory::{
+            ActiveRun, PendingSpawnRequest, QueuedTriggeredRun, ScenarioOrigin,
+            TriggeredScenarioExecution,
+        },
+        Repository,
+    },
     utils::now_milliseconds,
 };
 
 use super::ServerServices;
 use moxidize_core::{
     action::TestActionType,
-    api::{agent::{AgentRole, BuildResult, BuildTask, ConnectAgent, Os, RoleRuntimeConfig, SoftwareVersion, SoftwareVersionReport, VmTemplate}, user_actions::QuickRunConfig, ReportData, SceneReport, SceneTaskReport, TaskAgentResult, TestingReport},
+    api::{
+        agent::{
+            AgentRole, BuildResult, BuildTask, ConnectAgent, Os, RoleRuntimeConfig,
+            SoftwareVersion, SoftwareVersionReport, VmTemplate,
+        },
+        user_actions::QuickRunConfig,
+        ReportData, SceneReport, SceneTaskReport, TaskAgentResult, TestingReport,
+    },
     err::{MoxidizeError, MoxidizeResult},
     parameters::{TestParameter, TestParameters},
-    scenario::{BuildConfig, EnvironmentSelector, LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, ScenePreparationActions, ScenarioSummary, ScenarioSyncStatus, TestScene, TestScenario, TestingScenarioSummary},
+    scenario::{
+        BuildConfig, EnvironmentSelector, LaboratoryAgentSlot, ScenarioSummary, ScenarioSyncStatus,
+        SceneExecutionStrategy, SceneMachineEnvironment, ScenePreparationActions, TestScenario,
+        TestScene, TestingScenarioSummary,
+    },
     tasks::{AgentTask, AgentTaskResult, TaskState},
 };
 
@@ -215,7 +232,9 @@ impl ProductionService {
                 .scenario
                 .tasks
                 .iter()
-                .filter(|t| !matching::is_server_action(&t.action) && !matching::has_task_result(run, t.id))
+                .filter(|t| {
+                    !matching::is_server_action(&t.action) && !matching::has_task_result(run, t.id)
+                })
                 .map(|t| t.scene_id)
                 .min()?;
             let active_phase = run
@@ -255,7 +274,10 @@ impl ProductionService {
             if task.execution_strategy == SceneExecutionStrategy::Iterate {
                 let any_predecessor_incomplete = if !run.pending_queue.is_empty() {
                     run.pending_queue
-                        .range((active_scene_id, active_phase, 0)..(active_scene_id, active_phase, task.id))
+                        .range(
+                            (active_scene_id, active_phase, 0)
+                                ..(active_scene_id, active_phase, task.id),
+                        )
                         .next()
                         .is_some()
                 } else {
@@ -279,13 +301,16 @@ impl ProductionService {
             }
             // wait_for_build: hold Download tasks until the named build has completed.
             if task.action == moxidize_core::action::TestActionType::Download {
-                if let Some(build_name) = task.parameters.get("wait_for_build")
+                if let Some(build_name) = task
+                    .parameters
+                    .get("wait_for_build")
                     .and_then(|v| String::try_from(v).ok())
                 {
                     if run.pending_build_names.contains(&build_name) {
                         log::debug!(
                             "Download task {} waiting for build '{}'",
-                            task.id, build_name
+                            task.id,
+                            build_name
                         );
                         continue;
                     }
@@ -381,20 +406,31 @@ fn render_report_markdown(data: &ReportData) -> String {
                     _ => "🕔",
                 };
                 let error = r.error.as_deref().unwrap_or("");
-                out.push_str(&format!("|{}|{}|{}|{}|{}|{}|\n",
-                    task.id, icon, task.action, r.agent, r.hostname, error));
+                out.push_str(&format!(
+                    "|{}|{}|{}|{}|{}|{}|\n",
+                    task.id, icon, task.action, r.agent, r.hostname, error
+                ));
             }
         }
         out.push_str("\n</details>\n");
         out.push_str(&format!("**Resume {}/{}**\n\n", scene.passed, scene.total));
     }
-    let status_icon = if data.passed_agents == data.total_agents { "✅" } else { "❌" };
-    out.push_str(&format!("**Resume {}/{} {}**\n",
-        data.passed_agents, data.total_agents, status_icon));
+    let status_icon = if data.passed_agents == data.total_agents {
+        "✅"
+    } else {
+        "❌"
+    };
+    out.push_str(&format!(
+        "**Resume {}/{} {}**\n",
+        data.passed_agents, data.total_agents, status_icon
+    ));
     out
 }
 
-fn build_run_summary(run_id: &str, run: &crate::repository::memory::ActiveRun) -> super::RunSummary {
+fn build_run_summary(
+    run_id: &str,
+    run: &crate::repository::memory::ActiveRun,
+) -> super::RunSummary {
     let total_tasks = run.scenario.tasks.len();
     let completed_tasks = run
         .state
@@ -606,7 +642,10 @@ impl ServerServices for ProductionService {
             if let Some(mut task) = Self::get_task_from_run(&db, run_id, &requesting_agent) {
                 task.agent = agent.to_string();
                 let rid = run_id.clone();
-                db.agent_runs.entry(agent.to_string()).or_default().insert(rid.clone());
+                db.agent_runs
+                    .entry(agent.to_string())
+                    .or_default()
+                    .insert(rid.clone());
                 // Always attach scenario_context rather than only on the "first" task for
                 // this run: reservation (above) can be recorded even if the WebSocket drops
                 // before the agent durably applies the context, and a reconnect's run-restore
@@ -692,14 +731,29 @@ impl ServerServices for ProductionService {
         // H6: Validate that every required lab slot has at least one connected agent.
         if let Some(lab) = scenario_def.get_laboratory(lab_id_str.unwrap_or("")) {
             for slot in lab.agents.iter().filter(|s| s.required) {
-                let any_match = db.agents.values().any(|agent| matching::matches_agent_slot(agent, slot));
+                let any_match = db
+                    .agents
+                    .values()
+                    .any(|agent| matching::matches_agent_slot(agent, slot));
                 if !any_match {
                     let slot_desc = format!(
                         "role={:?}{}{}{}",
                         slot.role,
-                        if let Some(os) = &slot.os { format!(" os={:?}", os) } else { String::new() },
-                        if let Some(arch) = &slot.arch { format!(" arch={:?}", arch) } else { String::new() },
-                        if !slot.tags.is_empty() { format!(" tags=[{}]", slot.tags.join(",")) } else { String::new() },
+                        if let Some(os) = &slot.os {
+                            format!(" os={:?}", os)
+                        } else {
+                            String::new()
+                        },
+                        if let Some(arch) = &slot.arch {
+                            format!(" arch={:?}", arch)
+                        } else {
+                            String::new()
+                        },
+                        if !slot.tags.is_empty() {
+                            format!(" tags=[{}]", slot.tags.join(","))
+                        } else {
+                            String::new()
+                        },
                     );
                     return Err(MoxidizeError::InvalidInput(format!(
                         "No connected agent satisfies required lab slot: {}",
@@ -710,9 +764,8 @@ impl ServerServices for ProductionService {
         }
 
         // M5: Validate required action parameters against the merged (scenario + lab) param set.
-        let merged_params = scenario_def.merge_parameters_with_lab(
-            scenario_def.get_laboratory(lab_id_str.unwrap_or(""))
-        );
+        let merged_params = scenario_def
+            .merge_parameters_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
         crate::domains::scenario::validate_scenario(&scenario_def, &merged_params)?;
 
         let run_id = format!(
@@ -721,8 +774,7 @@ impl ServerServices for ProductionService {
             lab_id.as_deref().unwrap_or("default"),
             now_milliseconds()
         );
-        let calculated =
-            matching::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
+        let calculated = matching::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
 
         let pending_build_names: Vec<String> =
             scenario_def.builds.iter().map(|b| b.name.clone()).collect();
@@ -761,8 +813,11 @@ impl ServerServices for ProductionService {
             .scenarios
             .get(&scenario)
             .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?;
-        let lab_ids: Vec<String> =
-            scenario_def.laboratories.iter().map(|l| l.id.clone()).collect();
+        let lab_ids: Vec<String> = scenario_def
+            .laboratories
+            .iter()
+            .map(|l| l.id.clone())
+            .collect();
         drop(db);
 
         let mut run_ids = Vec::new();
@@ -873,12 +928,21 @@ impl ServerServices for ProductionService {
     fn create_testing_scenario(&self, id: String, scenario: &str) -> MoxidizeResult<()> {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if db.scenarios.contains_key(&id) {
-            return Err(MoxidizeError::Other(format!("Scenario {} alredy exists", id)));
+            return Err(MoxidizeError::Other(format!(
+                "Scenario {} alredy exists",
+                id
+            )));
         }
         let mut scenario_base = self.get_scenario(scenario)?;
         let base_hash = scenario_content_hash(&scenario_base);
         scenario_base.name = id.to_string();
-        db.scenario_origins.insert(id.clone(), ScenarioOrigin { base: scenario.to_string(), base_hash });
+        db.scenario_origins.insert(
+            id.clone(),
+            ScenarioOrigin {
+                base: scenario.to_string(),
+                base_hash,
+            },
+        );
         db.scenarios.insert(id, scenario_base);
         Ok(())
     }
@@ -947,7 +1011,12 @@ impl ServerServices for ProductionService {
             }
             match db.scenario_origins.get(id) {
                 Some(origin) => origin.base.clone(),
-                None => return Err(MoxidizeError::Other(format!("Testing scenario {} has no recorded base scenario", id))),
+                None => {
+                    return Err(MoxidizeError::Other(format!(
+                        "Testing scenario {} has no recorded base scenario",
+                        id
+                    )))
+                }
             }
         };
         let mut fresh = self.get_scenario(&base)?;
@@ -955,7 +1024,8 @@ impl ServerServices for ProductionService {
         fresh.name = id.to_string();
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.scenarios.insert(id.to_string(), fresh);
-        db.scenario_origins.insert(id.to_string(), ScenarioOrigin { base, base_hash });
+        db.scenario_origins
+            .insert(id.to_string(), ScenarioOrigin { base, base_hash });
         db.save();
         Ok(())
     }
@@ -1014,12 +1084,15 @@ impl ServerServices for ProductionService {
                     .map(|t| t.critical)
                     .unwrap_or(false);
                 if is_critical {
-                    let error_msg = task_error_msg.unwrap_or_else(|| "critical task failed".to_string());
+                    let error_msg =
+                        task_error_msg.unwrap_or_else(|| "critical task failed".to_string());
                     let pending_ids: Vec<u32> = db
                         .runs
                         .get(run_id)
                         .map(|run| {
-                            run.scenario.tasks.iter()
+                            run.scenario
+                                .tasks
+                                .iter()
                                 .filter(|t| {
                                     !matching::is_server_action(&t.action)
                                         && !matching::has_task_result(run, t.id)
@@ -1030,11 +1103,21 @@ impl ServerServices for ProductionService {
                         .unwrap_or_default();
                     log::warn!(
                         "Run {}: critical task {} failed — aborting {} remaining task(s): {}",
-                        run_id, task_id, pending_ids.len(), error_msg
+                        run_id,
+                        task_id,
+                        pending_ids.len(),
+                        error_msg
                     );
-                    let abort_msg = format!("Aborted: critical task {} failed: {}", task_id, error_msg);
+                    let abort_msg =
+                        format!("Aborted: critical task {} failed: {}", task_id, error_msg);
                     for pending_id in pending_ids {
-                        lifecycle::mark_task_failed(&mut db, run_id, pending_id, "server", abort_msg.clone());
+                        lifecycle::mark_task_failed(
+                            &mut db,
+                            run_id,
+                            pending_id,
+                            "server",
+                            abort_msg.clone(),
+                        );
                     }
                     if let Some(run) = db.runs.get_mut(run_id) {
                         let _ = run.transition_state(crate::repository::memory::RunState::Failed);
@@ -1142,7 +1225,9 @@ impl ServerServices for ProductionService {
                 }
             }
         }
-        Err(MoxidizeError::NotFound("remote_server not configured for this agent's run".to_string()))
+        Err(MoxidizeError::NotFound(
+            "remote_server not configured for this agent's run".to_string(),
+        ))
     }
 
     fn agent_from_ip(&self, ip: &str) -> MoxidizeResult<ConnectAgent> {
@@ -1177,7 +1262,9 @@ impl ServerServices for ProductionService {
         let mut scene_map: BTreeMap<u32, SceneReport> = BTreeMap::new();
         for task in &scenario.tasks {
             let scene_entry = scene_map.entry(task.scene_id).or_insert_with(|| {
-                let name = scenario.scenes.get(&task.scene_id)
+                let name = scenario
+                    .scenes
+                    .get(&task.scene_id)
                     .cloned()
                     .unwrap_or_else(|| "Unknown scene".to_string());
                 SceneReport {
@@ -1201,7 +1288,9 @@ impl ServerServices for ProductionService {
             };
 
             for (agent, agent_state) in state.iter() {
-                let hostname = db.agents.get(agent.as_str())
+                let hostname = db
+                    .agents
+                    .get(agent.as_str())
                     .map(|v| v.hostname.clone())
                     .unwrap_or_default();
                 let agent_result = match agent_state.results.get(&task.id) {
@@ -1210,7 +1299,11 @@ impl ServerServices for ProductionService {
                             Ok(_) => ("pass".to_string(), None),
                             Err(e) => ("fail".to_string(), Some(e.to_string())),
                         };
-                        let duration = if r.start > 0 && r.end > 0 { Some(r.end - r.start) } else { None };
+                        let duration = if r.start > 0 && r.end > 0 {
+                            Some(r.end - r.start)
+                        } else {
+                            None
+                        };
                         TaskAgentResult {
                             agent: agent.clone(),
                             hostname,
@@ -1300,7 +1393,11 @@ impl ServerServices for ProductionService {
             .iter()
             .map(|(id, registered)| {
                 let connected = db.agents.contains_key(id);
-                let agent = db.agents.get(id).cloned().unwrap_or_else(|| registered.clone());
+                let agent = db
+                    .agents
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| registered.clone());
                 moxidize_core::api::agent::AgentStatus {
                     agent,
                     connected,
@@ -1316,12 +1413,17 @@ impl ServerServices for ProductionService {
         report: SoftwareVersionReport,
     ) -> MoxidizeResult<Vec<SoftwareVersion>> {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        let last_seen_id = db.last_version_report.get(agent).copied().unwrap_or_default();
+        let last_seen_id = db
+            .last_version_report
+            .get(agent)
+            .copied()
+            .unwrap_or_default();
         if report.report_id <= last_seen_id {
             return Ok(Vec::new());
         }
 
-        db.last_version_report.insert(agent.to_string(), report.report_id);
+        db.last_version_report
+            .insert(agent.to_string(), report.report_id);
         let entries = db.software_versions.entry(agent.to_string()).or_default();
         let mut accepted = Vec::new();
         for mut version in report.versions.into_iter().take(MAX_VERSIONS_PER_REPORT) {
@@ -1422,15 +1524,15 @@ impl ServerServices for ProductionService {
             .scenarios()
             .write()
             .unwrap_or_else(|p| p.into_inner()) = loaded;
-        log::info!("Hot-reloaded {} scenarios from {}", count, location.display());
+        log::info!(
+            "Hot-reloaded {} scenarios from {}",
+            count,
+            location.display()
+        );
         Ok(count)
     }
 
-    fn update_vm_pool(
-        &self,
-        spawner_id: &str,
-        report: moxidize_core::api::agent::VmStatusReport,
-    ) {
+    fn update_vm_pool(&self, spawner_id: &str, report: moxidize_core::api::agent::VmStatusReport) {
         let used = report.active_vms.len() as u32;
         let max_capacity = report.max_capacity;
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
@@ -1475,11 +1577,18 @@ impl ServerServices for ProductionService {
         let mut tasks = Vec::with_capacity(run.scenario.tasks.len());
         for task in &run.scenario.tasks {
             let action_str: &str = (&task.action).into();
-            let scene_name = run.scenario.scenes.get(&task.scene_id).cloned().unwrap_or_default();
+            let scene_name = run
+                .scenario
+                .scenes
+                .get(&task.scene_id)
+                .cloned()
+                .unwrap_or_default();
             let mut results = Vec::new();
             for (agent_id, agent_state) in &run.state {
                 if let Some(result) = agent_state.results.get(&task.id) {
-                    let hostname = db.agents.get(agent_id.as_str())
+                    let hostname = db
+                        .agents
+                        .get(agent_id.as_str())
                         .map(|a| a.hostname.clone())
                         .unwrap_or_default();
                     let (status, error) = match &result.result {
@@ -1496,8 +1605,16 @@ impl ServerServices for ProductionService {
                         hostname,
                         status,
                         error,
-                        start_ms: if result.start > 0 { Some(result.start) } else { None },
-                        end_ms: if result.end > 0 { Some(result.end) } else { None },
+                        start_ms: if result.start > 0 {
+                            Some(result.start)
+                        } else {
+                            None
+                        },
+                        end_ms: if result.end > 0 {
+                            Some(result.end)
+                        } else {
+                            None
+                        },
                         duration_ms: duration,
                     });
                 }
@@ -1541,7 +1658,10 @@ impl ServerServices for ProductionService {
 
     fn list_run_summaries(&self) -> Vec<super::RunSummary> {
         let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        db.runs.iter().map(|(run_id, run)| build_run_summary(run_id, run)).collect()
+        db.runs
+            .iter()
+            .map(|(run_id, run)| build_run_summary(run_id, run))
+            .collect()
     }
 
     fn agent_has_reserved_task(&self, agent_id: &str) -> bool {
@@ -1566,7 +1686,11 @@ impl ServerServices for ProductionService {
     }
 
     fn db_snapshot(&self) -> crate::repository::memory::Database {
-        self.repo.db().lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.repo
+            .db()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -1659,7 +1783,9 @@ mod tst {
                 );
             }
             let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios))
+            ProductionService::new(crate::repository::memory::MemoryRepository::new(
+                &db, &scenarios,
+            ))
         })
     }
 
@@ -1938,21 +2064,17 @@ scenes: []
         let service = mk_service(vec![mk_task(3, true)]);
         {
             let mut db = service.repo.db().lock().unwrap();
-            db.runs
-                .get_mut(TEST_RUN_ID)
-                .unwrap()
-                .pending_spawns
-                .insert(
-                    3,
-                    crate::repository::memory::PendingSpawnRequest {
-                        task_id: 3,
-                        spawn_task_id: 1_000_000_003,
-                        spawner_id: "spawner-1".into(),
-                        template_id: "win-template".into(),
-                        required_os: Some(Os::Windows),
-                        created_at: 0,
-                    },
-                );
+            db.runs.get_mut(TEST_RUN_ID).unwrap().pending_spawns.insert(
+                3,
+                crate::repository::memory::PendingSpawnRequest {
+                    task_id: 3,
+                    spawn_task_id: 1_000_000_003,
+                    spawner_id: "spawner-1".into(),
+                    template_id: "win-template".into(),
+                    required_os: Some(Os::Windows),
+                    created_at: 0,
+                },
+            );
         }
 
         service.register_new_agent(ConnectAgent {
@@ -1981,21 +2103,17 @@ scenes: []
         let service = mk_service(vec![mk_task(4, true)]);
         {
             let mut db = service.repo.db().lock().unwrap();
-            db.runs
-                .get_mut(TEST_RUN_ID)
-                .unwrap()
-                .pending_spawns
-                .insert(
-                    4,
-                    crate::repository::memory::PendingSpawnRequest {
-                        task_id: 4,
-                        spawn_task_id: 1_000_000_004,
-                        spawner_id: "spawner-1".into(),
-                        template_id: "win-template".into(),
-                        required_os: Some(Os::Windows),
-                        created_at: 0,
-                    },
-                );
+            db.runs.get_mut(TEST_RUN_ID).unwrap().pending_spawns.insert(
+                4,
+                crate::repository::memory::PendingSpawnRequest {
+                    task_id: 4,
+                    spawn_task_id: 1_000_000_004,
+                    spawner_id: "spawner-1".into(),
+                    template_id: "win-template".into(),
+                    required_os: Some(Os::Windows),
+                    created_at: 0,
+                },
+            );
         }
         service.register_new_agent(ConnectAgent {
             id: "spawner-1".into(),
@@ -2070,8 +2188,11 @@ scenes: []
 
     #[test]
     fn should_assign_tasks_in_queue_order_for_single_agent() {
-        let service =
-            mk_service(vec![mk_task(10, false), mk_task(11, false), mk_task(12, false)]);
+        let service = mk_service(vec![
+            mk_task(10, false),
+            mk_task(11, false),
+            mk_task(12, false),
+        ]);
         service.register_new_agent(ConnectAgent {
             id: "tester-queue".into(),
             hostname: "tester-queue".into(),
@@ -2307,8 +2428,9 @@ scenes: []
             db_guard.scenarios.insert(scenario.name.clone(), scenario);
         }
         let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service =
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios));
+        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
+            &db, &scenarios,
+        ));
 
         let inserted = service
             .report_agent_versions(
@@ -2373,8 +2495,9 @@ scenes:
             db_guard.scenarios.insert(scenario.name.clone(), scenario);
         }
         let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service =
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios));
+        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
+            &db, &scenarios,
+        ));
 
         service.register_new_agent(ConnectAgent {
             id: "tester-1".into(),
@@ -2445,8 +2568,9 @@ scenes: []
             db_guard.scenarios.insert(scenario.name.clone(), scenario);
         }
         let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service =
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios));
+        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
+            &db, &scenarios,
+        ));
 
         let first = service
             .report_agent_versions(
@@ -2498,7 +2622,8 @@ scenes: []
     #[test]
     fn quick_run_rejects_too_many_parameter_overrides() {
         let service = mk_service(Vec::new());
-        let overrides: std::collections::BTreeMap<String, String> = (0..=super::MAX_OVERRIDE_ENTRIES)
+        let overrides: std::collections::BTreeMap<String, String> = (0
+            ..=super::MAX_OVERRIDE_ENTRIES)
             .map(|i| (format!("key{i}"), "v".into()))
             .collect();
         let result = service.quick_run(moxidize_core::api::user_actions::QuickRunConfig {
@@ -2540,8 +2665,9 @@ scenes: []
         assert!(scenarios.is_poisoned());
 
         let db = Arc::new(Mutex::new(Database::default()));
-        let service =
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(&db, &scenarios));
+        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
+            &db, &scenarios,
+        ));
 
         let result = service.get_scenario(known_name);
         assert_eq!(result.unwrap().name, known_name);

@@ -4,8 +4,8 @@ use moxidize_core::api::user_actions::{UserAction, UserActionResponse};
 use reqwest::blocking::Client;
 use reqwest::Certificate;
 use rustls::{ClientConfig, RootCertStore};
-use tungstenite::{stream::MaybeTlsStream, WebSocket};
 use serde::Deserialize;
+use tungstenite::{stream::MaybeTlsStream, WebSocket};
 
 const SERVER_ADDRESS: &str = env!("SERVER_ADDRESS");
 const SERVER_PORT: &str = env!("SERVER_PORT");
@@ -50,7 +50,10 @@ pub fn connect_client(read_timeout: Duration) -> Result<WsClient, String> {
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
         .header("Authorization", format!("Bearer {}", token))
         .body(())
         .map_err(|e| format!("failed to build websocket request: {e}"))?;
@@ -112,7 +115,11 @@ pub enum ApiKeyError {
     Other(String),
 }
 
-pub fn create_api_key(session_token: &str, label: &str, role: &str) -> Result<CreateApiKeyResponse, ApiKeyError> {
+pub fn create_api_key(
+    session_token: &str,
+    label: &str,
+    role: &str,
+) -> Result<CreateApiKeyResponse, ApiKeyError> {
     let cert = Certificate::from_pem(SERVER_CERTIFICATE)
         .map_err(|e| ApiKeyError::Other(format!("invalid CA certificate: {e}")))?;
 
@@ -151,7 +158,11 @@ pub struct CreateAgentTokenResponse {
     pub role: String,
 }
 
-pub fn create_agent_token(session_token: &str, agent_id: &str, role: &str) -> Result<CreateAgentTokenResponse, ApiKeyError> {
+pub fn create_agent_token(
+    session_token: &str,
+    agent_id: &str,
+    role: &str,
+) -> Result<CreateAgentTokenResponse, ApiKeyError> {
     let cert = Certificate::from_pem(SERVER_CERTIFICATE)
         .map_err(|e| ApiKeyError::Other(format!("invalid CA certificate: {e}")))?;
 
@@ -162,7 +173,10 @@ pub fn create_agent_token(session_token: &str, agent_id: &str, role: &str) -> Re
         .build()
         .map_err(|e| ApiKeyError::Other(format!("failed to build client: {e}")))?;
 
-    let route = format!("https://{}:{}/_user/agenttoken", SERVER_ADDRESS, SERVER_PORT);
+    let route = format!(
+        "https://{}:{}/_user/agenttoken",
+        SERVER_ADDRESS, SERVER_PORT
+    );
     let response = client
         .post(route)
         .header("Authorization", format!("Bearer {session_token}"))
@@ -207,7 +221,10 @@ pub fn create_enrollment_token(
         .build()
         .map_err(|e| ApiKeyError::Other(format!("failed to build client: {e}")))?;
 
-    let route = format!("https://{}:{}/_user/enrolltoken", SERVER_ADDRESS, SERVER_PORT);
+    let route = format!(
+        "https://{}:{}/_user/enrolltoken",
+        SERVER_ADDRESS, SERVER_PORT
+    );
     let response = client
         .post(route)
         .header("Authorization", format!("Bearer {session_token}"))
@@ -228,7 +245,9 @@ pub fn create_enrollment_token(
         .map_err(|e| ApiKeyError::Other(format!("failed to parse response: {e}")))
 }
 
-pub fn process_message(client: &mut WsClient) -> Result<UserActionResponse, Box<tungstenite::Error>> {
+pub fn process_message(
+    client: &mut WsClient,
+) -> Result<UserActionResponse, Box<tungstenite::Error>> {
     let msg = match client.read() {
         Ok(v) => v,
         Err(e) => match e {

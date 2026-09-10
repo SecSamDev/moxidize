@@ -1,18 +1,20 @@
 use std::time::Duration;
 
-use moxidize_core::{action::service::ServiceCommand, parameters::TestParameters, err::{MoxidizeResult, MoxidizeError}};
+use moxidize_core::{
+    action::service::ServiceCommand,
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::TestParameters,
+};
 use windows_erg::service;
 
 pub fn stop_service(parameters: &TestParameters) -> MoxidizeResult<()> {
     let parameters: ServiceCommand = parameters.try_into()?;
-    service::stop(&parameters.name)
-        .map_err(|e| MoxidizeError::Other(e.to_string()))
+    service::stop(&parameters.name).map_err(|e| MoxidizeError::Other(e.to_string()))
 }
 
 pub fn start_service(parameters: &TestParameters) -> MoxidizeResult<()> {
     let parameters: ServiceCommand = parameters.try_into()?;
-    service::start(&parameters.name)
-        .map_err(|e| MoxidizeError::Other(e.to_string()))
+    service::start(&parameters.name).map_err(|e| MoxidizeError::Other(e.to_string()))
 }
 
 pub fn service_is_running(parameters: &TestParameters) -> MoxidizeResult<()> {
@@ -43,10 +45,14 @@ pub fn restart_service(parameters: &TestParameters) -> MoxidizeResult<()> {
 
     service::stop(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
 
-    super::poll_until_or_timeout(Duration::from_secs(10), "Service restart: stop timeout", || {
-        let status = service::query(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
-        Ok(status.state == ServiceState::Stopped)
-    })?;
+    super::poll_until_or_timeout(
+        Duration::from_secs(10),
+        "Service restart: stop timeout",
+        || {
+            let status = service::query(&name).map_err(|e| MoxidizeError::Other(e.to_string()))?;
+            Ok(status.state == ServiceState::Stopped)
+        },
+    )?;
 
     service::start(&name).map_err(|e| MoxidizeError::Other(e.to_string()))
 }

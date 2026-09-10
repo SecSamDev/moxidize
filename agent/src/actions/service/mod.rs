@@ -16,7 +16,9 @@ pub(super) fn poll_until_or_timeout(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if std::time::Instant::now() >= deadline {
-            return Err(moxidize_core::err::MoxidizeError::Timeout(error_msg.to_string()));
+            return Err(moxidize_core::err::MoxidizeError::Timeout(
+                error_msg.to_string(),
+            ));
         }
         match check() {
             Ok(true) => return Ok(()),

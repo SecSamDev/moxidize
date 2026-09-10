@@ -10,30 +10,48 @@ use crate::common::{CancellationToken, StateEffect};
 
 use super::shared;
 
-pub fn execute_install(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
+pub fn execute_install(
+    parameters: &TestParameters,
+    effects_tx: &SyncSender<StateEffect>,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, false)?;
     if status != 0 {
-        return Err(MoxidizeError::Other(format!("Installer exited with status {}", status)));
+        return Err(MoxidizeError::Other(format!(
+            "Installer exited with status {}",
+            status
+        )));
     }
     let _ = effects_tx.send(StateEffect::RecordInstaller(parameters.installer.clone()));
     log::info!("Installed {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_uninstall(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
+pub fn execute_uninstall(
+    parameters: &TestParameters,
+    effects_tx: &SyncSender<StateEffect>,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
     let parameters: InstallParameters = parameters.try_into()?;
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, true)?;
     if status != 0 {
-        return Err(MoxidizeError::Other(format!("Uninstaller exited with status {}", status)));
+        return Err(MoxidizeError::Other(format!(
+            "Uninstaller exited with status {}",
+            status
+        )));
     }
     log::info!("Uninstalled {}", parameters.installer);
     Ok(())
 }
 
-pub fn execute_install_with_error(parameters: &TestParameters, effects_tx: &SyncSender<StateEffect>, token: &CancellationToken) -> MoxidizeResult<()> {
+pub fn execute_install_with_error(
+    parameters: &TestParameters,
+    effects_tx: &SyncSender<StateEffect>,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
     let parameters: InstallWithErrorParameters = parameters.try_into()?;
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
     let status = run_installer(&file_location, &parameters.parameters, false)?;
@@ -98,7 +116,10 @@ fn run_installer(
             }
         }
         "sh" | "run" => {
-            let _ = std::process::Command::new("chmod").arg("+x").arg(path).status();
+            let _ = std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(path)
+                .status();
             let mut cmd = std::process::Command::new(path);
             if uninstall {
                 cmd.arg("--uninstall");
@@ -115,12 +136,18 @@ fn run_installer(
                     .map_err(|e| MoxidizeError::Other(format!("AppImage remove failed: {}", e)))?;
                 return Ok(0);
             }
-            let _ = std::process::Command::new("chmod").arg("+x").arg(path).status();
+            let _ = std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(path)
+                .status();
             std::process::Command::new(path).status()
         }
         _ => {
             // Generic: make executable and run directly to avoid shell injection
-            let _ = std::process::Command::new("chmod").arg("+x").arg(path).status();
+            let _ = std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(path)
+                .status();
             let mut cmd = std::process::Command::new(path);
             for (k, v) in parameters {
                 cmd.arg(format!("{}={}", k, v));
@@ -134,7 +161,10 @@ fn run_installer(
 }
 
 fn package_name_from_deb(path: &Path) -> String {
-    if let Ok(out) = std::process::Command::new("dpkg").args(["--info", &path.to_string_lossy()]).output() {
+    if let Ok(out) = std::process::Command::new("dpkg")
+        .args(["--info", &path.to_string_lossy()])
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if let Some(rest) = line.trim().strip_prefix("Package:") {
@@ -154,7 +184,10 @@ fn package_name_from_deb(path: &Path) -> String {
 }
 
 fn package_name_from_rpm(path: &Path) -> String {
-    if let Ok(out) = std::process::Command::new("rpm").args(["-qip", &path.to_string_lossy()]).output() {
+    if let Ok(out) = std::process::Command::new("rpm")
+        .args(["-qip", &path.to_string_lossy()])
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let trimmed = line.trim();
@@ -179,4 +212,3 @@ fn package_name_from_rpm(path: &Path) -> String {
         })
         .unwrap_or_else(|| "unknown".to_string())
 }
-

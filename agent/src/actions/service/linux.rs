@@ -29,7 +29,10 @@ pub fn service_is_running(parameters: &TestParameters) -> MoxidizeResult<()> {
             .map_err(|e| MoxidizeError::Other(e.to_string()))?;
         match String::from_utf8_lossy(&output.stdout).trim() {
             "active" => Ok(true),
-            "failed" => Err(MoxidizeError::Other(format!("Service {} entered failed state", name))),
+            "failed" => Err(MoxidizeError::Other(format!(
+                "Service {} entered failed state",
+                name
+            ))),
             _ => Ok(false),
         }
     })
@@ -48,7 +51,10 @@ pub fn get_service_process_id(name: &str) -> MoxidizeResult<u32> {
         .map_err(|_| MoxidizeError::Other(format!("Cannot parse MainPID for service {}", name)))?;
 
     if pid == 0 {
-        return Err(MoxidizeError::Other(format!("Service {} has no running process", name)));
+        return Err(MoxidizeError::Other(format!(
+            "Service {} has no running process",
+            name
+        )));
     }
 
     Ok(pid)

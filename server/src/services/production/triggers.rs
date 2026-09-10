@@ -1,9 +1,6 @@
 use std::collections::BTreeSet;
 
-use moxidize_core::{
-    api::agent::SoftwareVersion,
-    scenario::EnvironmentSelector,
-};
+use moxidize_core::{api::agent::SoftwareVersion, scenario::EnvironmentSelector};
 
 use crate::{
     repository::memory::{Database, QueuedTriggeredRun, TriggeredScenarioExecution},

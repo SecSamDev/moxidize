@@ -1,11 +1,31 @@
-use std::{net::{SocketAddr, TcpStream, ToSocketAddrs}, str::FromStr, sync::{mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender}, Arc}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    str::FromStr,
+    sync::{
+        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use moxidize_core::{action::TestActionType, api::agent::{AgentCapabilities, AgentRequest, AgentResponse, ConnectAgent, VmTemplate}, err::MoxidizeError, tasks::AgentTaskResult};
 use crate::actions::build as build_actions;
+use moxidize_core::{
+    action::TestActionType,
+    api::agent::{AgentCapabilities, AgentRequest, AgentResponse, ConnectAgent, VmTemplate},
+    err::MoxidizeError,
+    tasks::AgentTaskResult,
+};
 use rustls::{ClientConfig, RootCertStore};
 use tungstenite::{handshake::client::generate_key, stream::MaybeTlsStream, Message, WebSocket};
 
-use crate::{actions::{execute_action, ActionResult, installation::cleanup_tracked_installer}, api::ca_cert_pem, common::{now_milliseconds, AgentTaskInternal, StopCommand}, logging::init_logging, state::{AgentState, SERVER_ADDRESS, SERVER_PORT}, sys_info::{get_hostname, get_os_version, get_system_uuid}};
+use crate::{
+    actions::{execute_action, installation::cleanup_tracked_installer, ActionResult},
+    api::ca_cert_pem,
+    common::{now_milliseconds, AgentTaskInternal, StopCommand},
+    logging::init_logging,
+    state::{AgentState, SERVER_ADDRESS, SERVER_PORT},
+    sys_info::{get_hostname, get_os_version, get_system_uuid},
+};
 
 type WsClient = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -14,7 +34,10 @@ type WsClient = WebSocket<MaybeTlsStream<TcpStream>>;
 /// the connection was silently dropped and forcing a reconnect.
 const CONNECTION_STALE_TIMEOUT: Duration = Duration::from_secs(90);
 
-pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal : Receiver<StopCommand>) {
+pub fn wait_for_service_signal(
+    signal_sender: SyncSender<StopCommand>,
+    signal: Receiver<StopCommand>,
+) {
     let receiver = init_logging();
     let mut state = AgentState::new(signal_sender);
     if let Some(v) = receiver {
@@ -24,14 +47,14 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
     //on_start_service(&mut state);
     'out: loop {
         if check_shutdown_signal(&signal, &mut state) {
-            break 'out
+            break 'out;
         }
         let mut client = match create_ws_client(&state) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("Cannot connect to WS client: {}; retrying in 5s", e);
                 std::thread::sleep(Duration::from_secs_f32(5.0));
-                continue
+                continue;
             }
         };
         // Reset any background threads left over from a previous connection session.
@@ -41,12 +64,12 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
             // Notify of started agent
             notified_start = match on_start_service(&mut state, &mut client) {
                 Some(v) => v,
-                None => true
+                None => true,
             };
         }
         loop {
             if check_shutdown_signal(&signal, &mut state) {
-                break 'out
+                break 'out;
             }
             if let Err(e) = agent_loop(&mut state, &mut client) {
                 log::warn!("{}", e);
@@ -58,16 +81,19 @@ pub fn wait_for_service_signal(signal_sender : SyncSender<StopCommand>, signal :
     log::info!("Stopping MoxidizeAgent");
 }
 
-fn agent_loop(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
+fn agent_loop(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
     if state.connection_is_stale(CONNECTION_STALE_TIMEOUT) {
         return Err(tungstenite::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("No data received from server within {:?}; forcing reconnect", CONNECTION_STALE_TIMEOUT),
+            format!(
+                "No data received from server within {:?}; forcing reconnect",
+                CONNECTION_STALE_TIMEOUT
+            ),
         )));
     }
-    send_logs(state,client)?;
+    send_logs(state, client)?;
     read_messages(state, client)?;
-    do_work(state,client)?;
+    do_work(state, client)?;
     // Drain any state effects (e.g. managed files, installer names) produced by
     // background action threads during this loop iteration.
     state.drain_state_effects();
@@ -76,16 +102,18 @@ fn agent_loop(state : &mut AgentState, client : &mut WsClient) -> Result<(), tun
     Ok(())
 }
 
-fn check_shutdown_signal(signal : &Receiver<StopCommand>, state : &mut AgentState) -> bool {
+fn check_shutdown_signal(signal: &Receiver<StopCommand>, state: &mut AgentState) -> bool {
     match signal.recv_timeout(Duration::from_secs_f32(0.2)) {
         Ok(_) => {
             // Both Stop and Shutdown mean the agent is going away — release
             // WatchLog/metrics threads either way, not just on Shutdown.
             state.reset_background_threads();
-            return true
-        },
-        Err(e) => if let RecvTimeoutError::Disconnected = e {
-            return true
+            return true;
+        }
+        Err(e) => {
+            if let RecvTimeoutError::Disconnected = e {
+                return true;
+            }
         }
     };
     false
@@ -105,20 +133,24 @@ fn serialize_vm_templates(vm_templates: &[VmTemplate]) -> String {
 fn build_agent_registration(state: &AgentState) -> ConnectAgent {
     let registration = state.db.get_registration();
     let role_config = state.db.get_role_config();
-    let role = registration.role.clone().unwrap_or_else(|| role_config.role.clone());
+    let role = registration
+        .role
+        .clone()
+        .unwrap_or_else(|| role_config.role.clone());
     let build_commands = if role_config.build_commands.is_empty() {
         build_actions::build_commands_from_env()
     } else {
         role_config.build_commands.clone()
     };
-    let (max_concurrent_vms, available_capacity) = if role == moxidize_core::api::agent::AgentRole::VmSpawner {
-        match crate::hypervisor::detect_hypervisor() {
-            Ok(hv) => (hv.max_capacity(), hv.available_capacity()),
-            Err(_) => (0, 0),
-        }
-    } else {
-        (0, 0)
-    };
+    let (max_concurrent_vms, available_capacity) =
+        if role == moxidize_core::api::agent::AgentRole::VmSpawner {
+            match crate::hypervisor::detect_hypervisor() {
+                Ok(hv) => (hv.max_capacity(), hv.available_capacity()),
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
 
     let capabilities = AgentCapabilities {
         vm_templates: role_config
@@ -169,22 +201,30 @@ fn resolve_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<Socket
     let addr_for_thread = addr.to_string();
     let (tx, rx) = sync_channel::<std::io::Result<Vec<SocketAddr>>>(1);
     std::thread::spawn(move || {
-        let resolved = addr_for_thread.to_socket_addrs().map(|it| it.collect::<Vec<_>>());
+        let resolved = addr_for_thread
+            .to_socket_addrs()
+            .map(|it| it.collect::<Vec<_>>());
         let _ = tx.send(resolved);
     });
     let resolved = rx.recv_timeout(timeout).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("DNS resolution for '{}' timed out after {:?}", addr, timeout),
+            format!(
+                "DNS resolution for '{}' timed out after {:?}",
+                addr, timeout
+            ),
         )
     })?;
     let addrs = resolved?;
     addrs.into_iter().next().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, format!("No addresses resolved for '{}'", addr))
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("No addresses resolved for '{}'", addr),
+        )
     })
 }
 
-fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
+fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error> {
     // Load authentication token, self-enrolling via a compiled-in bootstrap
     // token (see `crate::auth::load_enrollment_token`) if no per-agent token
     // has been saved yet.
@@ -215,7 +255,10 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Authorization", format!("Bearer {}", token))
-        .header("Moxidize-Protocol-Version", moxidize_core::api::agent::PROTOCOL_VERSION.to_string())
+        .header(
+            "Moxidize-Protocol-Version",
+            moxidize_core::api::agent::PROTOCOL_VERSION.to_string(),
+        )
         .header("Agent-Id", registration.id.clone())
         .header("Agent-Host", registration.hostname.clone())
         .header("Agent-Arch", Into::<&str>::into(registration.arch.clone()))
@@ -234,30 +277,57 @@ fn create_ws_client(state: &AgentState) -> Result<WsClient, tungstenite::Error>{
     }
     let request = tungstenite::handshake::client::Request::from(req_builder.body(())?);
     let mut root_store = RootCertStore::empty();
-    let io_err = |msg: String| tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
+    let io_err = |msg: String| {
+        tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    };
     let (cert_item, _) = rustls_pemfile::read_one_from_slice(ca_cert_pem())
         .map_err(|e| io_err(format!("Failed to parse CA certificate PEM: {e:?}")))?
-        .ok_or_else(|| io_err("CA certificate PEM is empty — check MOXIDIZE_CA_CERT or ~/.moxidize/ca.crt".to_string()))?;
+        .ok_or_else(|| {
+            io_err(
+                "CA certificate PEM is empty — check MOXIDIZE_CA_CERT or ~/.moxidize/ca.crt"
+                    .to_string(),
+            )
+        })?;
     let cert = match cert_item {
         rustls_pemfile::Item::X509Certificate(v) => v,
-        _ => return Err(io_err("CA certificate is not an X.509 certificate".to_string())),
+        _ => {
+            return Err(io_err(
+                "CA certificate is not an X.509 certificate".to_string(),
+            ))
+        }
     };
-    root_store.add(cert).map_err(|e| io_err(format!("Cannot add CA certificate to root store: {e}")))?;
-    let config = Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth());
+    root_store
+        .add(cert)
+        .map_err(|e| io_err(format!("Cannot add CA certificate to root store: {e}")))?;
+    let config = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
     let sock = connect_with_timeout(SERVER_ADDRESS, SERVER_PORT, Duration::from_secs(10))
         .map_err(tungstenite::Error::Io)?;
 
-    let (client, _response) = tungstenite::client_tls_with_config(request, sock, None, Some(tungstenite::Connector::Rustls(config)))
-        .map_err(|e| match e {
-            tungstenite::HandshakeError::Failure(e) => e,
-            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(
-                std::io::Error::new(std::io::ErrorKind::WouldBlock, "TLS handshake interrupted"),
-            ),
-        })?;
+    let (client, _response) = tungstenite::client_tls_with_config(
+        request,
+        sock,
+        None,
+        Some(tungstenite::Connector::Rustls(config)),
+    )
+    .map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(e) => e,
+        tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "TLS handshake interrupted",
+        )),
+    })?;
     if let MaybeTlsStream::Rustls(stream) = client.get_ref() {
         //let _ = stream.set_nonblocking(true);
-        let _ = stream.sock.set_read_timeout(Some(Duration::from_secs_f32(0.2)));
-        let _ = stream.sock.set_write_timeout(Some(Duration::from_secs_f32(5.0)));
+        let _ = stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs_f32(0.2)));
+        let _ = stream
+            .sock
+            .set_write_timeout(Some(Duration::from_secs_f32(5.0)));
     }
     log::info!("Agent connected to: {}", route);
     Ok(client)
@@ -294,15 +364,21 @@ fn enroll_agent(state: &AgentState, enroll_token: &str) -> Result<String, Moxidi
         .map_err(|e| MoxidizeError::Other(format!("Cannot parse enrollment response: {}", e)))?;
 
     crate::auth::save_agent_token(&parsed.agent_token)?;
-    log::info!("Agent self-enrolled as {}; per-agent token saved", registration.id);
+    log::info!(
+        "Agent self-enrolled as {}; per-agent token saved",
+        registration.id
+    );
     Ok(parsed.agent_token)
 }
 
-fn on_start_service(state : &mut AgentState, client : &mut WsClient) -> Option<bool> {
+fn on_start_service(state: &mut AgentState, client: &mut WsClient) -> Option<bool> {
     let task = state.db.get_current_task()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     if TestActionType::RestartHost != task.action {
-        return None
+        return None;
     }
     let mut task: AgentTaskResult = task.to_owned().into();
     task.end = now;
@@ -311,16 +387,16 @@ fn on_start_service(state : &mut AgentState, client : &mut WsClient) -> Option<b
     if let Err(err) = client.send(agent_request_to_message(&AgentRequest::CompleteTask(task))) {
         log::error!("Cannot notify of completed task: {:?}", err);
         Some(false)
-    }else{
+    } else {
         Some(true)
     }
 }
 
-fn send_logs(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
+fn send_logs(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
     loop {
         let log = match state.try_recv_app_log() {
             Some(v) => v,
-            None => break
+            None => break,
         };
         client.send(agent_request_to_message(&AgentRequest::AppLog(log)))?;
     }
@@ -334,29 +410,27 @@ fn send_logs(state : &mut AgentState, client : &mut WsClient) -> Result<(), tung
     Ok(())
 }
 
-fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
+fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
     loop {
         let a = match client.read() {
             Ok(v) => v,
             Err(e) => match e {
-                tungstenite::Error::Io(io) => {
-                    match io.kind() {
-                        std::io::ErrorKind::TimedOut => return Ok(()),
-                        std::io::ErrorKind::WouldBlock => return Ok(()),
-                        _ => return Err(tungstenite::Error::Io(io))
-                    }
+                tungstenite::Error::Io(io) => match io.kind() {
+                    std::io::ErrorKind::TimedOut => return Ok(()),
+                    std::io::ErrorKind::WouldBlock => return Ok(()),
+                    _ => return Err(tungstenite::Error::Io(io)),
                 },
-                _ => return Err(e)
-            }
+                _ => return Err(e),
+            },
         };
         // Any frame at all — including a Ping we don't otherwise act on — proves
         // the connection is still alive.
         state.mark_connection_alive();
         let res = match message_to_agent_response(a) {
             Some(v) => v,
-            None => return Ok(())
+            None => return Ok(()),
         };
-        
+
         match res {
             AgentResponse::NextTask(task) => {
                 // When switching to a different run, clear env vars set by the previous run
@@ -380,37 +454,42 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
                 }
                 cleanup_for_scene_transition(state, Some(&task));
                 state.begin_scene_for_task(&task);
-                log::info!("[trace:{}] Next action ({}): {:?}", task.trace_id, task.id, task.action);
+                log::info!(
+                    "[trace:{}] Next action ({}): {:?}",
+                    task.trace_id,
+                    task.id,
+                    task.action
+                );
                 state.db.set_current_task(Some(task));
-            },
+            }
             AgentResponse::CleanTask => {
                 // Abort any background action thread spawned by C1 before clearing task state,
                 // so its result is not mistakenly consumed as belonging to the next task.
                 state.clear_pending_action();
                 cleanup_for_scene_transition(state, None);
                 state.db.set_current_task(None);
-            },
+            }
             AgentResponse::Parameters(v) => {
                 state.db.set_global_parameters(v);
-            },
+            }
             AgentResponse::CustomActions(v) => {
                 state.db.set_commands(v);
             }
             AgentResponse::Stop => {
                 log::info!("Request to stop agent");
                 state.signal_shutdown(StopCommand::Stop);
-            },
+            }
             AgentResponse::Variables(v) => {
                 state.db.set_global_variables(v);
-            },
+            }
             AgentResponse::RoleConfig(v) => {
                 state.db.set_role_config(v);
-            },
+            }
             AgentResponse::BuildTask(task) => {
                 log::info!("Received build task: {}", task.name);
                 let result = build_actions::execute_build(&task, state);
                 client.send(agent_request_to_message(&AgentRequest::BuildResult(result)))?;
-            },
+            }
             AgentResponse::VmDeprovision(req) => {
                 log::info!("Server requested deprovision of VM: {}", req.vm_id);
                 if let Ok(hv) = crate::hypervisor::detect_hypervisor() {
@@ -420,38 +499,43 @@ fn read_messages(state : &mut AgentState, client : &mut WsClient) -> Result<(), 
                 }
                 // Report updated status after deprovision
                 send_vm_status(state, client)?;
-            },
+            }
             AgentResponse::Wait => {
                 log::info!("No task to execute. Waiting...");
                 send_logs(state, client)?;
                 // VmSpawner agents periodically report their VM pool status
-                if state.db.get_role_config().role == moxidize_core::api::agent::AgentRole::VmSpawner {
+                if state.db.get_role_config().role
+                    == moxidize_core::api::agent::AgentRole::VmSpawner
+                {
                     let _ = send_vm_status(state, client);
                 }
                 // Short sleep — server pushes tasks immediately when available.
                 std::thread::sleep(Duration::from_secs(3));
-                break
-            },
+                break;
+            }
         }
     }
-    
 
     Ok(())
 }
 
-fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungstenite::Error> {
+fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
     let mut task = match state.db.get_current_task() {
         None => {
-            let _ = client.send(agent_request_to_message(&AgentRequest::NextTask(state.state_hash())));
-            return Ok(())
-        },
+            let _ = client.send(agent_request_to_message(&AgentRequest::NextTask(
+                state.state_hash(),
+            )));
+            return Ok(());
+        }
         Some(v) => v.clone(),
     };
     if task.start == 0 {
         task.start = now_milliseconds();
         // M6: Update the shared atomic so WatchLog watcher threads attribute new log
         // lines to the current task, not the task that started the watcher.
-        state.current_task_id.store(task.id, std::sync::atomic::Ordering::Relaxed);
+        state
+            .current_task_id
+            .store(task.id, std::sync::atomic::Ordering::Relaxed);
         log::info!("Task to execute ({}) {:?}", task.id, task.action);
     }
     // execute_action returns Pending for long-running actions (Wait, Install, Download, Execute…).
@@ -461,10 +545,16 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
     }));
     match action_result {
         Err(_panic) => {
-            log::error!("Panic in execute_action for task {} — marking as failed", task.id);
+            log::error!(
+                "Panic in execute_action for task {} — marking as failed",
+                task.id
+            );
             state.clear_pending_action();
             task.end = Some(now_milliseconds());
-            task.result = Some(Err(MoxidizeError::Other(format!("Panic in execute_action for task {}", task.id))));
+            task.result = Some(Err(MoxidizeError::Other(format!(
+                "Panic in execute_action for task {}",
+                task.id
+            ))));
         }
         Ok(ActionResult::Pending) => {
             // Action still running or Wait not elapsed yet.
@@ -472,7 +562,10 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
                 log::warn!("Max timeout reached for pending task: {}", task.id);
                 state.clear_pending_action();
                 task.end = Some(now_milliseconds());
-                task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {}: Timeout reached", task.id))));
+                task.result = Some(Err(MoxidizeError::Other(format!(
+                    "Error executing task {}: Timeout reached",
+                    task.id
+                ))));
             } else {
                 state.db.update_current_task(task);
                 return Ok(());
@@ -495,18 +588,32 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
             let too_many_tries = tries >= MAX_TRIES;
             if permanent || task_reached_max_duration(&task) || too_many_tries {
                 if permanent {
-                    log::warn!("Task {} failed permanently after {tries} try(ies): {:?}", task.id, err);
+                    log::warn!(
+                        "Task {} failed permanently after {tries} try(ies): {:?}",
+                        task.id,
+                        err
+                    );
                 } else if too_many_tries {
-                    log::warn!("Task {} exceeded max {MAX_TRIES} retries: {:?}", task.id, err);
+                    log::warn!(
+                        "Task {} exceeded max {MAX_TRIES} retries: {:?}",
+                        task.id,
+                        err
+                    );
                 } else {
                     log::info!("Error executing task {} ({tries}): {:?}", task.id, err);
                 }
                 task.end = Some(now_milliseconds());
-                task.result = Some(Err(MoxidizeError::Other(format!("Error executing task {} ({tries}): {:?}", task.id, err))));
+                task.result = Some(Err(MoxidizeError::Other(format!(
+                    "Error executing task {} ({tries}): {:?}",
+                    task.id, err
+                ))));
             } else {
                 log::debug!(
                     "Task {} ({:?}) transient error, retry {}/{MAX_TRIES}: {:?}",
-                    task.id, task.action, tries, err
+                    task.id,
+                    task.action,
+                    tries,
+                    err
                 );
                 state.db.update_current_task(task);
                 return Ok(());
@@ -514,10 +621,17 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
         }
     };
     if task.result.is_some() {
-        let msg = format!("[trace:{}] Sent completed task ({}) {:?}", task.trace_id, task.id, task.action);
-        client.send(agent_request_to_message(&AgentRequest::CompleteTask(task.into())))?;
+        let msg = format!(
+            "[trace:{}] Sent completed task ({}) {:?}",
+            task.trace_id, task.id, task.action
+        );
+        client.send(agent_request_to_message(&AgentRequest::CompleteTask(
+            task.into(),
+        )))?;
         state.db.clean_current_task();
-        state.current_task_id.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        state
+            .current_task_id
+            .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         log::info!("{}", msg);
     } else {
         state.db.update_current_task(task);
@@ -525,7 +639,7 @@ fn do_work(state : &mut AgentState, client : &mut WsClient) -> Result<(), tungst
     Ok(())
 }
 
-fn task_reached_max_duration(task : &AgentTaskInternal) -> bool {
+fn task_reached_max_duration(task: &AgentTaskInternal) -> bool {
     (task.start + task.limit) - now_milliseconds() < 0
 }
 
@@ -535,7 +649,10 @@ fn task_reached_max_duration(task : &AgentTaskInternal) -> bool {
 // Install -> ServiceIsRunning -> Uninstall) and is only torn down once the
 // scene itself ends. Idle/Wait does NOT trigger cleanup because the current
 // scene may still be active.
-fn cleanup_for_scene_transition(state: &mut AgentState, next_task: Option<&moxidize_core::tasks::AgentTask>) {
+fn cleanup_for_scene_transition(
+    state: &mut AgentState,
+    next_task: Option<&moxidize_core::tasks::AgentTask>,
+) {
     let should_cleanup = match next_task {
         Some(task) => state.should_cleanup_before_task(task),
         None => state.has_active_scene_execution(),
@@ -546,12 +663,22 @@ fn cleanup_for_scene_transition(state: &mut AgentState, next_task: Option<&moxid
     let Some(scene_execution) = state.take_scene_execution() else {
         return;
     };
-    log::info!("Cleaning tracked state for scene {}", scene_execution.key.scene_id);
+    log::info!(
+        "Cleaning tracked state for scene {}",
+        scene_execution.key.scene_id
+    );
     for tracked in scene_execution.installers {
-        log::info!("Uninstalling '{}' as part of scene cleanup", tracked.installer);
+        log::info!(
+            "Uninstalling '{}' as part of scene cleanup",
+            tracked.installer
+        );
         match cleanup_tracked_installer(&tracked.installer) {
             Ok(()) => log::info!("Uninstalled '{}' (scene cleanup)", tracked.installer),
-            Err(err) => log::warn!("Best-effort uninstall failed for {}: {}", tracked.installer, err),
+            Err(err) => log::warn!(
+                "Best-effort uninstall failed for {}: {}",
+                tracked.installer,
+                err
+            ),
         }
     }
     for managed_file in scene_execution.managed_files {
@@ -559,12 +686,16 @@ fn cleanup_for_scene_transition(state: &mut AgentState, next_task: Option<&moxid
             continue;
         }
         if let Err(err) = std::fs::remove_file(&managed_file) {
-            log::warn!("Best-effort file cleanup failed for {}: {}", managed_file.display(), err);
+            log::warn!(
+                "Best-effort file cleanup failed for {}: {}",
+                managed_file.display(),
+                err
+            );
         }
     }
 }
 
-fn agent_request_to_message(action : &AgentRequest) -> tungstenite::Message {
+fn agent_request_to_message(action: &AgentRequest) -> tungstenite::Message {
     match serde_json::to_vec(action) {
         Ok(bytes) => tungstenite::Message::Binary(bytes),
         Err(e) => {
@@ -578,7 +709,8 @@ fn send_vm_status(state: &AgentState, client: &mut WsClient) -> Result<(), tungs
     use moxidize_core::api::agent::{ActiveVm, VmStatusReport};
     let (active_vms, max_capacity) = match crate::hypervisor::detect_hypervisor() {
         Ok(hv) => {
-            let vms: Vec<ActiveVm> = hv.list_vms()
+            let vms: Vec<ActiveVm> = hv
+                .list_vms()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|info| ActiveVm::from(info))
@@ -588,18 +720,25 @@ fn send_vm_status(state: &AgentState, client: &mut WsClient) -> Result<(), tungs
         }
         Err(_) => (vec![], 0),
     };
-    let report = VmStatusReport { active_vms, max_capacity };
+    let report = VmStatusReport {
+        active_vms,
+        max_capacity,
+    };
     client.send(agent_request_to_message(&AgentRequest::VmStatus(report)))
 }
 
 fn message_to_agent_response(message: Message) -> Option<AgentResponse> {
     match message {
-        tungstenite::Message::Text(v) => serde_json::from_str(&v).map_err(|e| {
-            log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
-        }).ok(),
-        tungstenite::Message::Binary(v) => serde_json::from_slice(&v).map_err(|e| {
-            log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
-        }).ok(),
+        tungstenite::Message::Text(v) => serde_json::from_str(&v)
+            .map_err(|e| {
+                log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
+            })
+            .ok(),
+        tungstenite::Message::Binary(v) => serde_json::from_slice(&v)
+            .map_err(|e| {
+                log::warn!("Failed to parse server message ({} bytes): {e}", v.len());
+            })
+            .ok(),
         _ => None,
     }
 }
@@ -618,7 +757,10 @@ mod tests {
         let result = connect_with_timeout("192.0.2.1", "9", timeout);
         let elapsed = start.elapsed();
 
-        assert!(result.is_err(), "connect to a non-routable address should fail, not succeed");
+        assert!(
+            result.is_err(),
+            "connect to a non-routable address should fail, not succeed"
+        );
         assert!(
             elapsed < timeout + Duration::from_secs(2),
             "connect_with_timeout blocked for {:?}, expected to return within ~{:?}",

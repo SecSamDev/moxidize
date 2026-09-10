@@ -1,9 +1,8 @@
 use std::fmt::Display;
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 use crate::api::auth::AuthError;
-
 
 pub type MoxidizeResult<T> = Result<T, MoxidizeError>;
 
@@ -35,10 +34,11 @@ impl MoxidizeError {
 
     /// True if the error is permanent (retrying will not help).
     pub fn is_permanent(&self) -> bool {
-        matches!(self,
+        matches!(
+            self,
             MoxidizeError::NotFound(_)
-            | MoxidizeError::InvalidInput(_)
-            | MoxidizeError::Unauthorized(_)
+                | MoxidizeError::InvalidInput(_)
+                | MoxidizeError::Unauthorized(_)
         )
     }
 }
@@ -126,12 +126,20 @@ mod tests {
 impl From<AuthError> for MoxidizeError {
     fn from(e: AuthError) -> Self {
         match e {
-            AuthError::PermissionDenied { reason } => MoxidizeError::Unauthorized(format!("Permission denied: {reason}")),
+            AuthError::PermissionDenied { reason } => {
+                MoxidizeError::Unauthorized(format!("Permission denied: {reason}"))
+            }
             AuthError::TokenNotFound => MoxidizeError::Unauthorized("Token not found".to_string()),
             AuthError::TokenExpired => MoxidizeError::Unauthorized("Token expired".to_string()),
-            AuthError::InvalidFormat(s) => MoxidizeError::Unauthorized(format!("Invalid token format: {s}")),
-            AuthError::AuthenticationFailed(s) => MoxidizeError::Unauthorized(format!("Authentication failed: {s}")),
-            AuthError::EnrollmentExhausted => MoxidizeError::Unauthorized("Enrollment token has no remaining uses".to_string()),
+            AuthError::InvalidFormat(s) => {
+                MoxidizeError::Unauthorized(format!("Invalid token format: {s}"))
+            }
+            AuthError::AuthenticationFailed(s) => {
+                MoxidizeError::Unauthorized(format!("Authentication failed: {s}"))
+            }
+            AuthError::EnrollmentExhausted => {
+                MoxidizeError::Unauthorized("Enrollment token has no remaining uses".to_string())
+            }
             AuthError::Internal(s) => MoxidizeError::Other(format!("Internal auth error: {s}")),
         }
     }

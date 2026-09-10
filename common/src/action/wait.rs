@@ -14,7 +14,6 @@ pub struct WaitParameters {
     pub duration: Duration,
 }
 
-
 impl TryFrom<&TestParameters> for WaitParameters {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {

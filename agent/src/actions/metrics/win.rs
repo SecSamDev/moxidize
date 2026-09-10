@@ -18,10 +18,15 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-use crate::{actions::service::get_service_process_id, common::MetricCalculator, state::AgentState};
-use super::{MetricsReader, SampleResult, run_metrics_loop};
+use super::{run_metrics_loop, MetricsReader, SampleResult};
+use crate::{
+    actions::service::get_service_process_id, common::MetricCalculator, state::AgentState,
+};
 
-pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn start_metric_for_service(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let parameters: StartMetricsForService = parameters.try_into()?;
     let stopper = Arc::new(AtomicBool::new(true));
     let service_name = parameters.service_name.clone();
@@ -40,19 +45,33 @@ pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentSt
     if let Some((old, _)) = state.service_metrics.get(&service_name) {
         old.store(false, Ordering::Relaxed);
     }
-    state.service_metrics.insert(service_name.clone(), (stopper.clone(), calc.clone()));
+    state
+        .service_metrics
+        .insert(service_name.clone(), (stopper.clone(), calc.clone()));
 
-    log::debug!("Metrics: starting sampling thread for service '{}' ({} active)", service_name, state.service_metrics.len());
-    run_metrics_loop(stopper, calc, parameters.sampling_frequency, WindowsServiceReader {
+    log::debug!(
+        "Metrics: starting sampling thread for service '{}' ({} active)",
         service_name,
-        last_wall: unsafe { GetSystemTimeAsFileTime() },
-        last_kernel: FILETIME::default(),
-        last_user: FILETIME::default(),
-    });
+        state.service_metrics.len()
+    );
+    run_metrics_loop(
+        stopper,
+        calc,
+        parameters.sampling_frequency,
+        WindowsServiceReader {
+            service_name,
+            last_wall: unsafe { GetSystemTimeAsFileTime() },
+            last_kernel: FILETIME::default(),
+            last_user: FILETIME::default(),
+        },
+    );
     Ok(())
 }
 
-pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn start_metric_for_process(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let params: StartMetricsForProcess = parameters.try_into()?;
     let pid = params.pid;
     let stopper = Arc::new(AtomicBool::new(true));
@@ -71,15 +90,26 @@ pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentSt
     if let Some((old, _)) = state.process_metrics.get(&pid) {
         old.store(false, Ordering::Relaxed);
     }
-    state.process_metrics.insert(pid, (stopper.clone(), calc.clone()));
+    state
+        .process_metrics
+        .insert(pid, (stopper.clone(), calc.clone()));
 
-    log::debug!("Metrics: starting sampling thread for PID {} ({} active)", pid, state.process_metrics.len());
-    run_metrics_loop(stopper, calc, params.sampling_frequency, WindowsProcessReader {
+    log::debug!(
+        "Metrics: starting sampling thread for PID {} ({} active)",
         pid,
-        last_wall: unsafe { GetSystemTimeAsFileTime() },
-        last_kernel: FILETIME::default(),
-        last_user: FILETIME::default(),
-    });
+        state.process_metrics.len()
+    );
+    run_metrics_loop(
+        stopper,
+        calc,
+        params.sampling_frequency,
+        WindowsProcessReader {
+            pid,
+            last_wall: unsafe { GetSystemTimeAsFileTime() },
+            last_kernel: FILETIME::default(),
+            last_user: FILETIME::default(),
+        },
+    );
     Ok(())
 }
 
@@ -188,7 +218,9 @@ fn get_cpu_and_memory_usage(
         0.0
     };
 
-    unsafe { let _ = CloseHandle(process); }
+    unsafe {
+        let _ = CloseHandle(process);
+    }
 
     (ram_used, cpu, wall_time, kernel_time, user_time)
 }

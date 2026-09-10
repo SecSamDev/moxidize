@@ -41,14 +41,29 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
         }
         NetworkMode::Firewall => {
             let rule_name = format!("name={}", firewall_rule_name(&params.interface));
-            let iface_arg = params.interface.as_deref().map(|i| format!("interface={}", i));
+            let iface_arg = params
+                .interface
+                .as_deref()
+                .map(|i| format!("interface={}", i));
             let mut out_args = vec![
-                "advfirewall", "firewall", "add", "rule",
-                rule_name.as_str(), "dir=out", "action=block", "profile=any",
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                rule_name.as_str(),
+                "dir=out",
+                "action=block",
+                "profile=any",
             ];
             let mut in_args = vec![
-                "advfirewall", "firewall", "add", "rule",
-                rule_name.as_str(), "dir=in", "action=block", "profile=any",
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                rule_name.as_str(),
+                "dir=in",
+                "action=block",
+                "profile=any",
             ];
             if let Some(ref arg) = iface_arg {
                 out_args.push(arg.as_str());
@@ -71,7 +86,13 @@ fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
         NetworkMode::Firewall => {
             // Delete all rules for this interface's block name regardless of direction.
             let rule_name = format!("name={}", firewall_rule_name(&params.interface));
-            run_netsh(&["advfirewall", "firewall", "delete", "rule", rule_name.as_str()])?;
+            run_netsh(&[
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                rule_name.as_str(),
+            ])?;
         }
     }
     Ok(())

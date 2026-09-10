@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{parameters::TestParameters, err::MoxidizeError};
+use crate::{err::MoxidizeError, parameters::TestParameters};
 
 use super::{get_string_field, get_timeout_field, names::*};
 
@@ -11,18 +11,14 @@ use super::{get_string_field, get_timeout_field, names::*};
 pub struct ServiceCommand {
     /// Name of the service
     pub name: String,
-    pub timeout : Duration
+    pub timeout: Duration,
 }
-
 
 impl TryFrom<&TestParameters> for ServiceCommand {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
         let name = get_string_field(params, APP_SERVICE_NAME)?;
         let timeout = get_timeout_field(params).unwrap_or_else(|_| Duration::from_secs(30));
-        Ok(ServiceCommand {
-            name,
-            timeout
-        })
+        Ok(ServiceCommand { name, timeout })
     }
 }

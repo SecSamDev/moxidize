@@ -2,22 +2,25 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{
     de::{self, Visitor},
+    ser::{SerializeMap, SerializeSeq},
     Deserialize, Deserializer, Serialize,
-    ser::{SerializeSeq, SerializeMap}
 };
 
-use crate::{common::{deserialize_null_default, string_to_duration}, variables::TestVariables};
+use crate::{
+    common::{deserialize_null_default, string_to_duration},
+    variables::TestVariables,
+};
 
-pub const REMOTE_SERVER : &str = "remote_server";
+pub const REMOTE_SERVER: &str = "remote_server";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Hash)]
 pub struct ScenarioParameters {
     #[serde(flatten)]
-    pub global : TestParameters,
-    #[serde(default, deserialize_with="deserialize_null_default")]
-    pub windows : TestParameters,
-    #[serde(default, deserialize_with="deserialize_null_default")]
-    pub linux : TestParameters
+    pub global: TestParameters,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub windows: TestParameters,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub linux: TestParameters,
 }
 
 impl ScenarioParameters {
@@ -40,7 +43,6 @@ impl ScenarioParameters {
 #[serde(transparent)]
 pub struct TestParameters(pub BTreeMap<String, TestParameter>);
 
-
 impl TestParameters {
     pub fn new() -> Self {
         Self::default()
@@ -57,13 +59,17 @@ impl TestParameters {
     pub fn contains_key(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }
-    pub fn replace_with_vars(&mut self, vars : &TestVariables) {
+    pub fn replace_with_vars(&mut self, vars: &TestVariables) {
         for (_, v) in self.0.iter_mut() {
             v.replace_with_vars(vars);
         }
     }
 
-    pub fn replace_with_vars_and_lab(&mut self, vars: &TestVariables, lab_files: &BTreeMap<String, String>) {
+    pub fn replace_with_vars_and_lab(
+        &mut self,
+        vars: &TestVariables,
+        lab_files: &BTreeMap<String, String>,
+    ) {
         for (_, v) in self.0.iter_mut() {
             v.replace_with_vars_and_lab(vars, lab_files);
         }
@@ -76,11 +82,11 @@ impl From<&ScenarioParameters> for TestParameters {
         for (k, v) in &value.global.0 {
             params.insert(k, v.clone());
         }
-        #[cfg(target_os="windows")]
+        #[cfg(target_os = "windows")]
         for (k, v) in &value.windows.0 {
             params.insert(k, v.clone());
         }
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         for (k, v) in &value.linux.0 {
             params.insert(k, v.clone());
         }
@@ -413,14 +419,14 @@ impl Serialize for TestParameter {
                     map.serialize_entry(k, v)?;
                 }
                 map.end()
-            },
+            }
             TestParameter::Vec(v) => {
                 let mut seq = serializer.serialize_seq(Some(v.len()))?;
                 for element in v {
                     seq.serialize_element(element)?;
                 }
                 seq.end()
-            },
+            }
             TestParameter::Null => serializer.serialize_none(),
         }
     }
@@ -433,37 +439,41 @@ impl From<String> for TestParameter {
 }
 
 impl TestParameter {
-    pub fn replace_with_vars(&mut self, vars : &TestVariables) {
+    pub fn replace_with_vars(&mut self, vars: &TestVariables) {
         match self {
             TestParameter::Text(v) => interpolate_text(v, vars),
             TestParameter::Obj(obj) => {
                 for (_, p) in obj {
                     p.replace_with_vars(vars);
                 }
-            },
+            }
             TestParameter::Vec(v) => {
                 for p in v {
                     p.replace_with_vars(vars);
                 }
-            },
-            _ => return
+            }
+            _ => return,
         }
     }
 
-    pub fn replace_with_vars_and_lab(&mut self, vars: &TestVariables, lab_files: &BTreeMap<String, String>) {
+    pub fn replace_with_vars_and_lab(
+        &mut self,
+        vars: &TestVariables,
+        lab_files: &BTreeMap<String, String>,
+    ) {
         match self {
             TestParameter::Text(v) => interpolate_text_with_lab(v, vars, lab_files),
             TestParameter::Obj(obj) => {
                 for (_, p) in obj {
                     p.replace_with_vars_and_lab(vars, lab_files);
                 }
-            },
+            }
             TestParameter::Vec(v) => {
                 for p in v {
                     p.replace_with_vars_and_lab(vars, lab_files);
                 }
-            },
-            _ => return
+            }
+            _ => return,
         }
     }
 }
@@ -486,9 +496,15 @@ pub fn interpolate_text(template: &mut String, vars: &TestVariables) {
         match vars.0.get(owned_var.as_str()) {
             Some(value) => {
                 let txt: String = match value.try_into() {
-                    Ok(v) => { let s: &str = v; s.to_string() },
+                    Ok(v) => {
+                        let s: &str = v;
+                        s.to_string()
+                    }
                     Err(_) => {
-                        log::warn!("Cannot interpolate '${{{}}}': variable is not a string type", owned_var);
+                        log::warn!(
+                            "Cannot interpolate '${{{}}}': variable is not a string type",
+                            owned_var
+                        );
                         search_from = abs_end;
                         continue;
                     }
@@ -525,22 +541,39 @@ pub fn interpolate_text_with_lab(
         let txt_owned: String = if let Some(key) = owned_var.strip_prefix("lab:") {
             match lab_files.get(key) {
                 Some(v) => v.clone(),
-                None => { search_from = abs_end; continue; }
+                None => {
+                    search_from = abs_end;
+                    continue;
+                }
             }
         } else {
             match vars.0.get(owned_var.as_str()) {
                 Some(value) => match value.try_into() {
-                    Ok(v) => { let s: &str = v; s.to_string() },
+                    Ok(v) => {
+                        let s: &str = v;
+                        s.to_string()
+                    }
                     Err(_) => {
-                        log::warn!("Cannot interpolate '${{{}}}': variable is not a string type", owned_var);
+                        log::warn!(
+                            "Cannot interpolate '${{{}}}': variable is not a string type",
+                            owned_var
+                        );
                         search_from = abs_end;
                         continue;
                     }
                 },
-                None => { search_from = abs_end; continue; }
+                None => {
+                    search_from = abs_end;
+                    continue;
+                }
             }
         };
-        *template = format!("{}{}{}", &template[..abs_start], txt_owned, &template[abs_end..]);
+        *template = format!(
+            "{}{}{}",
+            &template[..abs_start],
+            txt_owned,
+            &template[abs_end..]
+        );
         search_from = abs_start + txt_owned.len();
     }
 }
@@ -550,7 +583,9 @@ fn get_next_variable_position(template: &str) -> Option<(usize, usize, &str)> {
     let end_position = match template[position + 2..].find('}') {
         Some(rel) => rel + position + 2,
         None => {
-            log::warn!("Variable interpolation: unclosed '${{' in template (no matching '}}' found)");
+            log::warn!(
+                "Variable interpolation: unclosed '${{' in template (no matching '}}' found)"
+            );
             return None;
         }
     };
@@ -585,19 +620,25 @@ fn should_interpolate_plain_var_via_lab_function() {
 #[cfg(target_os = "windows")]
 fn should_interpolate_parameters() {
     let file_content = std::fs::read_to_string("./src/basic_scenario.yaml").unwrap();
-    let basic_scene : crate::scenario::TestScenario = serde_yaml::from_str(&file_content).unwrap();
-    let mut parameters : TestParameters = (&basic_scene.actions.get(0).unwrap().parameters).into();
-    let variables: TestVariables  = (&basic_scene.variables).into();
+    let basic_scene: crate::scenario::TestScenario = serde_yaml::from_str(&file_content).unwrap();
+    let mut parameters: TestParameters = (&basic_scene.actions.get(0).unwrap().parameters).into();
+    let variables: TestVariables = (&basic_scene.variables).into();
     parameters.replace_with_vars(&variables);
-    let command : &str = parameters.get("command").unwrap().try_into().unwrap();
-    assert_eq!("C:\\Program Files\\program\\uninstaller.exe --force", command);
+    let command: &str = parameters.get("command").unwrap().try_into().unwrap();
+    assert_eq!(
+        "C:\\Program Files\\program\\uninstaller.exe --force",
+        command
+    );
 }
 
 #[test]
 fn should_interpolate_global_parameters() {
     let mut params = TestParameters::new();
     params.insert("path", TestParameter::Text("${base_dir}/bin".to_string()));
-    params.insert("label", TestParameter::Text("prefix-${name}-suffix".to_string()));
+    params.insert(
+        "label",
+        TestParameter::Text("prefix-${name}-suffix".to_string()),
+    );
     let mut vars = TestVariables::new();
     vars.insert("base_dir", TestParameter::Text("/opt/app".to_string()));
     vars.insert("name", TestParameter::Text("myapp".to_string()));
@@ -611,7 +652,10 @@ fn should_interpolate_global_parameters() {
 #[test]
 fn should_skip_unknown_variables_and_continue() {
     let mut params = TestParameters::new();
-    params.insert("msg", TestParameter::Text("${unknown} and ${known}".to_string()));
+    params.insert(
+        "msg",
+        TestParameter::Text("${unknown} and ${known}".to_string()),
+    );
     let mut vars = TestVariables::new();
     vars.insert("known", TestParameter::Text("world".to_string()));
     params.replace_with_vars(&vars);
@@ -646,17 +690,28 @@ fn duration_from_bool_parameter_fails() {
 #[test]
 fn scenario_parameters_merge_overrides_and_retains_base() {
     let mut base = ScenarioParameters::default();
-    base.global.insert("shared", TestParameter::Text("base".into()));
-    base.global.insert("only_base", TestParameter::Text("kept".into()));
+    base.global
+        .insert("shared", TestParameter::Text("base".into()));
+    base.global
+        .insert("only_base", TestParameter::Text("kept".into()));
 
     let mut overrides = ScenarioParameters::default();
-    overrides.global.insert("shared", TestParameter::Text("override".into()));
-    overrides.global.insert("only_override", TestParameter::Text("new".into()));
+    overrides
+        .global
+        .insert("shared", TestParameter::Text("override".into()));
+    overrides
+        .global
+        .insert("only_override", TestParameter::Text("new".into()));
 
     let merged = base.merge_with(&overrides);
     let shared: &str = merged.global.get("shared").unwrap().try_into().unwrap();
     let only_base: &str = merged.global.get("only_base").unwrap().try_into().unwrap();
-    let only_override: &str = merged.global.get("only_override").unwrap().try_into().unwrap();
+    let only_override: &str = merged
+        .global
+        .get("only_override")
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert_eq!(shared, "override");
     assert_eq!(only_base, "kept");
     assert_eq!(only_override, "new");

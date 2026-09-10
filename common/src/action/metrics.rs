@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{parameters::TestParameters, err::MoxidizeError};
+use crate::{err::MoxidizeError, parameters::TestParameters};
 
 use super::{get_duration_field, get_f32_field, get_string_field, get_u64_field, names::*};
 
@@ -15,11 +15,13 @@ pub struct StartMetricsForProcess {
 impl TryFrom<&TestParameters> for StartMetricsForProcess {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
-        let pid = get_u64_field(params, "pid")
-            .map(|v| v as u32)?;
+        let pid = get_u64_field(params, "pid").map(|v| v as u32)?;
         let sampling_frequency = get_duration_field(params, "metric_sample_freq")
             .unwrap_or_else(|_| Duration::from_secs(1));
-        Ok(Self { pid, sampling_frequency })
+        Ok(Self {
+            pid,
+            sampling_frequency,
+        })
     }
 }
 impl TryFrom<TestParameters> for StartMetricsForProcess {
@@ -31,12 +33,11 @@ impl TryFrom<TestParameters> for StartMetricsForProcess {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StartMetricsForService {
-    /// Name of the service 
+    /// Name of the service
     pub service_name: String,
     /// Frecuency to take samples
-    pub sampling_frequency : Duration
+    pub sampling_frequency: Duration,
 }
-
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StopMetricsForService {
@@ -62,10 +63,23 @@ impl TryFrom<&TestParameters> for StopMetricsForService {
         let service_name = get_string_field(params, APP_SERVICE_NAME)?;
         let max_average_ram = get_u64_field(params, "metric_max_avg_ram")?;
         let max_average_cpu = get_f32_field(params, "metric_max_avg_cpu")?;
-        let max_p95_cpu = params.get("metric_max_p95_cpu").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
-        let max_p95_ram = params.get("metric_max_p95_ram").and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-        let spike_threshold = params.get("metric_spike_threshold").and_then(|v| f32::try_from(v).ok()).unwrap_or(0.0);
-        let max_spike_count = params.get("metric_max_spike_count").and_then(|v| u64::try_from(v).ok()).map(|v| v as u32).unwrap_or(0);
+        let max_p95_cpu = params
+            .get("metric_max_p95_cpu")
+            .and_then(|v| f32::try_from(v).ok())
+            .unwrap_or(0.0);
+        let max_p95_ram = params
+            .get("metric_max_p95_ram")
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        let spike_threshold = params
+            .get("metric_spike_threshold")
+            .and_then(|v| f32::try_from(v).ok())
+            .unwrap_or(0.0);
+        let max_spike_count = params
+            .get("metric_max_spike_count")
+            .and_then(|v| u64::try_from(v).ok())
+            .map(|v| v as u32)
+            .unwrap_or(0);
         Ok(Self {
             service_name,
             max_average_cpu,

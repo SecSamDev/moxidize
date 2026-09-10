@@ -12,8 +12,8 @@ pub fn result_to_string(r: MoxidizeResult<()>) -> String {
 
 pub fn persist_report(id: &str, report: &str) -> Result<String, String> {
     let file_name = format!("report-{}.md", id);
-    let mut file = std::fs::File::create(&file_name)
-        .map_err(|e| format!("cannot create report file: {e}"))?;
+    let mut file =
+        std::fs::File::create(&file_name).map_err(|e| format!("cannot create report file: {e}"))?;
     file.write_all(report.as_bytes())
         .map_err(|e| format!("cannot write report file: {e}"))?;
     Ok(file_name)
@@ -21,10 +21,10 @@ pub fn persist_report(id: &str, report: &str) -> Result<String, String> {
 
 pub fn persist_report_json(id: &str, data: &ReportData) -> Result<String, String> {
     let file_name = format!("report-{}.json", id);
-    let json = serde_json::to_string_pretty(data)
-        .map_err(|e| format!("cannot serialize report: {e}"))?;
-    let mut file = std::fs::File::create(&file_name)
-        .map_err(|e| format!("cannot create report file: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(data).map_err(|e| format!("cannot serialize report: {e}"))?;
+    let mut file =
+        std::fs::File::create(&file_name).map_err(|e| format!("cannot create report file: {e}"))?;
     file.write_all(json.as_bytes())
         .map_err(|e| format!("cannot write report file: {e}"))?;
     Ok(file_name)
@@ -48,17 +48,14 @@ pub fn persist_report_with_template(
         .render("report", data)
         .map_err(|e| format!("template render error: {e}"))?;
 
-    let ext = if template_path
-        .map(|p| p.ends_with(".json"))
-        .unwrap_or(false)
-    {
+    let ext = if template_path.map(|p| p.ends_with(".json")).unwrap_or(false) {
         "json"
     } else {
         "md"
     };
     let file_name = format!("report-{}.{}", id, ext);
-    let mut file = std::fs::File::create(&file_name)
-        .map_err(|e| format!("cannot create report file: {e}"))?;
+    let mut file =
+        std::fs::File::create(&file_name).map_err(|e| format!("cannot create report file: {e}"))?;
     file.write_all(rendered.as_bytes())
         .map_err(|e| format!("cannot write report file: {e}"))?;
     Ok(file_name)

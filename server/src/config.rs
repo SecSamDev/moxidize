@@ -29,8 +29,8 @@ impl ServerConfig {
 
         let server_address = std::env::var("SERVER_ADDRESS").unwrap_or_else(|_| "0.0.0.0".into());
 
-        let server_port_str = std::env::var("SERVER_PORT")
-            .unwrap_or_else(|_| crate::SERVER_PORT.to_string());
+        let server_port_str =
+            std::env::var("SERVER_PORT").unwrap_or_else(|_| crate::SERVER_PORT.to_string());
         let server_port = match server_port_str.parse::<u16>() {
             Ok(p) => p,
             Err(_) => {

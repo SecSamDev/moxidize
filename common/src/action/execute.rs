@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{err::MoxidizeError, parameters::{TestParameter, TestParameters}};
+use crate::{
+    err::MoxidizeError,
+    parameters::{TestParameter, TestParameters},
+};
 
 use super::{get_string_field, get_timeout_field, names::*};
 
@@ -36,11 +39,7 @@ impl TryFrom<&TestParameters> for ExecuteParameters {
                             .collect(),
                     )
                 } else if let TestParameter::Text(s) = p {
-                    Some(
-                        s.split_whitespace()
-                            .map(|v| v.to_string())
-                            .collect(),
-                    )
+                    Some(s.split_whitespace().map(|v| v.to_string()).collect())
                 } else {
                     None
                 }

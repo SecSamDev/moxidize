@@ -122,9 +122,7 @@ pub enum AuthError {
     /// Token format is invalid
     InvalidFormat(String),
     /// Principal lacks required permission
-    PermissionDenied {
-        reason: String,
-    },
+    PermissionDenied { reason: String },
     /// Authentication failed (e.g., bad credentials)
     AuthenticationFailed(String),
     /// Enrollment token has no remaining uses

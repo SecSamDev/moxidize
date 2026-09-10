@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 use crate::err::MoxidizeResult;
 use crate::scenario::{ScenarioSummary, TestingScenarioSummary};
 
-use super::{agent::{AgentStatus, AppLog}, run::RunSummary, Log, TestingReport};
+use super::{
+    agent::{AgentStatus, AppLog},
+    run::RunSummary,
+    Log, TestingReport,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum UserAction {
@@ -34,19 +38,19 @@ pub enum UserAction {
     /// Re-clone a testing scenario's content from its base file scenario
     ResyncTestingScenario(String),
     #[default]
-    None
+    None,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateScenario {
-    pub base_id : String,
-    pub id : String
+    pub base_id: String,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartScenario {
-    pub id : String,
+    pub id: String,
     #[serde(default)]
-    pub lab : Option<String>,
+    pub lab: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,12 +73,12 @@ pub struct QuickRunConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LogSubscription {
-    pub agent : String
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum UserActionResponse {
-    AgentCompletion((u32,u32)),
+    AgentCompletion((u32, u32)),
     Logs(Log),
     AppLogs(AppLog),
     BackupDB(MoxidizeResult<()>),
@@ -92,12 +96,15 @@ pub enum UserActionResponse {
     Report(TestingReport),
     ResyncTestingScenario(MoxidizeResult<()>),
     #[default]
-    None
+    None,
 }
 #[test]
 #[ignore]
 fn should_serialize_and_deserialize() {
-    let action = UserAction::StartScenario(StartScenario { id: "scenario 1".into(), lab: None });
+    let action = UserAction::StartScenario(StartScenario {
+        id: "scenario 1".into(),
+        lab: None,
+    });
     let txt = serde_json::to_string(&action).unwrap();
-    println!("{}",txt);
+    println!("{}", txt);
 }

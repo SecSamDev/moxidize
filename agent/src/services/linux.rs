@@ -28,18 +28,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         signal::signal(Signal::SIGINT, SigHandler::Handler(handle_sigint))?;
     }
 
-    thread::spawn(move || {
-        loop {
-            if STOP_REQUESTED.swap(false, Ordering::SeqCst) {
-                let _ = shutdown_s.send(StopCommand::Stop);
-                break;
-            }
-            if SHUTDOWN_REQUESTED.swap(false, Ordering::SeqCst) {
-                let _ = shutdown_s.send(StopCommand::Shutdown);
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
+    thread::spawn(move || loop {
+        if STOP_REQUESTED.swap(false, Ordering::SeqCst) {
+            let _ = shutdown_s.send(StopCommand::Stop);
+            break;
         }
+        if SHUTDOWN_REQUESTED.swap(false, Ordering::SeqCst) {
+            let _ = shutdown_s.send(StopCommand::Shutdown);
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
     });
 
     wait_for_service_signal(signal_s, shutdown_r);

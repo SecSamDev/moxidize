@@ -5,44 +5,44 @@ use serde::Serialize;
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct ConnectLog {
-    pub id : String,
+    pub id: String,
     pub addr: Recipient<AgentLog>,
-    pub upd : Recipient<AgentCompletionUpdate>,
+    pub upd: Recipient<AgentCompletionUpdate>,
 }
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct ConnectLogByAgent {
-    pub id : String,
-    pub agent : String,
+    pub id: String,
+    pub agent: String,
     pub addr: Recipient<AgentLog>,
-    pub upd : Recipient<AgentCompletionUpdate>,
+    pub upd: Recipient<AgentCompletionUpdate>,
 }
 
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct ConnectAppLog {
-    pub id : String,
+    pub id: String,
     pub addr: Recipient<AgentAppLog>,
 }
 
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct ConnectAppLogById {
-    pub id : String,
-    pub agent : String,
+    pub id: String,
+    pub agent: String,
     pub addr: Recipient<AgentAppLog>,
 }
 
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct DisconnectLog {
-    pub id : String
+    pub id: String,
 }
 
 #[derive(ActixMessage)]
 #[rtype(result = "()")]
 pub struct DisconnectAppLog {
-    pub id : String
+    pub id: String,
 }
 
 #[derive(Serialize, ActixMessage)]
@@ -56,7 +56,7 @@ pub struct AgentAppLog(pub AppLog);
 #[derive(Serialize, ActixMessage, Clone)]
 #[rtype(result = "()")]
 pub struct AgentCompletionUpdate {
-    pub agent : String,
-    pub total : u32,
-    pub completed : u32
+    pub agent: String,
+    pub total: u32,
+    pub completed: u32,
 }

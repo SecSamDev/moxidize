@@ -1,11 +1,18 @@
 use std::{io::Read as _, path::PathBuf};
 
-use moxidize_core::{action::download::DownloadParameters, err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
+use moxidize_core::{
+    action::download::DownloadParameters,
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::TestParameters,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{api, common::CancellationToken};
 
-pub fn execute_download(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
+pub fn execute_download(
+    parameters: &TestParameters,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
     let params: DownloadParameters = parameters.try_into()?;
     let downloaded = api::download_file(&params.artifact_name, token)?;
 
@@ -26,8 +33,9 @@ pub fn execute_download(parameters: &TestParameters, token: &CancellationToken) 
         .unwrap_or(&params.artifact_name)
         .to_string();
     let dest = dest_dir.join(&file_name);
-    std::fs::rename(&downloaded, &dest)
-        .map_err(|e| MoxidizeError::Io(format!("Cannot move downloaded file to destination: {}", e)))?;
+    std::fs::rename(&downloaded, &dest).map_err(|e| {
+        MoxidizeError::Io(format!("Cannot move downloaded file to destination: {}", e))
+    })?;
     log::info!("Downloaded '{}' → {}", params.artifact_name, dest.display());
     Ok(())
 }
@@ -41,14 +49,21 @@ fn verify_sha256(path: &PathBuf, expected_hex: &str) -> MoxidizeResult<()> {
         )));
     }
 
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| MoxidizeError::Io(format!("Cannot open downloaded file for verification: {}", e)))?;
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        MoxidizeError::Io(format!(
+            "Cannot open downloaded file for verification: {}",
+            e
+        ))
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = file.read(&mut buf)
+        let n = file
+            .read(&mut buf)
             .map_err(|e| MoxidizeError::Io(format!("Read error during checksum: {}", e)))?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hasher.update(&buf[..n]);
     }
     let actual = hex::encode(hasher.finalize());

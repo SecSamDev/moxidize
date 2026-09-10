@@ -1,10 +1,11 @@
 use std::{fs::File, io::Write};
 
-use actix::{
-    Actor, ActorContext, Addr, AsyncContext, Handler, Message, StreamHandler
-};
+use actix::{Actor, ActorContext, Addr, AsyncContext, Handler, Message, StreamHandler};
 use actix_web_actors::ws;
-use moxidize_core::api::{agent::{AgentRequest, AgentResponse}, Log};
+use moxidize_core::api::{
+    agent::{AgentRequest, AgentResponse},
+    Log,
+};
 
 use crate::{
     domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog},
@@ -23,8 +24,8 @@ impl Message for TryDispatch {
 pub struct AgentConnection {
     pub(crate) addr: Addr<LogServer>,
     pub(crate) id: String,
-    pub(crate) state : ServerState,
-    pub(crate) log : Option<File>
+    pub(crate) state: ServerState,
+    pub(crate) log: Option<File>,
 }
 
 impl Actor for AgentConnection {
@@ -43,7 +44,11 @@ impl Actor for AgentConnection {
         let sender = TryDispatchSender::new(move || {
             addr.do_send(TryDispatch);
         });
-        self.state.agent_registry.lock().unwrap_or_else(|e| e.into_inner()).insert(self.id.clone(), sender);
+        self.state
+            .agent_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.id.clone(), sender);
         // M4: Send a WebSocket ping every 30 s so NAT/load-balancer idle timeouts don't
         // silently drop the connection during long-running tasks.
         ctx.run_interval(std::time::Duration::from_secs(30), |_act, ctx| {
@@ -53,7 +58,11 @@ impl Actor for AgentConnection {
 
     fn stopped(&mut self, _ctx: &mut Self::Context) {
         self.state.services.unregister_agent(&self.id);
-        self.state.agent_registry.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.state
+            .agent_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -63,7 +72,10 @@ fn push_to_idle_agents(state: &ServerState) {
     if idle_ids.is_empty() {
         return;
     }
-    let registry = state.agent_registry.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = state
+        .agent_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for id in &idle_ids {
         if let Some(sender) = registry.get(id) {
             sender.send();
@@ -76,7 +88,9 @@ impl Handler<TryDispatch> for AgentConnection {
 
     fn handle(&mut self, _msg: TryDispatch, ctx: &mut Self::Context) {
         // Only RunExecutor agents receive pushed tasks via this path.
-        if self.state.services.is_builder_agent(&self.id) || self.state.services.is_vm_spawner(&self.id) {
+        if self.state.services.is_builder_agent(&self.id)
+            || self.state.services.is_vm_spawner(&self.id)
+        {
             return;
         }
         // Do not push if the agent already has a reserved (in-flight) task —
@@ -93,35 +107,55 @@ impl Handler<TryDispatch> for AgentConnection {
     }
 }
 
-
 impl AgentConnection {
-    pub fn new(id: String, state : ServerState) -> Self {
+    pub fn new(id: String, state: ServerState) -> Self {
         let log_path = state.log_dir.join(format!("agent-{}.log", id));
-        let log = match std::fs::File::options().append(true).write(true).truncate(false).create(true).open(&log_path) {
+        let log = match std::fs::File::options()
+            .append(true)
+            .write(true)
+            .truncate(false)
+            .create(true)
+            .open(&log_path)
+        {
             Ok(f) => Some(f),
             Err(e) => {
                 log::warn!("Could not open agent log '{}': {}", log_path.display(), e);
                 None
             }
         };
-        Self { addr : state.log_server.clone(), id, state, log }
+        Self {
+            addr: state.log_server.clone(),
+            id,
+            state,
+            log,
+        }
     }
-    fn write_log_to_file(&mut self, log : &str) {
+    fn write_log_to_file(&mut self, log: &str) {
         if let Some(file) = &mut self.log {
             let _ = file.write_all(log.as_bytes());
         }
     }
-    fn write_app_log_to_file(&mut self, task : u32, app: &str, log : &str) {
-        let log_path = self.state.log_dir.join(format!("agent-{}-task-{}-app-{}.log", self.id, task, app));
-        match std::fs::File::options().append(true).write(true).truncate(false).create(true).open(&log_path) {
-            Ok(mut file) => { let _ = file.write_all(log.as_bytes()); }
+    fn write_app_log_to_file(&mut self, task: u32, app: &str, log: &str) {
+        let log_path = self
+            .state
+            .log_dir
+            .join(format!("agent-{}-task-{}-app-{}.log", self.id, task, app));
+        match std::fs::File::options()
+            .append(true)
+            .write(true)
+            .truncate(false)
+            .create(true)
+            .open(&log_path)
+        {
+            Ok(mut file) => {
+                let _ = file.write_all(log.as_bytes());
+            }
             Err(e) => log::warn!("Could not open app log '{}': {}", log_path.display(), e),
         }
     }
 }
 
 impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
-
     fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
         let data = match &msg {
             Ok(ws::Message::Text(text)) => process_agent_message(text.as_bytes()),
@@ -160,33 +194,35 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
             AgentRequest::Log(log) => {
                 self.write_log_to_file(&log);
                 self.addr.do_send(AgentLog(Log {
-                    agent : self.id.clone(),
-                    msg : log
+                    agent: self.id.clone(),
+                    msg: log,
                 }));
-            },
+            }
             AgentRequest::AppLog(log) => {
                 if let Some(task_id) = log.task_id {
                     self.write_app_log_to_file(task_id, &log.file, &log.msg);
                 }
                 self.addr.do_send(AgentAppLog(log));
-            },
+            }
             AgentRequest::CompleteTask(task) => {
                 self.addr.do_send(AgentCompletionUpdate {
-                    agent : self.id.clone(),
-                    completed : task.id,
-                    total : self.state.services.total_tasks_in_run(&task.run_id)
+                    agent: self.id.clone(),
+                    completed: task.id,
+                    total: self.state.services.total_tasks_in_run(&task.run_id),
                 });
                 self.state.services.set_task_as_executed(task);
                 // Push the next task to this agent immediately — no need to wait for a poll.
                 if let Some(next_task) = self.state.services.get_next_task_for_agent(&self.id) {
                     match serde_json::to_vec(&AgentResponse::NextTask(next_task)) {
                         Ok(bin) => ctx.binary(bin),
-                        Err(e) => log::error!("Failed to serialize NextTask: {e} — task was dropped"),
+                        Err(e) => {
+                            log::error!("Failed to serialize NextTask: {e} — task was dropped")
+                        }
                     }
                 }
                 // Also wake other idle agents; completing a task may unblock work for them.
                 push_to_idle_agents(&self.state);
-            },
+            }
             AgentRequest::VersionReport(report) => {
                 match self.state.services.report_agent_versions(&self.id, report) {
                     Ok(accepted) => {
@@ -199,15 +235,25 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
                     }
                 }
             }
-            AgentRequest::HeartBeat => {},
+            AgentRequest::HeartBeat => {}
             AgentRequest::BuildResult(result) => {
-                log::info!("Build result from {}: name={} success={}", self.id, result.name, result.success);
+                log::info!(
+                    "Build result from {}: name={} success={}",
+                    self.id,
+                    result.name,
+                    result.success
+                );
                 self.state.services.register_build_result(result);
-            },
+            }
             AgentRequest::VmStatus(report) => {
-                log::info!("VM status from {}: {} active / {} max", self.id, report.active_vms.len(), report.max_capacity);
+                log::info!(
+                    "VM status from {}: {} active / {} max",
+                    self.id,
+                    report.active_vms.len(),
+                    report.max_capacity
+                );
                 self.state.services.update_vm_pool(&self.id, report);
-            },
+            }
             AgentRequest::NextTask(_hash) => {
                 // Builder agents receive BuildTask, not the normal AgentTask flow
                 if self.state.services.is_builder_agent(&self.id) {
@@ -218,18 +264,18 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
                                 Err(e) => log::warn!("Failed to serialize BuildTask: {e}"),
                             }
                         }
-                        None => {
-                            match serde_json::to_vec(&AgentResponse::Wait) {
-                                Ok(bin) => ctx.binary(bin),
-                                Err(e) => log::warn!("Failed to serialize Wait: {e}"),
-                            }
-                        }
+                        None => match serde_json::to_vec(&AgentResponse::Wait) {
+                            Ok(bin) => ctx.binary(bin),
+                            Err(e) => log::warn!("Failed to serialize Wait: {e}"),
+                        },
                     }
                     return;
                 }
                 // VmSpawner agents: check for pending deprovisions first, then normal spawn tasks
                 if self.state.services.is_vm_spawner(&self.id) {
-                    if let Some(deprovision) = self.state.services.next_deprovision_for_spawner(&self.id) {
+                    if let Some(deprovision) =
+                        self.state.services.next_deprovision_for_spawner(&self.id)
+                    {
                         match serde_json::to_vec(&AgentResponse::VmDeprovision(deprovision)) {
                             Ok(bin) => ctx.binary(bin),
                             Err(e) => log::warn!("Failed to serialize VmDeprovision: {e}"),
@@ -239,28 +285,26 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
                 }
 
                 match self.state.services.get_next_task_for_agent(&self.id) {
-                    Some(task) => {
-                        match serde_json::to_vec(&AgentResponse::NextTask(task)) {
-                            Ok(bin) => ctx.binary(bin),
-                            Err(e) => log::error!("Failed to serialize NextTask: {e} — task was dropped"),
+                    Some(task) => match serde_json::to_vec(&AgentResponse::NextTask(task)) {
+                        Ok(bin) => ctx.binary(bin),
+                        Err(e) => {
+                            log::error!("Failed to serialize NextTask: {e} — task was dropped")
                         }
-                    }
-                    None => {
-                        match serde_json::to_vec(&AgentResponse::Wait) {
-                            Ok(bin) => ctx.binary(bin),
-                            Err(e) => log::warn!("Failed to serialize Wait: {e}"),
-                        }
-                    }
+                    },
+                    None => match serde_json::to_vec(&AgentResponse::Wait) {
+                        Ok(bin) => ctx.binary(bin),
+                        Err(e) => log::warn!("Failed to serialize Wait: {e}"),
+                    },
                 }
             }
         }
-        
-        
     }
 }
 
 fn process_agent_message(msg: &[u8]) -> Option<AgentRequest> {
-    serde_json::from_slice(msg).map_err(|e| {
-        log::warn!("Failed to parse agent message ({} bytes): {e}", msg.len());
-    }).ok()
+    serde_json::from_slice(msg)
+        .map_err(|e| {
+            log::warn!("Failed to parse agent message ({} bytes): {e}", msg.len());
+        })
+        .ok()
 }

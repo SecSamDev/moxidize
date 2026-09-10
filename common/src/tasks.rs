@@ -1,6 +1,13 @@
-use crate::{action::{CustomAction, TestActionType}, api::agent::{AgentRole, Os}, err::MoxidizeError, parameters::{ScenarioParameters, TestParameters}, scenario::{SceneExecutionStrategy, SceneMachineEnvironment}, variables::ScenarioVariables};
+use crate::{
+    action::{CustomAction, TestActionType},
+    api::agent::{AgentRole, Os},
+    err::MoxidizeError,
+    parameters::{ScenarioParameters, TestParameters},
+    scenario::{SceneExecutionStrategy, SceneMachineEnvironment},
+    variables::ScenarioVariables,
+};
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TaskState {
@@ -30,41 +37,41 @@ pub const fn default_phase_index() -> u32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct AgentTask {
-    pub id : u32,
+    pub id: u32,
     #[serde(default)]
     pub state: TaskState,
     #[serde(default)]
-    pub run_id : String,
+    pub run_id: String,
     /// Opaque trace identifier shared by all tasks in the same run.
     /// Carried from server scheduling through agent execution so log lines
     /// across both processes can be correlated without timestamp heuristics.
     #[serde(default)]
     pub trace_id: String,
-    pub scene_id : u32,
+    pub scene_id: u32,
     #[serde(default = "default_phase_index")]
-    pub phase_index : u32,
-    pub agent : String,
-    pub limit : i64,
-    pub preparation : bool,
+    pub phase_index: u32,
+    pub agent: String,
+    pub limit: i64,
+    pub preparation: bool,
     #[serde(default)]
-    pub required_role : AgentRole,
+    pub required_role: AgentRole,
     #[serde(default)]
-    pub required_os : Option<Os>,
+    pub required_os: Option<Os>,
     #[serde(default)]
-    pub required_agent_id : Option<String>,
+    pub required_agent_id: Option<String>,
     #[serde(default)]
-    pub binding_key : String,
+    pub binding_key: String,
     #[serde(default)]
-    pub execution_strategy : SceneExecutionStrategy,
+    pub execution_strategy: SceneExecutionStrategy,
     #[serde(default)]
-    pub target_environments : Vec<SceneMachineEnvironment>,
+    pub target_environments: Vec<SceneMachineEnvironment>,
     #[serde(default)]
-    pub requires_fresh_machine : bool,
+    pub requires_fresh_machine: bool,
     /// If true, the run is aborted immediately when this task fails.
     #[serde(default)]
     pub critical: bool,
-    pub action : TestActionType,
-    pub parameters : TestParameters,
+    pub action: TestActionType,
+    pub parameters: TestParameters,
     /// Resolved scenario context for the run this task belongs to.
     /// Applied by the agent immediately on receipt so every task executes
     /// with the correct parameters regardless of which run it came from.
@@ -74,35 +81,35 @@ pub struct AgentTask {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentTaskResult {
-    pub id : u32,
+    pub id: u32,
     #[serde(default)]
-    pub run_id : String,
-    pub scene_id : u32,
+    pub run_id: String,
+    pub scene_id: u32,
     #[serde(default = "default_phase_index")]
-    pub phase_index : u32,
-    pub agent : String,
-    pub start : i64,
-    pub end : i64,
-    pub limit : i64,
-    pub action : TestActionType,
-    pub parameters : TestParameters,
-    pub result : Result<(), MoxidizeError>
+    pub phase_index: u32,
+    pub agent: String,
+    pub start: i64,
+    pub end: i64,
+    pub limit: i64,
+    pub action: TestActionType,
+    pub parameters: TestParameters,
+    pub result: Result<(), MoxidizeError>,
 }
 
 impl From<AgentTask> for AgentTaskResult {
     fn from(v: AgentTask) -> Self {
         AgentTaskResult {
-            scene_id : v.scene_id,
-            phase_index : v.phase_index,
-            id : v.id,
-            run_id : v.run_id,
-            action : v.action,
-            agent : v.agent,
-            end : 0,
-            start : 0,
-            limit : v.limit,
-            parameters : v.parameters,
-            result : Ok(())
+            scene_id: v.scene_id,
+            phase_index: v.phase_index,
+            id: v.id,
+            run_id: v.run_id,
+            action: v.action,
+            agent: v.agent,
+            end: 0,
+            start: 0,
+            limit: v.limit,
+            parameters: v.parameters,
+            result: Ok(()),
         }
     }
 }

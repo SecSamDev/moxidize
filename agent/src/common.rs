@@ -1,10 +1,15 @@
 use std::{
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
-    time::{UNIX_EPOCH, SystemTime},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use moxidize_core::{action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult};
+use moxidize_core::{
+    action::TestActionType, err::MoxidizeError, parameters::TestParameters, tasks::AgentTaskResult,
+};
 use serde::{Deserialize, Serialize};
 
 /// Side-effects reported from an action thread back to the main agent loop so
@@ -37,17 +42,17 @@ impl CancellationToken {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct AgentTaskInternal {
-    pub id : u32,
-    pub scene_id : u32,
+    pub id: u32,
+    pub scene_id: u32,
     #[serde(default = "moxidize_core::tasks::default_phase_index")]
-    pub phase_index : u32,
-    pub agent : String,
-    pub limit : i64,
-    pub start : i64,
-    pub end : Option<i64>,
-    pub action : TestActionType,
-    pub parameters : TestParameters,
-    pub result : Option<Result<(), MoxidizeError>>,
+    pub phase_index: u32,
+    pub agent: String,
+    pub limit: i64,
+    pub start: i64,
+    pub end: Option<i64>,
+    pub action: TestActionType,
+    pub parameters: TestParameters,
+    pub result: Option<Result<(), MoxidizeError>>,
     #[serde(default)]
     pub trace_id: String,
     #[serde(default)]
@@ -56,23 +61,25 @@ pub struct AgentTaskInternal {
 
 pub enum StopCommand {
     Shutdown,
-    Stop
+    Stop,
 }
 
 pub fn now_milliseconds() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
-#[cfg(target_os="windows")]
+#[cfg(target_os = "windows")]
 pub fn get_home() -> PathBuf {
     PathBuf::from(r"C:\ProgramData\Moxidize")
 }
 
-#[cfg(target_os="linux")]
+#[cfg(target_os = "linux")]
 pub fn get_home() -> PathBuf {
     PathBuf::from("/opt/moxidize")
 }
-
 
 pub fn set_home() {
     let home = get_home();
@@ -82,36 +89,42 @@ pub fn set_home() {
     std::env::set_current_dir(home).expect("Must configure current dir for agent");
 }
 /// Creates a new file in the workspace
-pub fn create_file_path_in_workspace(filename : &str) -> PathBuf {
+pub fn create_file_path_in_workspace(filename: &str) -> PathBuf {
     std::env::current_dir().unwrap().join(filename)
 }
 /// Creates a new file in the temp workspace
-pub fn create_file_in_temp(filename : &str) -> PathBuf {
+pub fn create_file_in_temp(filename: &str) -> PathBuf {
     std::env::current_dir().unwrap().join("temp").join(filename)
 }
 /// Creates a new file in the APP temp workspace
-pub fn create_file_in_app_temp(filename : &str) -> PathBuf {
-    std::env::current_dir().unwrap().join("app_temp").join(filename)
+pub fn create_file_in_app_temp(filename: &str) -> PathBuf {
+    std::env::current_dir()
+        .unwrap()
+        .join("app_temp")
+        .join(filename)
 }
 /// Creates a new file in the User temp workspace
-pub fn create_file_in_user_temp(filename : &str) -> PathBuf {
-    std::env::current_dir().unwrap().join("user_temp").join(filename)
+pub fn create_file_in_user_temp(filename: &str) -> PathBuf {
+    std::env::current_dir()
+        .unwrap()
+        .join("user_temp")
+        .join(filename)
 }
 
 impl From<AgentTaskInternal> for AgentTaskResult {
     fn from(v: AgentTaskInternal) -> Self {
         AgentTaskResult {
-            scene_id : v.scene_id,
-            phase_index : v.phase_index,
-            action : v.action,
-            agent : v.agent,
-            end : v.end.unwrap_or_default(),
-            id : v.id,
-            limit : v.limit,
-            parameters : v.parameters,
-            result : v.result.unwrap_or_else(|| Ok(())),
-            start : v.start,
-            run_id : v.run_id
+            scene_id: v.scene_id,
+            phase_index: v.phase_index,
+            action: v.action,
+            agent: v.agent,
+            end: v.end.unwrap_or_default(),
+            id: v.id,
+            limit: v.limit,
+            parameters: v.parameters,
+            result: v.result.unwrap_or_else(|| Ok(())),
+            start: v.start,
+            run_id: v.run_id,
         }
     }
 }
@@ -126,7 +139,13 @@ pub struct MetricCalculator {
 
 impl MetricCalculator {
     pub fn new() -> Self {
-        Self { cpu_sum: 0.0, ram_sum: 0, samples: 0, cpu_samples: Vec::new(), ram_samples: Vec::new() }
+        Self {
+            cpu_sum: 0.0,
+            ram_sum: 0,
+            samples: 0,
+            cpu_samples: Vec::new(),
+            ram_samples: Vec::new(),
+        }
     }
 
     pub fn add(&mut self, ram: u64, cpu: f32) {
@@ -153,7 +172,9 @@ impl MetricCalculator {
 
     /// Returns the p-th percentile (0.0–1.0) of CPU samples, or 0.0 if no samples.
     pub fn percentile_cpu(&self, p: f64) -> f32 {
-        if self.cpu_samples.is_empty() { return 0.0; }
+        if self.cpu_samples.is_empty() {
+            return 0.0;
+        }
         let mut sorted = self.cpu_samples.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let idx = ((p * (sorted.len() as f64 - 1.0)).round() as usize).min(sorted.len() - 1);
@@ -162,7 +183,9 @@ impl MetricCalculator {
 
     /// Returns the p-th percentile (0.0–1.0) of RAM samples, or 0 if no samples.
     pub fn percentile_ram(&self, p: f64) -> u64 {
-        if self.ram_samples.is_empty() { return 0; }
+        if self.ram_samples.is_empty() {
+            return 0;
+        }
         let mut sorted = self.ram_samples.clone();
         sorted.sort_unstable();
         let idx = ((p * (sorted.len() as f64 - 1.0)).round() as usize).min(sorted.len() - 1);
@@ -178,17 +201,17 @@ impl MetricCalculator {
 impl From<&AgentTaskInternal> for AgentTaskResult {
     fn from(v: &AgentTaskInternal) -> Self {
         AgentTaskResult {
-            scene_id : v.scene_id,
-            phase_index : v.phase_index,
-            action : v.action.clone(),
-            agent : v.agent.clone(),
-            end : v.end.unwrap_or_default(),
-            id : v.id,
-            limit : v.limit,
-            parameters : v.parameters.clone(),
-            result : v.result.clone().unwrap_or_else(|| Ok(())),
-            start : v.start,
-            run_id : v.run_id.clone()
+            scene_id: v.scene_id,
+            phase_index: v.phase_index,
+            action: v.action.clone(),
+            agent: v.agent.clone(),
+            end: v.end.unwrap_or_default(),
+            id: v.id,
+            limit: v.limit,
+            parameters: v.parameters.clone(),
+            result: v.result.clone().unwrap_or_else(|| Ok(())),
+            start: v.start,
+            run_id: v.run_id.clone(),
         }
     }
 }

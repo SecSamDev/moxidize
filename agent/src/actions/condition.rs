@@ -8,13 +8,18 @@ use moxidize_core::{
 
 use crate::{actions::process, common::CancellationToken};
 
-pub fn wait_for_condition(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
-    let command = parameters
-        .get(CONDITION_COMMAND)
-        .ok_or_else(|| MoxidizeError::InvalidInput(format!("WaitForCondition: missing '{CONDITION_COMMAND}'")))?;
-    let command: String = command
-        .try_into()
-        .map_err(|_| MoxidizeError::InvalidInput(format!("WaitForCondition: '{CONDITION_COMMAND}' must be a string")))?;
+pub fn wait_for_condition(
+    parameters: &TestParameters,
+    token: &CancellationToken,
+) -> MoxidizeResult<()> {
+    let command = parameters.get(CONDITION_COMMAND).ok_or_else(|| {
+        MoxidizeError::InvalidInput(format!("WaitForCondition: missing '{CONDITION_COMMAND}'"))
+    })?;
+    let command: String = command.try_into().map_err(|_| {
+        MoxidizeError::InvalidInput(format!(
+            "WaitForCondition: '{CONDITION_COMMAND}' must be a string"
+        ))
+    })?;
 
     let interval_ms: u64 = parameters
         .get(CONDITION_INTERVAL_MS)
@@ -25,7 +30,11 @@ pub fn wait_for_condition(parameters: &TestParameters, token: &CancellationToken
     let timeout_ms: u64 = parameters
         .get(CONDITION_TIMEOUT_MS)
         .and_then(|v| u64::try_from(v).ok())
-        .ok_or_else(|| MoxidizeError::InvalidInput(format!("WaitForCondition: missing '{CONDITION_TIMEOUT_MS}'")))?;
+        .ok_or_else(|| {
+            MoxidizeError::InvalidInput(format!(
+                "WaitForCondition: missing '{CONDITION_TIMEOUT_MS}'"
+            ))
+        })?;
     let timeout = Duration::from_millis(timeout_ms);
 
     let started = Instant::now();

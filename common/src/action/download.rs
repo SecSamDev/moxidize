@@ -32,7 +32,12 @@ impl TryFrom<&TestParameters> for DownloadParameters {
         let wait_for_build = get_string_field(params, WAIT_FOR_BUILD)
             .ok()
             .filter(|s| !s.is_empty());
-        Ok(DownloadParameters { artifact_name, destination_dir, expected_sha256, wait_for_build })
+        Ok(DownloadParameters {
+            artifact_name,
+            destination_dir,
+            expected_sha256,
+            wait_for_build,
+        })
     }
 }
 

@@ -20,8 +20,7 @@ unsafe extern "system" {
 }
 
 pub fn get_hostname() -> MoxidizeResult<String> {
-    windows_erg::system::hostname()
-        .map_err(|e| MoxidizeError::Other(e.to_string()))
+    windows_erg::system::hostname().map_err(|e| MoxidizeError::Other(e.to_string()))
 }
 
 pub(crate) fn normalize_windows_version(major: u32, minor: u32, build: u32) -> String {
@@ -47,10 +46,14 @@ pub fn get_os_version() -> MoxidizeResult<String> {
 
     let status = unsafe { RtlGetVersion(&mut info) };
     if status < 0 {
-        return Err(MoxidizeError::Other(format!("RtlGetVersion failed with status {status}")));
+        return Err(MoxidizeError::Other(format!(
+            "RtlGetVersion failed with status {status}"
+        )));
     }
 
-    Ok(normalize_windows_version(info.major, info.minor, info.build))
+    Ok(normalize_windows_version(
+        info.major, info.minor, info.build,
+    ))
 }
 
 pub fn get_system_uuid() -> MoxidizeResult<String> {

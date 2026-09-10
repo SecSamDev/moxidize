@@ -1,8 +1,15 @@
 use std::{collections::BTreeMap, process::Command};
 
-use moxidize_core::{err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
+use moxidize_core::{
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::TestParameters,
+};
 
-use crate::{actions::process::{self, DEFAULT_PROCESS_TIMEOUT}, common::CancellationToken, state::AgentState};
+use crate::{
+    actions::process::{self, DEFAULT_PROCESS_TIMEOUT},
+    common::CancellationToken,
+    state::AgentState,
+};
 
 const SPAWN_COMMANDS_ENV: &str = "AGENT_VM_SPAWN_COMMANDS";
 
@@ -30,7 +37,10 @@ pub fn spawn_vm_with_commands(
             return Ok(());
         }
         Err(e) => {
-            log::debug!("Hypervisor unavailable ({}), falling back to shell command", e);
+            log::debug!(
+                "Hypervisor unavailable ({}), falling back to shell command",
+                e
+            );
         }
     }
 
@@ -47,7 +57,11 @@ pub fn spawn_vm_with_commands(
         ))
     })?;
     let command = render_command(command_template, &template_id, &requested_os);
-    log::info!("Executing SpawnVm command for template='{}' requested_os='{}'", template_id, requested_os);
+    log::info!(
+        "Executing SpawnVm command for template='{}' requested_os='{}'",
+        template_id,
+        requested_os
+    );
     run_shell_command(&command, token)
 }
 
@@ -120,7 +134,10 @@ fn run_shell_command(command: &str, token: &CancellationToken) -> MoxidizeResult
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let code = output.code.map(|v| v.to_string()).unwrap_or_else(|| "signal".into());
+    let code = output
+        .code
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "signal".into());
     Err(MoxidizeError::Other(format!(
         "SpawnVm command failed (exit={}): stdout='{}' stderr='{}'",
         code,
@@ -136,13 +153,23 @@ mod tst {
     #[test]
     fn should_parse_spawn_command_map() {
         let commands = parse_spawn_commands("w11=echo {template_id}||ubuntu=echo {requested_os}");
-        assert_eq!(commands.get("w11").map(|v| v.as_str()), Some("echo {template_id}"));
-        assert_eq!(commands.get("ubuntu").map(|v| v.as_str()), Some("echo {requested_os}"));
+        assert_eq!(
+            commands.get("w11").map(|v| v.as_str()),
+            Some("echo {template_id}")
+        );
+        assert_eq!(
+            commands.get("ubuntu").map(|v| v.as_str()),
+            Some("echo {requested_os}")
+        );
     }
 
     #[test]
     fn should_render_placeholders() {
-        let command = render_command("spawn --template {template_id} --os {requested_os}", "w11", "Windows");
+        let command = render_command(
+            "spawn --template {template_id} --os {requested_os}",
+            "w11",
+            "Windows",
+        );
         assert_eq!(command, "spawn --template w11 --os Windows");
     }
 }

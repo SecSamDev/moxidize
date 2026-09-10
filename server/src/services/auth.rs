@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use moxidize_core::api::auth::{Token, TokenMetadata, TokenType, PrincipalRole, AuthError};
+use moxidize_core::api::auth::{AuthError, PrincipalRole, Token, TokenMetadata, TokenType};
 
 /// TokenStore trait for managing authentication tokens
 #[async_trait::async_trait]
@@ -54,19 +54,28 @@ impl InMemoryTokenStore {
         let mut initial: HashMap<String, TokenMetadata> = HashMap::new();
         if path.exists() {
             match std::fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str::<HashMap<String, TokenMetadata>>(&content) {
-                    Ok(loaded) => {
-                        let now = now_unix_secs();
-                        let count_before = loaded.len();
-                        for (k, v) in loaded {
-                            if v.expires_at.map_or(true, |exp| exp > now) {
-                                initial.insert(k, v);
+                Ok(content) => {
+                    match serde_json::from_str::<HashMap<String, TokenMetadata>>(&content) {
+                        Ok(loaded) => {
+                            let now = now_unix_secs();
+                            let count_before = loaded.len();
+                            for (k, v) in loaded {
+                                if v.expires_at.map_or(true, |exp| exp > now) {
+                                    initial.insert(k, v);
+                                }
                             }
+                            log::info!(
+                                "Loaded {}/{} persisted token(s) from {}",
+                                initial.len(),
+                                count_before,
+                                path.display()
+                            );
                         }
-                        log::info!("Loaded {}/{} persisted token(s) from {}", initial.len(), count_before, path.display());
+                        Err(e) => {
+                            log::warn!("Cannot parse token store at {}: {}", path.display(), e)
+                        }
                     }
-                    Err(e) => log::warn!("Cannot parse token store at {}: {}", path.display(), e),
-                },
+                }
                 Err(e) => log::warn!("Cannot read token store at {}: {}", path.display(), e),
             }
         }
@@ -112,8 +121,7 @@ impl Default for InMemoryTokenStore {
 impl TokenStore for InMemoryTokenStore {
     async fn validate_token(&self, token_str: &str) -> Result<TokenMetadata, AuthError> {
         // Parse token format
-        let _token = Token::parse(token_str)
-            .map_err(|e| AuthError::InvalidFormat(e))?;
+        let _token = Token::parse(token_str).map_err(|e| AuthError::InvalidFormat(e))?;
 
         // Check expiration
         let now = std::time::SystemTime::now()
@@ -122,9 +130,7 @@ impl TokenStore for InMemoryTokenStore {
             .as_secs() as i64;
 
         let tokens = self.tokens.read().await;
-        let metadata = tokens
-            .get(token_str)
-            .ok_or(AuthError::TokenNotFound)?;
+        let metadata = tokens.get(token_str).ok_or(AuthError::TokenNotFound)?;
 
         // Check expiration
         if let Some(expires_at) = metadata.expires_at {
@@ -163,7 +169,9 @@ impl TokenStore for InMemoryTokenStore {
         let metadata = tokens.get(token_str).ok_or(AuthError::TokenNotFound)?;
 
         if metadata.token_type != TokenType::Enrollment {
-            return Err(AuthError::InvalidFormat("not an enrollment token".to_string()));
+            return Err(AuthError::InvalidFormat(
+                "not an enrollment token".to_string(),
+            ));
         }
         if let Some(expires_at) = metadata.expires_at {
             if now > expires_at {
@@ -199,7 +207,9 @@ impl TokenStore for InMemoryTokenStore {
     }
 
     async fn save(&self) {
-        let Some(path) = &self.persist_path else { return; };
+        let Some(path) = &self.persist_path else {
+            return;
+        };
         let now = now_unix_secs();
         let snapshot: HashMap<String, TokenMetadata> = self
             .tokens
@@ -242,10 +252,13 @@ mod tests {
             role: PrincipalRole::Tester,
             created_at: now,
             expires_at: None,
-        remaining_uses: None,
+            remaining_uses: None,
         };
 
-        store.add_token(token.clone(), metadata.clone()).await.unwrap();
+        store
+            .add_token(token.clone(), metadata.clone())
+            .await
+            .unwrap();
 
         let result = store.validate_token(token.as_str()).await.unwrap();
         assert_eq!(result.agent_id, Some("agent-1".to_string()));
@@ -301,7 +314,7 @@ mod tests {
             role: PrincipalRole::Admin,
             created_at: now,
             expires_at: None,
-        remaining_uses: None,
+            remaining_uses: None,
         };
 
         store.add_token(token.clone(), metadata).await.unwrap();

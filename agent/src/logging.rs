@@ -1,14 +1,14 @@
-use std::sync::mpsc::{Receiver, SyncSender as Sender};
-use std::io::Write;
 use log::LevelFilter;
+use std::io::Write;
+use std::sync::mpsc::{Receiver, SyncSender as Sender};
 
 use log4rs::append::file::FileAppender;
 use log4rs::append::Append;
-use log4rs::encode::pattern::PatternEncoder;
 use log4rs::config::{Appender, Config, Root};
+use log4rs::encode::pattern::PatternEncoder;
 use log4rs::encode::Encode;
 
-#[cfg(not(feature="no_service"))]
+#[cfg(not(feature = "no_service"))]
 pub fn init_logging() -> Option<Receiver<String>> {
     let pattern = "{d(%Y-%m-%d %H:%M:%S)} | {T} | {({l}):5.5} | {m}{n}";
     let requests = FileAppender::builder()
@@ -16,21 +16,23 @@ pub fn init_logging() -> Option<Receiver<String>> {
         .build("agent.log")
         .unwrap();
     let (sender, receiver) = std::sync::mpsc::sync_channel(4096);
-    let apiappender = ApiAppender::new(
-        Box::new(PatternEncoder::new(pattern)),
-        sender.clone(),
-    );
+    let apiappender = ApiAppender::new(Box::new(PatternEncoder::new(pattern)), sender.clone());
     let config = Config::builder()
         .appender(Appender::builder().build("agent", Box::new(requests)))
         .appender(Appender::builder().build("api", Box::new(apiappender)))
-        .build(Root::builder().appender("agent").appender("api").build(LevelFilter::Debug))
+        .build(
+            Root::builder()
+                .appender("agent")
+                .appender("api")
+                .build(LevelFilter::Debug),
+        )
         .unwrap();
 
     let _handle = log4rs::init_config(config).unwrap();
     Some(receiver)
 }
 
-#[cfg(feature="no_service")]
+#[cfg(feature = "no_service")]
 pub fn init_logging() -> Option<Receiver<String>> {
     use log4rs::append::console::ConsoleAppender;
 
@@ -41,22 +43,23 @@ pub fn init_logging() -> Option<Receiver<String>> {
         .build("agent.log")
         .unwrap();
     let (sender, receiver) = std::sync::mpsc::sync_channel(4096);
-    let apiappender = ApiAppender::new(
-        Box::new(PatternEncoder::new(pattern)),
-        sender.clone(),
-    );
+    let apiappender = ApiAppender::new(Box::new(PatternEncoder::new(pattern)), sender.clone());
     let config = Config::builder()
         .appender(Appender::builder().build("stdout", Box::new(stdout)))
         .appender(Appender::builder().build("agent", Box::new(requests)))
         .appender(Appender::builder().build("api", Box::new(apiappender)))
-        .build(Root::builder().appender("agent").appender("stdout").appender("api").build(LevelFilter::Debug))
+        .build(
+            Root::builder()
+                .appender("agent")
+                .appender("stdout")
+                .appender("api")
+                .build(LevelFilter::Debug),
+        )
         .unwrap();
 
     let _handle = log4rs::init_config(config).unwrap();
     Some(receiver)
 }
-
-
 
 #[derive(Debug)]
 pub struct ApiAppender {

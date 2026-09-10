@@ -36,11 +36,39 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
         NetworkMode::Firewall => {
             let (in_iface_flag, out_iface_flag) = iface_flags(&params.interface);
             // Use -C to check before -I to avoid stacking duplicate rules
-            if run_iptables(&build_iptables_args("-C", "INPUT", &in_iface_flag, "-j", "DROP")).is_err() {
-                run_iptables(&build_iptables_args("-I", "INPUT", &in_iface_flag, "-j", "DROP"))?;
+            if run_iptables(&build_iptables_args(
+                "-C",
+                "INPUT",
+                &in_iface_flag,
+                "-j",
+                "DROP",
+            ))
+            .is_err()
+            {
+                run_iptables(&build_iptables_args(
+                    "-I",
+                    "INPUT",
+                    &in_iface_flag,
+                    "-j",
+                    "DROP",
+                ))?;
             }
-            if run_iptables(&build_iptables_args("-C", "OUTPUT", &out_iface_flag, "-j", "DROP")).is_err() {
-                run_iptables(&build_iptables_args("-I", "OUTPUT", &out_iface_flag, "-j", "DROP"))?;
+            if run_iptables(&build_iptables_args(
+                "-C",
+                "OUTPUT",
+                &out_iface_flag,
+                "-j",
+                "DROP",
+            ))
+            .is_err()
+            {
+                run_iptables(&build_iptables_args(
+                    "-I",
+                    "OUTPUT",
+                    &out_iface_flag,
+                    "-j",
+                    "DROP",
+                ))?;
             }
         }
     }
@@ -57,8 +85,20 @@ fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
         NetworkMode::Firewall => {
             let (in_iface_flag, out_iface_flag) = iface_flags(&params.interface);
             // Best-effort: ignore errors in case the rules were already removed.
-            let _ = run_iptables(&build_iptables_args("-D", "INPUT", &in_iface_flag, "-j", "DROP"));
-            let _ = run_iptables(&build_iptables_args("-D", "OUTPUT", &out_iface_flag, "-j", "DROP"));
+            let _ = run_iptables(&build_iptables_args(
+                "-D",
+                "INPUT",
+                &in_iface_flag,
+                "-j",
+                "DROP",
+            ));
+            let _ = run_iptables(&build_iptables_args(
+                "-D",
+                "OUTPUT",
+                &out_iface_flag,
+                "-j",
+                "DROP",
+            ));
         }
     }
     Ok(())
@@ -75,10 +115,7 @@ fn resolve_interfaces(interface: &Option<String>) -> MoxidizeResult<Vec<String>>
 /// Each flag is either an empty string (match all) or e.g. `"-i eth0"`.
 fn iface_flags(interface: &Option<String>) -> (Option<String>, Option<String>) {
     match interface {
-        Some(name) => (
-            Some(format!("-i {}", name)),
-            Some(format!("-o {}", name)),
-        ),
+        Some(name) => (Some(format!("-i {}", name)), Some(format!("-o {}", name))),
         None => (None, None),
     }
 }

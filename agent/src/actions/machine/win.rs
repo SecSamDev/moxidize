@@ -1,4 +1,7 @@
-use moxidize_core::{err::{MoxidizeError, MoxidizeResult}, parameters::TestParameters};
+use moxidize_core::{
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::TestParameters,
+};
 use windows_erg::system::{restart, PowerActionOptions};
 
 pub fn restart_host(_parameters: &TestParameters) -> MoxidizeResult<()> {

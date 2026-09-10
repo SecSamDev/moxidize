@@ -3,20 +3,23 @@ pub mod shared;
 #[cfg(target_os = "windows")]
 mod win;
 #[cfg(target_os = "windows")]
-pub use win::{start_metric_for_service, start_metric_for_process};
+pub use win::{start_metric_for_process, start_metric_for_service};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{start_metric_for_service, start_metric_for_process};
+pub use linux::{start_metric_for_process, start_metric_for_service};
 
-pub use shared::{stop_metric_for_service, stop_metric_for_process};
+pub use shared::{stop_metric_for_process, stop_metric_for_service};
 
+use crate::common::MetricCalculator;
 use std::{
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
-use crate::common::MetricCalculator;
 
 /// Result of one metrics sample. Returned by `MetricsReader::read`.
 pub(super) enum SampleResult {

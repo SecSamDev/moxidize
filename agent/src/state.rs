@@ -11,10 +11,14 @@ use std::{
 
 use moxidize_core::{api::agent::AppLog, common::hash_params_and_actions, err::MoxidizeResult};
 
-use crate::{common::{CancellationToken, MetricCalculator, StateEffect, StopCommand}, db::{Database, SceneExecutionState}, watchdog::ConnectionWatchdog};
+use crate::{
+    common::{CancellationToken, MetricCalculator, StateEffect, StopCommand},
+    db::{Database, SceneExecutionState},
+    watchdog::ConnectionWatchdog,
+};
 
-pub const SERVER_ADDRESS : &str = env!("SERVER_ADDRESS");
-pub const SERVER_PORT : &str = env!("SERVER_PORT");
+pub const SERVER_ADDRESS: &str = env!("SERVER_ADDRESS");
+pub const SERVER_PORT: &str = env!("SERVER_PORT");
 
 /// Maximum number of simultaneously active WatchLog file-watcher threads.
 pub const MAX_WATCH_HANDLES: usize = 32;
@@ -26,11 +30,11 @@ pub const MAX_METRIC_THREADS: usize = 16;
 pub struct AgentState {
     pub db: Database,
     task_tries: u32,
-    logs : Receiver<String>,
-    app_logs : Receiver<AppLog>,
-    app_logs_s : SyncSender<AppLog>,
-    stopper : SyncSender<StopCommand>,
-    log : Option<String>,
+    logs: Receiver<String>,
+    app_logs: Receiver<AppLog>,
+    app_logs_s: SyncSender<AppLog>,
+    stopper: SyncSender<StopCommand>,
+    log: Option<String>,
     pub watch_handles: BTreeMap<String, Arc<AtomicBool>>,
     pub service_metrics: BTreeMap<String, (Arc<AtomicBool>, Arc<Mutex<MetricCalculator>>)>,
     pub process_metrics: BTreeMap<u32, (Arc<AtomicBool>, Arc<Mutex<MetricCalculator>>)>,
@@ -53,7 +57,7 @@ pub struct AgentState {
 }
 
 impl AgentState {
-    pub fn new(stopper : SyncSender<StopCommand>) -> Self {
+    pub fn new(stopper: SyncSender<StopCommand>) -> Self {
         let db = Database::load();
         let (_, logs) = sync_channel(1);
         let (app_logs_s, app_logs) = sync_channel(1024);
@@ -63,7 +67,7 @@ impl AgentState {
             task_tries: 0,
             logs,
             stopper,
-            log : None,
+            log: None,
             app_logs,
             app_logs_s,
             watch_handles: BTreeMap::new(),
@@ -104,11 +108,16 @@ impl AgentState {
     /// shared `actions::process::run_bounded` helper for anything that spawns
     /// a child process) so `clear_pending_action` can make it stop promptly
     /// instead of only forgetting about it.
-    pub fn spawn_action<F: FnOnce(CancellationToken) -> MoxidizeResult<()> + Send + 'static>(&mut self, f: F) {
+    pub fn spawn_action<F: FnOnce(CancellationToken) -> MoxidizeResult<()> + Send + 'static>(
+        &mut self,
+        f: F,
+    ) {
         let (tx, rx) = sync_channel::<MoxidizeResult<()>>(1);
         let token = CancellationToken::new();
         let token_for_thread = token.clone();
-        std::thread::spawn(move || { let _ = tx.send(f(token_for_thread)); });
+        std::thread::spawn(move || {
+            let _ = tx.send(f(token_for_thread));
+        });
         self.pending_action = Some(rx);
         self.pending_cancel = Some(token);
     }
@@ -128,7 +137,7 @@ impl AgentState {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err(moxidize_core::err::MoxidizeError::Other(
-                        "action thread disconnected before sending result".into()
+                        "action thread disconnected before sending result".into(),
                     ))
                 }
             },
@@ -158,18 +167,18 @@ impl AgentState {
             }
         }
     }
-    pub fn set_log_receiver(&mut self, logs : Receiver<String>) {
+    pub fn set_log_receiver(&mut self, logs: Receiver<String>) {
         self.logs = logs;
     }
     pub fn try_recv_log(&mut self) -> Option<String> {
         loop {
             let log = self.logs.try_recv().ok()?;
             if self.log.is_none() && log.contains("\n") {
-                return Some(log)
+                return Some(log);
             }
             if self.log.is_none() {
                 self.log = Some(log);
-                continue
+                continue;
             }
             let slog = self.log.as_mut()?;
             slog.push_str(&log);
@@ -192,7 +201,7 @@ impl AgentState {
         self.task_tries
     }
 
-    pub fn signal_shutdown(&self, signal : StopCommand) {
+    pub fn signal_shutdown(&self, signal: StopCommand) {
         let _ = self.stopper.send(signal);
     }
     pub fn state_hash(&self) -> u64 {

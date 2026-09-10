@@ -4,15 +4,18 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-use crate::{actions::process::{self, DEFAULT_PROCESS_TIMEOUT}, common::CancellationToken};
+use crate::{
+    actions::process::{self, DEFAULT_PROCESS_TIMEOUT},
+    common::CancellationToken,
+};
 
 pub fn run_script(parameters: &TestParameters, token: &CancellationToken) -> MoxidizeResult<()> {
-    let script = parameters
-        .get(SCRIPT_BODY)
-        .ok_or_else(|| MoxidizeError::InvalidInput(format!("RunScript: missing '{SCRIPT_BODY}'")))?;
-    let script: String = script
-        .try_into()
-        .map_err(|_| MoxidizeError::InvalidInput(format!("RunScript: '{SCRIPT_BODY}' must be a string")))?;
+    let script = parameters.get(SCRIPT_BODY).ok_or_else(|| {
+        MoxidizeError::InvalidInput(format!("RunScript: missing '{SCRIPT_BODY}'"))
+    })?;
+    let script: String = script.try_into().map_err(|_| {
+        MoxidizeError::InvalidInput(format!("RunScript: '{SCRIPT_BODY}' must be a string"))
+    })?;
 
     let shell = parameters
         .get(SCRIPT_SHELL)
@@ -72,7 +75,12 @@ pub fn run_script(parameters: &TestParameters, token: &CancellationToken) -> Mox
             .status();
     }
 
-    let result = process::run_bounded(cmd_builder(&tmp_path), DEFAULT_PROCESS_TIMEOUT, token, false);
+    let result = process::run_bounded(
+        cmd_builder(&tmp_path),
+        DEFAULT_PROCESS_TIMEOUT,
+        token,
+        false,
+    );
     let _ = std::fs::remove_file(&tmp_path);
     let output = result?;
 

@@ -46,7 +46,11 @@ pub struct AuthResponse {
     user_id: String,
 }
 
-async fn connect_user(req: HttpRequest, stream: web::Payload, state: Data<ServerState>) -> impl Responder {
+async fn connect_user(
+    req: HttpRequest,
+    stream: web::Payload,
+    state: Data<ServerState>,
+) -> impl Responder {
     let user_id = match validate_user_session(&req, state.as_ref()).await {
         Ok(v) => v,
         Err(e) => {
@@ -91,7 +95,11 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
         .as_secs() as i64;
     let expires_in = 24 * 60 * 60;
 
-    let role = if state.is_admin_user(&req.username) { PrincipalRole::Admin } else { PrincipalRole::Tester };
+    let role = if state.is_admin_user(&req.username) {
+        PrincipalRole::Admin
+    } else {
+        PrincipalRole::Tester
+    };
     let metadata = TokenMetadata {
         token_type: TokenType::Session,
         agent_id: None,
@@ -124,12 +132,18 @@ async fn reload_scenarios(req: HttpRequest, state: Data<ServerState>) -> impl Re
     }
     match state.services.reload_file_scenarios() {
         Ok(count) => HttpResponse::Ok().json(serde_json::json!({ "loaded": count })),
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e.to_string() })),
+        Err(e) => {
+            HttpResponse::InternalServerError().json(serde_json::json!({ "error": e.to_string() }))
+        }
     }
 }
 
 #[tracing::instrument(skip_all, fields(scenario_id = ?body.scenario_id))]
-async fn quick_run(req: HttpRequest, body: Json<QuickRunConfig>, state: Data<ServerState>) -> impl Responder {
+async fn quick_run(
+    req: HttpRequest,
+    body: Json<QuickRunConfig>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token(&req, state.as_ref()).await {
         log::warn!("quick_run auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -149,7 +163,11 @@ struct ListRunsQuery {
     offset: Option<usize>,
 }
 
-async fn list_runs(req: HttpRequest, query: web::Query<ListRunsQuery>, state: Data<ServerState>) -> impl Responder {
+async fn list_runs(
+    req: HttpRequest,
+    query: web::Query<ListRunsQuery>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token(&req, state.as_ref()).await {
         log::warn!("list_runs auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -158,7 +176,8 @@ async fn list_runs(req: HttpRequest, query: web::Query<ListRunsQuery>, state: Da
     let total = run_ids.len();
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit;
-    let summaries: Vec<_> = run_ids.iter()
+    let summaries: Vec<_> = run_ids
+        .iter()
         .skip(offset)
         .take(limit.unwrap_or(usize::MAX))
         .filter_map(|id| state.services.get_run_summary(id))
@@ -171,7 +190,11 @@ async fn list_runs(req: HttpRequest, query: web::Query<ListRunsQuery>, state: Da
     }))
 }
 
-async fn get_run(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+async fn get_run(
+    req: HttpRequest,
+    run_id: web::Path<String>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token(&req, state.as_ref()).await {
         log::warn!("get_run auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -182,7 +205,11 @@ async fn get_run(req: HttpRequest, run_id: web::Path<String>, state: Data<Server
     }
 }
 
-async fn get_run_tasks(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+async fn get_run_tasks(
+    req: HttpRequest,
+    run_id: web::Path<String>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token(&req, state.as_ref()).await {
         log::warn!("get_run_tasks auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -193,7 +220,11 @@ async fn get_run_tasks(req: HttpRequest, run_id: web::Path<String>, state: Data<
     }
 }
 
-async fn stop_run(req: HttpRequest, run_id: web::Path<String>, state: Data<ServerState>) -> impl Responder {
+async fn stop_run(
+    req: HttpRequest,
+    run_id: web::Path<String>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token(&req, state.as_ref()).await {
         log::warn!("stop_run auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -218,7 +249,10 @@ fn push_to_idle_agents(state: &crate::state::ServerState) {
     if idle_ids.is_empty() {
         return;
     }
-    let registry = state.agent_registry.lock().unwrap_or_else(|p| p.into_inner());
+    let registry = state
+        .agent_registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     for id in &idle_ids {
         if let Some(sender) = registry.get(id) {
             sender.send();
@@ -234,7 +268,11 @@ struct CreateApiKeyRequest {
     role: Option<String>,
 }
 
-async fn create_api_key(req: HttpRequest, body: Json<CreateApiKeyRequest>, state: Data<ServerState>) -> impl Responder {
+async fn create_api_key(
+    req: HttpRequest,
+    body: Json<CreateApiKeyRequest>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
         log::warn!("create_api_key auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -267,7 +305,8 @@ async fn create_api_key(req: HttpRequest, body: Json<CreateApiKeyRequest>, state
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
         log::error!("Failed to create API key: {}", e);
-        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create API key" }));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({ "error": "failed to create API key" }));
     }
     state.token_store.save().await;
 
@@ -286,14 +325,19 @@ struct CreateAgentTokenRequest {
     role: Option<String>,
 }
 
-async fn create_agent_token(req: HttpRequest, body: Json<CreateAgentTokenRequest>, state: Data<ServerState>) -> impl Responder {
+async fn create_agent_token(
+    req: HttpRequest,
+    body: Json<CreateAgentTokenRequest>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
         log::warn!("create_agent_token auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
     }
 
     if body.agent_id.trim().is_empty() {
-        return HttpResponse::BadRequest().json(serde_json::json!({ "error": "agent_id must not be empty" }));
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({ "error": "agent_id must not be empty" }));
     }
 
     let now = SystemTime::now()
@@ -323,12 +367,15 @@ async fn create_agent_token(req: HttpRequest, body: Json<CreateAgentTokenRequest
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
         log::error!("Failed to create agent token: {}", e);
-        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create agent token" }));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({ "error": "failed to create agent token" }));
     }
     state.token_store.save().await;
 
     let role_str: &str = role.into();
-    HttpResponse::Ok().json(serde_json::json!({ "agent_token": key_str, "agent_id": body.agent_id, "role": role_str }))
+    HttpResponse::Ok().json(
+        serde_json::json!({ "agent_token": key_str, "agent_id": body.agent_id, "role": role_str }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,7 +391,11 @@ struct CreateEnrollmentTokenRequest {
     expires_in_secs: Option<i64>,
 }
 
-async fn create_enrollment_token(req: HttpRequest, body: Json<CreateEnrollmentTokenRequest>, state: Data<ServerState>) -> impl Responder {
+async fn create_enrollment_token(
+    req: HttpRequest,
+    body: Json<CreateEnrollmentTokenRequest>,
+    state: Data<ServerState>,
+) -> impl Responder {
     if let Err(e) = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin).await {
         log::warn!("create_enrollment_token auth failed: {}", e);
         return HttpResponse::Forbidden().finish();
@@ -383,7 +434,8 @@ async fn create_enrollment_token(req: HttpRequest, body: Json<CreateEnrollmentTo
 
     if let Err(e) = state.token_store.add_token(token, metadata).await {
         log::error!("Failed to create enrollment token: {}", e);
-        return HttpResponse::InternalServerError().json(serde_json::json!({ "error": "failed to create enrollment token" }));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({ "error": "failed to create enrollment token" }));
     }
     state.token_store.save().await;
 
@@ -397,18 +449,27 @@ async fn create_enrollment_token(req: HttpRequest, body: Json<CreateEnrollmentTo
 }
 
 /// Validate token and require the principal to satisfy `required_role`.
-async fn validate_user_token_role(req: &HttpRequest, state: &ServerState, required_role: PrincipalRole) -> Result<String, AuthError> {
+async fn validate_user_token_role(
+    req: &HttpRequest,
+    state: &ServerState,
+    required_role: PrincipalRole,
+) -> Result<String, AuthError> {
     let token_str = extract_bearer_token(req)?;
     let metadata = state.token_store.validate_token(token_str).await?;
     match metadata.token_type {
         TokenType::Session | TokenType::ApiKey => {}
-        _ => return Err(AuthError::PermissionDenied {
-            reason: "expected Session or ApiKey token".to_string(),
-        }),
+        _ => {
+            return Err(AuthError::PermissionDenied {
+                reason: "expected Session or ApiKey token".to_string(),
+            })
+        }
     }
     if !metadata.role.satisfies(required_role) {
         return Err(AuthError::PermissionDenied {
-            reason: format!("required role {:?}, token has {:?}", required_role, metadata.role),
+            reason: format!(
+                "required role {:?}, token has {:?}",
+                required_role, metadata.role
+            ),
         });
     }
     metadata.user_id.ok_or(AuthError::PermissionDenied {
@@ -416,7 +477,10 @@ async fn validate_user_token_role(req: &HttpRequest, state: &ServerState, requir
     })
 }
 
-async fn validate_user_session(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
+async fn validate_user_session(
+    req: &HttpRequest,
+    state: &ServerState,
+) -> Result<String, AuthError> {
     let token_str = extract_bearer_token(req)?;
     let metadata = state.token_store.validate_token(token_str).await?;
     if metadata.token_type != TokenType::Session {
@@ -435,9 +499,11 @@ async fn validate_user_token(req: &HttpRequest, state: &ServerState) -> Result<S
     let metadata = state.token_store.validate_token(token_str).await?;
     match metadata.token_type {
         TokenType::Session | TokenType::ApiKey => {}
-        _ => return Err(AuthError::PermissionDenied {
-            reason: "expected Session or ApiKey token".to_string(),
-        }),
+        _ => {
+            return Err(AuthError::PermissionDenied {
+                reason: "expected Session or ApiKey token".to_string(),
+            })
+        }
     }
     metadata.user_id.ok_or(AuthError::PermissionDenied {
         reason: "token missing user_id".to_string(),

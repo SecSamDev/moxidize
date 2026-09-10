@@ -8,7 +8,9 @@ pub struct CredentialStore {
 
 impl CredentialStore {
     pub fn new() -> Self {
-        Self { users: HashMap::new() }
+        Self {
+            users: HashMap::new(),
+        }
     }
 
     /// Register a user with a **plaintext** password (hashed with bcrypt before storing).
@@ -21,7 +23,8 @@ impl CredentialStore {
 
     /// Register a user with a pre-computed bcrypt hash (for loading from config files).
     pub fn add_user_hash(&mut self, username: &str, password_hash: &str) {
-        self.users.insert(username.to_string(), password_hash.to_string());
+        self.users
+            .insert(username.to_string(), password_hash.to_string());
     }
 
     /// Verify credentials. Returns Ok(()) on success, Err on failure.
@@ -56,10 +59,12 @@ impl CredentialStore {
     ///   bob:   "$2b$12$..."
     /// ```
     pub fn load_from_file(path: &str) -> MoxidizeResult<Self> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| MoxidizeError::Other(format!("Cannot read credentials file '{}': {}", path, e)))?;
-        let data: serde_yaml::Value = serde_yaml::from_str(&content)
-            .map_err(|e| MoxidizeError::Other(format!("Invalid YAML in credentials file: {}", e)))?;
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            MoxidizeError::Other(format!("Cannot read credentials file '{}': {}", path, e))
+        })?;
+        let data: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
+            MoxidizeError::Other(format!("Invalid YAML in credentials file: {}", e))
+        })?;
         let mut store = Self::new();
         if let Some(users_map) = data.get("users").and_then(|v| v.as_mapping()) {
             for (key, value) in users_map {
@@ -70,7 +75,8 @@ impl CredentialStore {
         }
         if store.users.is_empty() {
             return Err(MoxidizeError::Other(
-                "No users found in credentials file — cannot start without at least one user".to_string(),
+                "No users found in credentials file — cannot start without at least one user"
+                    .to_string(),
             ));
         }
         log::info!("Loaded {} user(s) from credentials file", store.users.len());
@@ -83,10 +89,8 @@ impl CredentialStore {
         if let Ok(path) = std::env::var("CREDENTIALS_FILE") {
             return Self::load_from_file(&path);
         }
-        if let (Ok(user), Ok(pass)) = (
-            std::env::var("ADMIN_USER"),
-            std::env::var("ADMIN_PASSWORD"),
-        ) {
+        if let (Ok(user), Ok(pass)) = (std::env::var("ADMIN_USER"), std::env::var("ADMIN_PASSWORD"))
+        {
             let mut store = Self::new();
             store.add_user_plaintext(&user, &pass)?;
             log::info!("Initialised credential store from ADMIN_USER env var");

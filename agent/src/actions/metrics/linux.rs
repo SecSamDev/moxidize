@@ -9,10 +9,15 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-use crate::{actions::service::get_service_process_id, common::MetricCalculator, state::AgentState};
-use super::{MetricsReader, SampleResult, run_metrics_loop};
+use super::{run_metrics_loop, MetricsReader, SampleResult};
+use crate::{
+    actions::service::get_service_process_id, common::MetricCalculator, state::AgentState,
+};
 
-pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn start_metric_for_service(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let parameters: StartMetricsForService = parameters.try_into()?;
     let stopper = Arc::new(AtomicBool::new(true));
     let service_name = parameters.service_name.clone();
@@ -31,18 +36,32 @@ pub fn start_metric_for_service(parameters: &TestParameters, state: &mut AgentSt
     if let Some((old, _)) = state.service_metrics.get(&service_name) {
         old.store(false, Ordering::Relaxed);
     }
-    state.service_metrics.insert(service_name.clone(), (stopper.clone(), calc.clone()));
+    state
+        .service_metrics
+        .insert(service_name.clone(), (stopper.clone(), calc.clone()));
 
-    log::debug!("Metrics: starting sampling thread for service '{}' ({} active)", service_name, state.service_metrics.len());
-    run_metrics_loop(stopper, calc, parameters.sampling_frequency, LinuxServiceReader {
+    log::debug!(
+        "Metrics: starting sampling thread for service '{}' ({} active)",
         service_name,
-        prev_ticks: 0,
-        prev_instant: std::time::Instant::now(),
-    });
+        state.service_metrics.len()
+    );
+    run_metrics_loop(
+        stopper,
+        calc,
+        parameters.sampling_frequency,
+        LinuxServiceReader {
+            service_name,
+            prev_ticks: 0,
+            prev_instant: std::time::Instant::now(),
+        },
+    );
     Ok(())
 }
 
-pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
+pub fn start_metric_for_process(
+    parameters: &TestParameters,
+    state: &mut AgentState,
+) -> MoxidizeResult<()> {
     let params: StartMetricsForProcess = parameters.try_into()?;
     let pid = params.pid;
     let stopper = Arc::new(AtomicBool::new(true));
@@ -61,14 +80,25 @@ pub fn start_metric_for_process(parameters: &TestParameters, state: &mut AgentSt
     if let Some((old, _)) = state.process_metrics.get(&pid) {
         old.store(false, Ordering::Relaxed);
     }
-    state.process_metrics.insert(pid, (stopper.clone(), calc.clone()));
+    state
+        .process_metrics
+        .insert(pid, (stopper.clone(), calc.clone()));
 
-    log::debug!("Metrics: starting sampling thread for PID {} ({} active)", pid, state.process_metrics.len());
-    run_metrics_loop(stopper, calc, params.sampling_frequency, LinuxProcessReader {
+    log::debug!(
+        "Metrics: starting sampling thread for PID {} ({} active)",
         pid,
-        prev_ticks: 0,
-        prev_instant: std::time::Instant::now(),
-    });
+        state.process_metrics.len()
+    );
+    run_metrics_loop(
+        stopper,
+        calc,
+        params.sampling_frequency,
+        LinuxProcessReader {
+            pid,
+            prev_ticks: 0,
+            prev_instant: std::time::Instant::now(),
+        },
+    );
     Ok(())
 }
 
@@ -114,7 +144,10 @@ impl MetricsReader for LinuxProcessReader {
         let ram = match read_proc_memory(self.pid) {
             Some(r) => r,
             None => {
-                log::warn!("Failed to read memory for pid {}, skipping sample", self.pid);
+                log::warn!(
+                    "Failed to read memory for pid {}, skipping sample",
+                    self.pid
+                );
                 return SampleResult::Skip;
             }
         };
@@ -131,7 +164,11 @@ fn clk_tck() -> u64 {
     *CLK_TCK.get_or_init(|| {
         // SAFETY: sysconf is always safe to call with a valid name constant.
         let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if v > 0 { v as u64 } else { 100 }
+        if v > 0 {
+            v as u64
+        } else {
+            100
+        }
     })
 }
 

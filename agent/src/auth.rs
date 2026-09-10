@@ -22,7 +22,7 @@ pub fn load_agent_token() -> MoxidizeResult<String> {
             .map_err(|e| MoxidizeError::Other(format!("Cannot read token file: {}", e)))?
             .trim()
             .to_string();
-        
+
         if !token.is_empty() {
             log::debug!("Agent token loaded from file: {}", token_path.display());
             return Ok(token);
@@ -55,15 +55,16 @@ pub fn save_agent_token(token: &str) -> MoxidizeResult<PathBuf> {
     let token_path = create_file_path_in_workspace(TOKEN_FILE_NAME);
     std::fs::write(&token_path, token)
         .map_err(|e| MoxidizeError::Other(format!("Cannot write token file: {}", e)))?;
-    
+
     // Set permissions to 0600 on Unix
     #[cfg(unix)]
     {
         use std::fs::Permissions;
         use std::os::unix::fs::PermissionsExt;
         let perms = Permissions::from_mode(0o600);
-        std::fs::set_permissions(&token_path, perms)
-            .map_err(|e| MoxidizeError::Other(format!("Cannot set token file permissions: {}", e)))?;
+        std::fs::set_permissions(&token_path, perms).map_err(|e| {
+            MoxidizeError::Other(format!("Cannot set token file permissions: {}", e))
+        })?;
     }
 
     log::info!("Agent token saved to: {}", token_path.display());

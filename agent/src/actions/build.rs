@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, process::Command};
 
-use moxidize_core::{api::agent::{BuildCommand, BuildResult, BuildTask}, err::{MoxidizeError, MoxidizeResult}};
+use moxidize_core::{
+    api::agent::{BuildCommand, BuildResult, BuildTask},
+    err::{MoxidizeError, MoxidizeResult},
+};
 
 use crate::{api, common::CancellationToken, state::AgentState};
 
@@ -25,9 +28,17 @@ pub fn execute_build(task: &BuildTask, state: &AgentState) -> BuildResult {
 
 fn shell_command(cmd: &str) -> Command {
     #[cfg(target_os = "windows")]
-    { let mut c = Command::new("cmd"); c.args(["/C", cmd]); c }
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    }
     #[cfg(not(target_os = "windows"))]
-    { let mut c = Command::new("sh"); c.args(["-c", cmd]); c }
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    }
 }
 
 fn run_build(task: &BuildTask, state: &AgentState) -> MoxidizeResult<String> {
@@ -77,12 +88,12 @@ fn run_build(task: &BuildTask, state: &AgentState) -> MoxidizeResult<String> {
     }
 
     let artifact_path = output_dir.join(&task.output_artifact_name);
-    let artifact_meta = artifact_path
-        .metadata()
-        .map_err(|e| MoxidizeError::Other(format!(
+    let artifact_meta = artifact_path.metadata().map_err(|e| {
+        MoxidizeError::Other(format!(
             "Expected artifact '{}' not found after build: {}",
             task.output_artifact_name, e
-        )))?;
+        ))
+    })?;
     if !artifact_meta.is_file() {
         return Err(MoxidizeError::Other(format!(
             "Expected artifact '{}' is not a regular file after build",

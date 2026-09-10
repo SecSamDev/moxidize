@@ -1,16 +1,16 @@
 mod agent;
-mod user;
 mod proxy;
+mod user;
 
 #[cfg(test)]
 mod proxy_test;
 
-use std::collections::BTreeMap;
 use actix_web::{web, HttpResponse};
-use moxidize_core::err::MoxidizeError;
 pub use agent::*;
-pub use user::*;
+use moxidize_core::err::MoxidizeError;
 pub use proxy::proxy_config;
+use std::collections::BTreeMap;
+pub use user::*;
 
 /// Newtype wrapper so actix handlers can return `Result<_, ServerError>` and get
 /// correct HTTP status codes automatically (orphan rule: can't impl foreign trait
@@ -62,7 +62,9 @@ async fn health() -> HttpResponse {
 }
 
 /// Prometheus histogram bucket upper bounds (in seconds).
-const HISTO_LES: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+const HISTO_LES: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
 
 #[derive(Default)]
 struct HistoGroup {
@@ -104,12 +106,18 @@ async fn metrics(state: web::Data<crate::state::ServerState>) -> HttpResponse {
     let active_runs = db.runs.len();
     let connected_agents = db.agents.len();
     let registered_agents = db.registered_agents.len();
-    let completed_runs: usize = db.runs.values()
-        .filter(|r| r.run_state == crate::repository::memory::RunState::Completed
-              || r.run_state == crate::repository::memory::RunState::Failed)
+    let completed_runs: usize = db
+        .runs
+        .values()
+        .filter(|r| {
+            r.run_state == crate::repository::memory::RunState::Completed
+                || r.run_state == crate::repository::memory::RunState::Failed
+        })
         .count();
     let total_tasks: usize = db.runs.values().map(|r| r.scenario.tasks.len()).sum();
-    let completed_tasks: usize = db.runs.values()
+    let completed_tasks: usize = db
+        .runs
+        .values()
         .map(|r| r.state.values().map(|s| s.results.len()).sum::<usize>())
         .sum();
 
@@ -207,7 +215,9 @@ async fn metrics(state: web::Data<crate::state::ServerState>) -> HttpResponse {
     }
 
     // per-agent heartbeat age
-    let heartbeat_entries: Vec<(String, f64)> = db.agent_last_seen.iter()
+    let heartbeat_entries: Vec<(String, f64)> = db
+        .agent_last_seen
+        .iter()
         .map(|(agent_id, &last_ms)| {
             let age_secs = (now_ms - last_ms).max(0) as f64 / 1000.0;
             (agent_id.clone(), age_secs)

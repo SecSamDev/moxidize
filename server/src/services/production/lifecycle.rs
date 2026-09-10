@@ -54,7 +54,8 @@ pub(super) fn clear_agent_run_bindings(db: &mut Database, id: &str) {
     let removed_binding_suffix = format!(":agent:{id}");
     for run in db.runs.values_mut() {
         run.reserved_tasks.retain(|_, owner| owner != id);
-        run.pending_spawns.retain(|_, pending| pending.spawner_id != id);
+        run.pending_spawns
+            .retain(|_, pending| pending.spawner_id != id);
         run.scene_agents.retain(|_, owner| owner != id);
         for task in run.scenario.tasks.iter_mut() {
             if task.required_agent_id.as_ref().is_some_and(|req| req == id) {
@@ -91,7 +92,10 @@ pub(super) fn evict_stale_agents(db: &mut Database) {
             log::info!("Evicting stale connected agent: {}", id);
             db.agents.remove(&id);
         } else {
-            log::info!("Clearing grace-period reservations for disconnected agent: {}", id);
+            log::info!(
+                "Clearing grace-period reservations for disconnected agent: {}",
+                id
+            );
         }
         db.agent_runs.remove(&id);
         clear_agent_run_bindings(db, &id);
@@ -188,7 +192,8 @@ pub(super) fn expire_unmatched_tasks(db: &mut Database) {
                 Some(r) => r,
                 None => continue,
             };
-            if run.created_at == 0 || now.saturating_sub(run.created_at) < UNMATCHED_TASK_TIMEOUT_MS {
+            if run.created_at == 0 || now.saturating_sub(run.created_at) < UNMATCHED_TASK_TIMEOUT_MS
+            {
                 continue;
             }
             let lab_slots: Vec<LaboratoryAgentSlot> = run
@@ -205,9 +210,10 @@ pub(super) fn expire_unmatched_tasks(db: &mut Database) {
                         && !run.reserved_tasks.contains_key(&task.id)
                         && run.pending_spawns.get(&task.id).is_none()
                         && !is_server_action(&task.action)
-                        && !db.agents.values().any(|agent| {
-                            matches_task_requirements(agent, task, &lab_slots)
-                        })
+                        && !db
+                            .agents
+                            .values()
+                            .any(|agent| matches_task_requirements(agent, task, &lab_slots))
                 })
                 .map(|t| t.id)
                 .collect()
@@ -285,14 +291,11 @@ const COMPLETED_RUN_RETENTION_MS: i64 = 5 * 60 * 1_000;
 pub(super) fn prune_completed_runs(db: &mut Database) {
     use crate::repository::memory::RunState;
     let now = now_milliseconds();
-    db.runs.retain(|_, run| {
-        match run.run_state {
-            RunState::Completed | RunState::Failed | RunState::Aborted => {
-                run.completed_at
-                    .map_or(true, |t| now - t < COMPLETED_RUN_RETENTION_MS)
-            }
-            RunState::Running => true,
-        }
+    db.runs.retain(|_, run| match run.run_state {
+        RunState::Completed | RunState::Failed | RunState::Aborted => run
+            .completed_at
+            .map_or(true, |t| now - t < COMPLETED_RUN_RETENTION_MS),
+        RunState::Running => true,
     });
 }
 
@@ -304,10 +307,14 @@ mod tests {
     fn register(db: &mut Database, id: &str, last_seen_ms_ago: Option<i64>) {
         db.registered_agents.insert(
             id.to_string(),
-            ConnectAgent { id: id.to_string(), ..Default::default() },
+            ConnectAgent {
+                id: id.to_string(),
+                ..Default::default()
+            },
         );
         if let Some(ago) = last_seen_ms_ago {
-            db.agent_last_seen.insert(id.to_string(), now_milliseconds() - ago);
+            db.agent_last_seen
+                .insert(id.to_string(), now_milliseconds() - ago);
         }
     }
 

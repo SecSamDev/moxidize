@@ -1,23 +1,27 @@
 use actix::{Actor, Addr, AsyncContext, Handler, StreamHandler};
 use actix_web_actors::ws;
-use moxidize_core::api::user_actions::{CreateScenario, QuickRunConfig, StartScenario, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{
+    CreateScenario, QuickRunConfig, StartScenario, UserAction, UserActionResponse,
+};
 
-use crate::{domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog, ConnectAppLog, ConnectAppLogById, ConnectLog, ConnectLogByAgent, DisconnectAppLog, DisconnectLog}, state::ServerState};
+use crate::{
+    domains::connection::{
+        AgentAppLog, AgentCompletionUpdate, AgentLog, ConnectAppLog, ConnectAppLogById, ConnectLog,
+        ConnectLogByAgent, DisconnectAppLog, DisconnectLog,
+    },
+    state::ServerState,
+};
 
 use super::logs::LogServer;
 pub struct UserConnection {
     pub(crate) addr: Addr<LogServer>,
-    pub(crate) state : ServerState,
+    pub(crate) state: ServerState,
     pub(crate) id: String,
 }
 
 impl UserConnection {
-    pub fn new(id : String, state : ServerState, addr : Addr<LogServer>) -> Self {
-        Self {
-            id,
-            addr,
-            state
-        }
+    pub fn new(id: String, state: ServerState, addr: Addr<LogServer>) -> Self {
+        Self { id, addr, state }
     }
 }
 
@@ -63,7 +67,7 @@ impl Handler<AgentCompletionUpdate> for UserConnection {
 impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
     fn finished(&mut self, _ctx: &mut Self::Context) {
         self.addr.do_send(DisconnectLog {
-            id : self.id.clone()
+            id: self.id.clone(),
         });
     }
 
@@ -74,11 +78,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             _ => {
                 ctx.close(None);
                 return;
-            },
+            }
         };
         let data = match data {
             Some(v) => v,
-            None => return
+            None => return,
         };
         log::info!("Received action: {:?}", data);
 
@@ -89,51 +93,59 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
                 self.addr.do_send(ConnectLog {
                     addr,
                     upd,
-                    id :self.id.clone()
+                    id: self.id.clone(),
                 });
-                return
-            },
+                return;
+            }
             UserAction::AgentLogs(s) => {
                 let upd = ctx.address().recipient();
                 let addr = ctx.address().recipient();
                 self.addr.do_send(ConnectLogByAgent {
                     addr,
                     upd,
-                    agent : s.agent,
-                    id :self.id.clone()
+                    agent: s.agent,
+                    id: self.id.clone(),
                 });
-                return
-            },
+                return;
+            }
             UserAction::AppLogs(s) => {
                 let addr = ctx.address().recipient();
                 self.addr.do_send(ConnectAppLogById {
                     addr,
-                    agent : s.agent,
-                    id :self.id.clone()
+                    agent: s.agent,
+                    id: self.id.clone(),
                 });
-                return
-            },
+                return;
+            }
             UserAction::AppLogsAll => {
                 let addr = ctx.address();
                 self.addr.do_send(ConnectAppLog {
-                    addr : addr.recipient(),
-                    id :self.id.clone()
+                    addr: addr.recipient(),
+                    id: self.id.clone(),
                 });
-                return
-            },
+                return;
+            }
             UserAction::StopAgentLogs => {
-                self.addr.do_send(DisconnectLog { id: self.id.clone() });
-                return
-            },
+                self.addr.do_send(DisconnectLog {
+                    id: self.id.clone(),
+                });
+                return;
+            }
             UserAction::StopAppLogs => {
-                self.addr.do_send(DisconnectAppLog { id: self.id.clone() });
-                return
-            },
+                self.addr.do_send(DisconnectAppLog {
+                    id: self.id.clone(),
+                });
+                return;
+            }
             UserAction::NoLogs => {
-                self.addr.do_send(DisconnectLog { id: self.id.clone() });
-                self.addr.do_send(DisconnectAppLog { id: self.id.clone() });
-                return
-            },
+                self.addr.do_send(DisconnectLog {
+                    id: self.id.clone(),
+                });
+                self.addr.do_send(DisconnectAppLog {
+                    id: self.id.clone(),
+                });
+                return;
+            }
             UserAction::Report(run_id) => generate_report(run_id, &self.state),
             UserAction::BackupDB(v) => backup_db(v, &self.state),
             UserAction::StartScenario(v) => start_scenario(v, &self.state),
@@ -149,7 +161,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             UserAction::CreateScenario(v) => create_scenario(v, &self.state),
             UserAction::ReloadScenarios => reload_scenarios(&self.state),
             UserAction::ResyncTestingScenario(id) => resync_testing_scenario(id, &self.state),
-            _ => return
+            _ => return,
         };
         if let Some(res) = res {
             match serde_json::to_vec(&res) {
@@ -160,12 +172,14 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
     }
 }
 
-fn backup_db(location : String, state: &ServerState) -> Option<UserActionResponse> {
+fn backup_db(location: String, state: &ServerState) -> Option<UserActionResponse> {
     let res = state.services.backup_db(&location);
     Some(UserActionResponse::BackupDB(res))
 }
-fn create_scenario(create : CreateScenario, state: &ServerState) -> Option<UserActionResponse> {
-    let res = state.services.create_testing_scenario(create.id, &create.base_id);
+fn create_scenario(create: CreateScenario, state: &ServerState) -> Option<UserActionResponse> {
+    let res = state
+        .services
+        .create_testing_scenario(create.id, &create.base_id);
     Some(UserActionResponse::CreateScenario(res))
 }
 
@@ -177,15 +191,17 @@ fn list_runs(state: &ServerState) -> Option<UserActionResponse> {
     let runs = state.services.list_run_summaries();
     Some(UserActionResponse::ListRuns(runs))
 }
-fn stop_scenario(state : &ServerState) -> Option<UserActionResponse> {
+fn stop_scenario(state: &ServerState) -> Option<UserActionResponse> {
     let res = state.services.stop_testing_scenario();
     Some(UserActionResponse::StopScenario(res))
 }
-fn start_scenario(scenario : StartScenario, state : &ServerState) -> Option<UserActionResponse> {
-    let res = state.services.start_scenario_with_lab(scenario.id, scenario.lab);
+fn start_scenario(scenario: StartScenario, state: &ServerState) -> Option<UserActionResponse> {
+    let res = state
+        .services
+        .start_scenario_with_lab(scenario.id, scenario.lab);
     Some(UserActionResponse::StartScenario(res))
 }
-fn start_scenario_all_labs(scenario : String, state : &ServerState) -> Option<UserActionResponse> {
+fn start_scenario_all_labs(scenario: String, state: &ServerState) -> Option<UserActionResponse> {
     let res = state.services.start_scenario_all_labs(scenario);
     Some(UserActionResponse::StartScenarioAllLabs(res))
 }
@@ -193,11 +209,11 @@ fn quick_run(config: QuickRunConfig, state: &ServerState) -> Option<UserActionRe
     let res = state.services.quick_run(config);
     Some(UserActionResponse::QuickRunStarted(res))
 }
-fn list_scenarios(state : &ServerState) -> Option<UserActionResponse> {
+fn list_scenarios(state: &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_scenarios();
     Some(UserActionResponse::EnumerateScenarios(scenarios))
 }
-fn list_testing_scenarios(state : &ServerState) -> Option<UserActionResponse> {
+fn list_testing_scenarios(state: &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_testing_scenarios();
     Some(UserActionResponse::EnumerateTestingScenarios(scenarios))
 }
@@ -214,10 +230,12 @@ fn resync_testing_scenario(id: String, state: &ServerState) -> Option<UserAction
 fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {
     match state.services.reload_file_scenarios() {
         Ok(count) => Some(UserActionResponse::EnumerateScenarios(
-            state.services.list_scenarios()
+            state
+                .services
+                .list_scenarios()
                 .into_iter()
                 .take(count)
-                .collect()
+                .collect(),
         )),
         Err(e) => {
             log::warn!("reload_scenarios failed: {}", e);
@@ -227,11 +245,13 @@ fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {
 }
 
 fn process_user_message(msg: &[u8]) -> Option<UserAction> {
-    serde_json::from_slice(msg).map_err(|e| {
-        log::warn!("Failed to parse user message ({} bytes): {e}", msg.len());
-    }).ok()
+    serde_json::from_slice(msg)
+        .map_err(|e| {
+            log::warn!("Failed to parse user message ({} bytes): {e}", msg.len());
+        })
+        .ok()
 }
-fn list_agents(state : &ServerState) -> Option<UserActionResponse> {
+fn list_agents(state: &ServerState) -> Option<UserActionResponse> {
     let scenarios = state.services.list_agents();
     Some(UserActionResponse::EnumerateAgents(scenarios))
 }

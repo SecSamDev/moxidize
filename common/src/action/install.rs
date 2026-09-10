@@ -2,9 +2,12 @@ use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{parameters::{TestParameter, TestParameters}, err::{MoxidizeError, MoxidizeResult}};
+use crate::{
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::{TestParameter, TestParameters},
+};
 
-use super::{names::*, get_timeout_field};
+use super::{get_timeout_field, names::*};
 
 const SKIP_FIELDS: [&str; 2] = [INSTALLER_LOCATION, INSTALL_ERROR];
 
@@ -77,7 +80,7 @@ impl TryFrom<&TestParameters> for InstallWithErrorParameters {
         let install_parameters = get_install_parameters_field(params)?;
 
         let error = get_install_error(params)?;
-        
+
         let mut parameters = BTreeMap::new();
 
         for (name, param) in install_parameters {
@@ -109,19 +112,17 @@ impl TryFrom<TestParameters> for InstallParameters {
     }
 }
 
-
-pub fn get_installer_field(parameters : &TestParameters) -> MoxidizeResult<String> {
+pub fn get_installer_field(parameters: &TestParameters) -> MoxidizeResult<String> {
     Ok(parameters
         .get(INSTALLER_LOCATION)
-        .ok_or(format!(
-            "Installer name {:?} not found",
-            INSTALLER_LOCATION
-        ))?
+        .ok_or(format!("Installer name {:?} not found", INSTALLER_LOCATION))?
         .try_into()
         .map_err(|_| "Invalid parameter type, expected String".to_string())?)
 }
 
-pub fn get_install_parameters_field(parameters : &TestParameters) -> MoxidizeResult<&BTreeMap<String, TestParameter>> {
+pub fn get_install_parameters_field(
+    parameters: &TestParameters,
+) -> MoxidizeResult<&BTreeMap<String, TestParameter>> {
     Ok(parameters
         .get(INSTALL_PARAMETERS)
         .ok_or(format!(
@@ -132,7 +133,7 @@ pub fn get_install_parameters_field(parameters : &TestParameters) -> MoxidizeRes
         .map_err(|_| "Invalid parameter type, expected Obj".to_string())?)
 }
 
-pub fn get_install_error(parameters : &TestParameters) -> MoxidizeResult<i32> {
+pub fn get_install_error(parameters: &TestParameters) -> MoxidizeResult<i32> {
     Ok(parameters
         .get(INSTALL_ERROR)
         .ok_or(format!(

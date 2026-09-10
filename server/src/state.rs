@@ -7,7 +7,10 @@ use std::{
 use actix::Addr;
 use moxidize_core::scenario::TestScenario;
 
-use crate::{actors::logs::LogServer, services::{ServerServices, auth::TokenStore, credentials::CredentialStore}};
+use crate::{
+    actors::logs::LogServer,
+    services::{auth::TokenStore, credentials::CredentialStore, ServerServices},
+};
 
 /// Type-erased handle that pushes a `TryDispatch` message to an agent actor.
 /// Storing it as a closure avoids a circular import between `state` and `actors`.
@@ -29,8 +32,8 @@ pub type AgentRegistry = Arc<Mutex<BTreeMap<String, TryDispatchSender>>>;
 #[derive(Clone)]
 pub struct ServerState {
     pub log_server: Addr<LogServer>,
-    pub services : Arc<dyn ServerServices>,
-    pub scenarios : Arc<RwLock<Vec<TestScenario>>>,
+    pub services: Arc<dyn ServerServices>,
+    pub scenarios: Arc<RwLock<Vec<TestScenario>>>,
     pub token_store: Arc<dyn TokenStore>,
     pub credentials: Arc<RwLock<CredentialStore>>,
     /// Registry for pushing tasks to idle connected agents without polling.
@@ -44,6 +47,8 @@ pub struct ServerState {
 impl ServerState {
     /// Returns true if `username` has the Admin role.
     pub fn is_admin_user(&self, username: &str) -> bool {
-        self.admin_users.iter().any(|u| u.eq_ignore_ascii_case(username))
+        self.admin_users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(username))
     }
 }

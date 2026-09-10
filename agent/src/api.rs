@@ -1,10 +1,17 @@
-use std::{io::{Read, Write}, path::PathBuf, sync::OnceLock};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    sync::OnceLock,
+};
 
 use moxidize_core::err::{MoxidizeError, MoxidizeResult};
 use reqwest::Certificate;
 
-use crate::{common::CancellationToken, state::{SERVER_ADDRESS, SERVER_PORT}, sys_info::get_system_uuid};
-
+use crate::{
+    common::CancellationToken,
+    state::{SERVER_ADDRESS, SERVER_PORT},
+    sys_info::get_system_uuid,
+};
 
 /// CA certificate compiled into the binary at build time (zero-config fallback).
 const COMPILED_CA_CERT: &[u8] = include_bytes!(env!("CA_CERT"));
@@ -24,7 +31,11 @@ pub fn ca_cert_pem() -> &'static [u8] {
                     log::info!("TLS: using CA cert from MOXIDIZE_CA_CERT={}", path);
                     return bytes;
                 }
-                Err(e) => log::warn!("TLS: could not read MOXIDIZE_CA_CERT='{}': {} — trying fallbacks", path, e),
+                Err(e) => log::warn!(
+                    "TLS: could not read MOXIDIZE_CA_CERT='{}': {} — trying fallbacks",
+                    path,
+                    e
+                ),
             }
         }
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -79,8 +90,13 @@ fn instance_client() -> MoxidizeResult<reqwest::blocking::Client> {
         // request for legitimately large/slow installer downloads.
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(300))
-        .add_root_certificate(Certificate::from_pem(ca_cert_pem()).map_err(|e| MoxidizeError::Other(format!("Invalid pem for ca.crt: {}", e)))?);
-    agent.build().map_err(|e| MoxidizeError::Other(e.to_string()))
+        .add_root_certificate(
+            Certificate::from_pem(ca_cert_pem())
+                .map_err(|e| MoxidizeError::Other(format!("Invalid pem for ca.crt: {}", e)))?,
+        );
+    agent
+        .build()
+        .map_err(|e| MoxidizeError::Other(e.to_string()))
 }
 
 pub fn download_file(file_name: &str, token: &CancellationToken) -> MoxidizeResult<PathBuf> {
@@ -101,7 +117,13 @@ pub fn download_file(file_name: &str, token: &CancellationToken) -> MoxidizeResu
         return Ok(cached);
     }
     let auth_token = crate::auth::load_agent_token()?;
-    log::info!("Downloading '{}' from https://{}:{}/_agent/file/{}", file_name, SERVER_ADDRESS, SERVER_PORT, file_name);
+    log::info!(
+        "Downloading '{}' from https://{}:{}/_agent/file/{}",
+        file_name,
+        SERVER_ADDRESS,
+        SERVER_PORT,
+        file_name
+    );
     let mut last_err = MoxidizeError::Unknown;
     for attempt in 0..4u32 {
         if token.is_cancelled() {
@@ -109,7 +131,13 @@ pub fn download_file(file_name: &str, token: &CancellationToken) -> MoxidizeResu
         }
         if attempt > 0 {
             let delay_secs = 1u64 << (attempt - 1); // 1, 2, 4 seconds
-            log::warn!("Download '{}' attempt {} failed; retrying in {}s: {}", file_name, attempt, delay_secs, last_err);
+            log::warn!(
+                "Download '{}' attempt {} failed; retrying in {}s: {}",
+                file_name,
+                attempt,
+                delay_secs,
+                last_err
+            );
             std::thread::sleep(std::time::Duration::from_secs(delay_secs));
         }
         match download_file_with_auth(file_name, &auth_token, token) {
@@ -130,32 +158,52 @@ fn cached_download_path(destination: &std::path::Path) -> Option<PathBuf> {
     destination.exists().then(|| destination.to_path_buf())
 }
 
-fn download_file_with_auth(file_name: &str, token: &str, cancel: &CancellationToken) -> MoxidizeResult<PathBuf> {
+fn download_file_with_auth(
+    file_name: &str,
+    token: &str,
+    cancel: &CancellationToken,
+) -> MoxidizeResult<PathBuf> {
     let destination = std::env::current_dir().unwrap_or_default().join(file_name);
     let tmp_path = destination.with_extension("tmp");
-    let file_url = format!("https://{}:{}/_agent/file/{}", SERVER_ADDRESS, SERVER_PORT, file_name);
+    let file_url = format!(
+        "https://{}:{}/_agent/file/{}",
+        SERVER_ADDRESS, SERVER_PORT, file_name
+    );
     let agent_id = get_system_uuid()?;
     let res = http_client()
         .get(&file_url)
         .header("Authorization", format!("Bearer {}", token))
         .header("Agent-Id", agent_id)
         .send()
-        .map_err(|e| MoxidizeError::Io(format!("Network error downloading '{}': {}", file_name, e)))?;
+        .map_err(|e| {
+            MoxidizeError::Io(format!("Network error downloading '{}': {}", file_name, e))
+        })?;
     let mut res = match res.error_for_status() {
         Ok(v) => v,
         Err(e) => {
             let status = e.status();
-            return Err(if matches!(status, Some(s) if s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN) {
-                MoxidizeError::Unauthorized(format!("Not authorized to download '{}'", file_name))
-            } else if matches!(status, Some(s) if s == reqwest::StatusCode::NOT_FOUND) {
-                MoxidizeError::NotFound(format!("File '{}' not found on server", file_name))
-            } else {
-                MoxidizeError::Io(format!("Server error downloading '{}': {}", file_name, e))
-            });
+            return Err(
+                if matches!(status, Some(s) if s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN)
+                {
+                    MoxidizeError::Unauthorized(format!(
+                        "Not authorized to download '{}'",
+                        file_name
+                    ))
+                } else if matches!(status, Some(s) if s == reqwest::StatusCode::NOT_FOUND) {
+                    MoxidizeError::NotFound(format!("File '{}' not found on server", file_name))
+                } else {
+                    MoxidizeError::Io(format!("Server error downloading '{}': {}", file_name, e))
+                },
+            );
         }
     };
-    let mut file = std::fs::File::create(&tmp_path)
-        .map_err(|e| MoxidizeError::Other(format!("Cannot create temp file for {}: {}", destination.to_str().unwrap_or_default(), e)))?;
+    let mut file = std::fs::File::create(&tmp_path).map_err(|e| {
+        MoxidizeError::Other(format!(
+            "Cannot create temp file for {}: {}",
+            destination.to_str().unwrap_or_default(),
+            e
+        ))
+    })?;
     let mut buffer = vec![0; 1024];
     loop {
         if cancel.is_cancelled() {
@@ -166,34 +214,58 @@ fn download_file_with_auth(file_name: &str, token: &str, cancel: &CancellationTo
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(MoxidizeError::Other(format!("Cannot read download file response: {}", e)));
+                return Err(MoxidizeError::Other(format!(
+                    "Cannot read download file response: {}",
+                    e
+                )));
             }
         };
         if readed == 0 {
-            break
+            break;
         }
         if let Err(e) = file.write(&buffer[0..readed]) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(MoxidizeError::Other(format!("Cannot write to downloaded file: {}", e)));
+            return Err(MoxidizeError::Other(format!(
+                "Cannot write to downloaded file: {}",
+                e
+            )));
         }
     }
     if let Err(e) = std::fs::rename(&tmp_path, &destination) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(MoxidizeError::Other(format!("Cannot finalize download for {}: {}", file_name, e)));
+        return Err(MoxidizeError::Other(format!(
+            "Cannot finalize download for {}: {}",
+            file_name, e
+        )));
     }
     Ok(destination)
 }
 
-pub fn upload_file(file_name : &str, location : PathBuf) -> MoxidizeResult<()> {
+pub fn upload_file(file_name: &str, location: PathBuf) -> MoxidizeResult<()> {
     let token = crate::auth::load_agent_token()?;
     upload_file_with_auth(file_name, location, &token)
 }
 
-fn upload_file_with_auth(file_name : &str, location : PathBuf, token: &str) -> MoxidizeResult<()> {
-    let file_url = format!("https://{}:{}/_agent/file/{}", SERVER_ADDRESS, SERVER_PORT, file_name);
-    let mut file = std::fs::File::open(&location).map_err(|e| MoxidizeError::Other(format!("Cannot open file {}: {}", location.to_str().unwrap_or_default(), e)))?;
+fn upload_file_with_auth(file_name: &str, location: PathBuf, token: &str) -> MoxidizeResult<()> {
+    let file_url = format!(
+        "https://{}:{}/_agent/file/{}",
+        SERVER_ADDRESS, SERVER_PORT, file_name
+    );
+    let mut file = std::fs::File::open(&location).map_err(|e| {
+        MoxidizeError::Other(format!(
+            "Cannot open file {}: {}",
+            location.to_str().unwrap_or_default(),
+            e
+        ))
+    })?;
     let mut buffer = Vec::with_capacity(100_000);
-    file.read_to_end(&mut buffer).map_err(|e| MoxidizeError::Other(format!("Cannot read file {}: {}", location.to_str().unwrap_or_default(), e)))?;
+    file.read_to_end(&mut buffer).map_err(|e| {
+        MoxidizeError::Other(format!(
+            "Cannot read file {}: {}",
+            location.to_str().unwrap_or_default(),
+            e
+        ))
+    })?;
     let agent_id = get_system_uuid()?;
     let res = http_client()
         .post(&file_url)
@@ -204,7 +276,12 @@ fn upload_file_with_auth(file_name : &str, location : PathBuf, token: &str) -> M
         .map_err(|e| MoxidizeError::Other(format!("Error uploading file {}: {}", file_name, e)))?;
     let _res = match res.error_for_status() {
         Ok(v) => v,
-        Err(e) => return Err(MoxidizeError::Other(format!("Error uploading file {}: {}", file_name, e)))
+        Err(e) => {
+            return Err(MoxidizeError::Other(format!(
+                "Error uploading file {}: {}",
+                file_name, e
+            )))
+        }
     };
     Ok(())
 }

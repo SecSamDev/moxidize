@@ -1,10 +1,19 @@
-use moxidize_core::{action::names::{APP_FOLDER_PATH, ENV_VAR_NAME, ENV_VAR_VALUE, ENV_VARS_MAP}, err::{MoxidizeError, MoxidizeResult}, parameters::{TestParameter, TestParameters}};
+use moxidize_core::{
+    action::names::{APP_FOLDER_PATH, ENV_VARS_MAP, ENV_VAR_NAME, ENV_VAR_VALUE},
+    err::{MoxidizeError, MoxidizeResult},
+    parameters::{TestParameter, TestParameters},
+};
 
 pub fn clean_tmp_folder() -> MoxidizeResult<()> {
     let temp_dir = std::env::current_dir().unwrap_or_default().join("temp");
     if temp_dir.exists() {
-        std::fs::remove_dir_all(&temp_dir)
-            .map_err(|e| MoxidizeError::Io(format!("Cannot clean temp folder {}: {}", temp_dir.display(), e)))?;
+        std::fs::remove_dir_all(&temp_dir).map_err(|e| {
+            MoxidizeError::Io(format!(
+                "Cannot clean temp folder {}: {}",
+                temp_dir.display(),
+                e
+            ))
+        })?;
     }
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| MoxidizeError::Io(format!("Cannot recreate temp folder: {}", e)))?;
@@ -15,15 +24,23 @@ pub fn clean_tmp_folder() -> MoxidizeResult<()> {
 pub fn clean_app_folder(parameters: &TestParameters) -> MoxidizeResult<()> {
     let folder = parameters
         .get(APP_FOLDER_PATH)
-        .and_then(|p| { let r: Result<&str, _> = p.try_into(); r.ok().map(|v: &str| v.to_string()) })
+        .and_then(|p| {
+            let r: Result<&str, _> = p.try_into();
+            r.ok().map(|v: &str| v.to_string())
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_default().join("app_temp").to_string_lossy().to_string()
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join("app_temp")
+                .to_string_lossy()
+                .to_string()
         });
     let path = std::path::PathBuf::from(&folder);
     if path.exists() {
-        std::fs::remove_dir_all(&path)
-            .map_err(|e| MoxidizeError::Io(format!("Cannot clean app folder {}: {}", path.display(), e)))?;
+        std::fs::remove_dir_all(&path).map_err(|e| {
+            MoxidizeError::Io(format!("Cannot clean app folder {}: {}", path.display(), e))
+        })?;
     }
     std::fs::create_dir_all(&path)
         .map_err(|e| MoxidizeError::Io(format!("Cannot recreate app folder: {}", e)))?;
@@ -47,7 +64,8 @@ pub fn set_app_env_vars(parameters: &TestParameters) -> MoxidizeResult<()> {
         .try_into()
         .map_err(|_| MoxidizeError::Other("'vars' must be an object".to_string()))?;
     for (k, v) in map {
-        let value: String = v.try_into()
+        let value: String = v
+            .try_into()
             .map(|s: &str| s.to_string())
             .unwrap_or_default();
         std::env::set_var(k, &value);

@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{err::MoxidizeError, parameters::TestParameters};
 
-use super::{get_duration_field, get_string_field, names::{NETWORK_INTERFACE, NETWORK_MODE, TASK_TIMEOUT}};
+use super::{
+    get_duration_field, get_string_field,
+    names::{NETWORK_INTERFACE, NETWORK_MODE, TASK_TIMEOUT},
+};
 
 /// How the network disruption is applied on the agent host.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -56,6 +59,10 @@ impl TryFrom<&TestParameters> for NetworkParameters {
 
         let duration = get_duration_field(params, TASK_TIMEOUT).ok();
 
-        Ok(NetworkParameters { interface, mode, duration })
+        Ok(NetworkParameters {
+            interface,
+            mode,
+            duration,
+        })
     }
 }

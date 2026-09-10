@@ -2,8 +2,8 @@ use std::{io, time::Duration};
 
 use clap::Parser;
 
-mod cli;
 mod auth;
+mod cli;
 mod output;
 mod transport;
 mod tui;
@@ -34,8 +34,18 @@ fn main() -> io::Result<()> {
             }
             return Ok(());
         }
-        if let crate::cli::Commands::CreateEnrollmentToken { role, max_uses, expires_in_secs } = command {
-            if let Err(e) = crate::cli::run_create_enrollment_token_command(role, max_uses, expires_in_secs, cli.json) {
+        if let crate::cli::Commands::CreateEnrollmentToken {
+            role,
+            max_uses,
+            expires_in_secs,
+        } = command
+        {
+            if let Err(e) = crate::cli::run_create_enrollment_token_command(
+                role,
+                max_uses,
+                expires_in_secs,
+                cli.json,
+            ) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
@@ -53,7 +63,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    let client = transport::connect_client(Duration::from_secs_f32(0.05))
-        .map_err(io::Error::other)?;
+    let client =
+        transport::connect_client(Duration::from_secs_f32(0.05)).map_err(io::Error::other)?;
     tui::run_tui(client)
 }

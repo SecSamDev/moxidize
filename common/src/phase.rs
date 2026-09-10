@@ -1,30 +1,30 @@
 use std::time::Duration;
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
-use crate::{action::TestActionType, parameters::TestParameters, err::MoxidizeResult};
+use crate::{action::TestActionType, err::MoxidizeResult, parameters::TestParameters};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub enum PhaseActor {
     Server,
     #[default]
-    Agent
+    Agent,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestPhase {
     /// Max duration of this phase to be set as invalid
-    pub timeout : Duration,
+    pub timeout: Duration,
     /// The one who performs the action
-    pub actor : PhaseActor,
+    pub actor: PhaseActor,
     /// Action to be performed
-    pub action : TestActionType,
+    pub action: TestActionType,
     /// Parameters used by the action
-    pub parameters : TestParameters
+    pub parameters: TestParameters,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TestPhaseResult {
-    pub data : TestParameters,
-    pub result : MoxidizeResult<()>,
-    pub duration : Duration
+    pub data: TestParameters,
+    pub result: MoxidizeResult<()>,
+    pub duration: Duration,
 }
