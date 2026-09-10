@@ -20,6 +20,16 @@ impl MemoryRepository {
     }
 }
 
+impl super::Repository for MemoryRepository {
+    fn db(&self) -> &Arc<Mutex<Database>> {
+        &self.db
+    }
+
+    fn scenarios(&self) -> &Arc<RwLock<Vec<TestScenario>>> {
+        &self.scenarios
+    }
+}
+
 pub use moxidize_core::api::run::RunState;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
