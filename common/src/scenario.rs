@@ -1,11 +1,20 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    de::{self, MapAccess, Visitor},
+    ser::SerializeMap,
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 
-use crate::{action::{CustomAction, TestActionType}, api::agent::{AgentRole, Arch, Os}, common::*, parameters::ScenarioParameters, variables::ScenarioVariables};
+use crate::{
+    action::{CustomAction, TestActionType},
+    api::agent::{AgentRole, Arch, Os},
+    common::*,
+    parameters::ScenarioParameters,
+    variables::ScenarioVariables,
+};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SceneExecutionStrategy {
     /// Run the task on every matching agent in parallel (one task copy per agent).
     Broadcast,
@@ -15,6 +24,105 @@ pub enum SceneExecutionStrategy {
     /// Run on exactly one matching agent (first to claim the binding key).
     #[default]
     Singleton,
+    /// Run on a random subset of matching agents sized to `pct`% of the
+    /// matching fleet (rounded up, minimum 1 if any agent matches and `pct > 0`).
+    Percentage(u8),
+}
+
+const STRATEGY_BROADCAST: &str = "broadcast";
+const STRATEGY_ITERATE: &str = "iterate";
+const STRATEGY_SINGLETON: &str = "singleton";
+const STRATEGY_PERCENTAGE: &str = "percentage";
+const STRATEGY_VARIANTS: &[&str] = &[
+    STRATEGY_BROADCAST,
+    STRATEGY_ITERATE,
+    STRATEGY_SINGLETON,
+    STRATEGY_PERCENTAGE,
+];
+
+// Manual (de)serialization rather than `#[serde(rename_all = "snake_case")]`:
+// serde_yaml 0.9's derive-generated enum deserializer only accepts non-unit
+// variants via a `!tag value` YAML tag, not a plain `{ percentage: 30 }`
+// mapping — confirmed by a round-trip test. Unit variants keep serializing as
+// the same bare lowercase strings the derive macro produced, preserving
+// on-disk compatibility with existing scenario YAML.
+impl Serialize for SceneExecutionStrategy {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            SceneExecutionStrategy::Broadcast => serializer.serialize_str(STRATEGY_BROADCAST),
+            SceneExecutionStrategy::Iterate => serializer.serialize_str(STRATEGY_ITERATE),
+            SceneExecutionStrategy::Singleton => serializer.serialize_str(STRATEGY_SINGLETON),
+            SceneExecutionStrategy::Percentage(pct) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(STRATEGY_PERCENTAGE, pct)?;
+                map.end()
+            }
+        }
+    }
+}
+
+struct SceneExecutionStrategyVisitor;
+
+impl<'de> Visitor<'de> for SceneExecutionStrategyVisitor {
+    type Value = SceneExecutionStrategy;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            formatter,
+            "\"{STRATEGY_BROADCAST}\", \"{STRATEGY_ITERATE}\", \"{STRATEGY_SINGLETON}\", or a map {{ {STRATEGY_PERCENTAGE}: <0-100> }}"
+        )
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        let lower = v.to_lowercase();
+        match lower.as_str() {
+            STRATEGY_BROADCAST => Ok(SceneExecutionStrategy::Broadcast),
+            STRATEGY_ITERATE => Ok(SceneExecutionStrategy::Iterate),
+            STRATEGY_SINGLETON => Ok(SceneExecutionStrategy::Singleton),
+            other => Err(de::Error::unknown_variant(other, STRATEGY_VARIANTS)),
+        }
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.visit_str(&v)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let key: String = map.next_key()?.ok_or_else(|| {
+            de::Error::custom(format!("expected a single \"{STRATEGY_PERCENTAGE}\" key"))
+        })?;
+        if key != STRATEGY_PERCENTAGE {
+            return Err(de::Error::unknown_field(&key, &[STRATEGY_PERCENTAGE]));
+        }
+        let pct: u8 = map.next_value()?;
+        if pct > 100 {
+            return Err(de::Error::custom(format!(
+                "\"{STRATEGY_PERCENTAGE}\" must be between 0 and 100, got {pct}"
+            )));
+        }
+        Ok(SceneExecutionStrategy::Percentage(pct))
+    }
+}
+
+impl<'de> Deserialize<'de> for SceneExecutionStrategy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(SceneExecutionStrategyVisitor)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,7 +161,10 @@ impl SceneMachineTargetSpec {
     }
 
     pub fn common_required_os(&self) -> Option<Os> {
-        let mut iter = self.environments.iter().filter_map(|environment| environment.os.clone());
+        let mut iter = self
+            .environments
+            .iter()
+            .filter_map(|environment| environment.os.clone());
         let first = iter.next()?;
         if iter.all(|os| os == first) {
             Some(first)
@@ -147,16 +258,23 @@ impl From<TestActionType> for TestPhase {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestScene {
-    pub name : String,
+    pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub description : String,
-    pub phases : Vec<TestPhase>,
+    pub description: String,
+    pub phases: Vec<TestPhase>,
     #[serde(default)]
-    pub execution : SceneExecutionRequirements,
-    #[serde(default = "default_timeout", deserialize_with = "deserialize_null_default")]
-    pub timeout : Duration,
-    #[serde(default = "default_timeout", deserialize_with = "deserialize_duration", serialize_with = "serialize_duration")]
-    pub phase_timeout : Duration
+    pub execution: SceneExecutionRequirements,
+    #[serde(
+        default = "default_timeout",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub timeout: Duration,
+    #[serde(
+        default = "default_timeout",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "serialize_duration"
+    )]
+    pub phase_timeout: Duration,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -200,26 +318,26 @@ pub struct BuildConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestScenario {
     /// Name of the scenario and identificator
-    pub name : String,
+    pub name: String,
     /// Friendly description of the scenario
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub description : String,
+    pub description: String,
     /// Variables to auto replace text when parsing a scenario file
-    pub variables : ScenarioVariables,
+    pub variables: ScenarioVariables,
     /// Execution parameters
-    pub parameters : ScenarioParameters,
+    pub parameters: ScenarioParameters,
     /// List of scenes
-    pub scenes : Vec<TestScene>,
+    pub scenes: Vec<TestScene>,
     /// Reusable scene execution profiles referenced by `execution.targets`.
     #[serde(default)]
     pub machine_profiles: BTreeMap<String, SceneMachineTargetSpec>,
     /// Custom actions with parameter overriding
-    pub actions : Vec<CustomAction>,
+    pub actions: Vec<CustomAction>,
     /// Actions to be performed for each scene
-    pub scene_preparation : ScenePreparation,
+    pub scene_preparation: ScenePreparation,
     /// List of required files to be download before the testing begins
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub files : Vec<String>,
+    pub files: Vec<String>,
     /// Optional trigger definitions used to auto-start this scenario when software versions are reported.
     #[serde(default)]
     pub triggers: Vec<VersionTrigger>,
@@ -317,7 +435,11 @@ pub struct VersionTrigger {
     pub version_allowlist: Vec<String>,
     #[serde(default)]
     pub environment_matrix: Vec<VersionEnvironmentRule>,
-    #[serde(default = "default_timeout", deserialize_with = "deserialize_duration", serialize_with = "serialize_duration")]
+    #[serde(
+        default = "default_timeout",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "serialize_duration"
+    )]
     pub cooldown: Duration,
 }
 
@@ -341,27 +463,31 @@ pub struct EnvironmentSelector {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScenePreparation {
-    #[serde(default = "default_timeout", deserialize_with = "deserialize_duration", serialize_with = "serialize_duration")]
-    pub phase_timeout : Duration,
+    #[serde(
+        default = "default_timeout",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "serialize_duration"
+    )]
+    pub phase_timeout: Duration,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub cleanup : ScenePreparationActions,
+    pub cleanup: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub before : ScenePreparationActions,
+    pub before: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub after_first : ScenePreparationActions,
+    pub after_first: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub before_last : ScenePreparationActions,
+    pub before_last: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub after : ScenePreparationActions,
+    pub after: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub before_phase : ScenePreparationActions,
+    pub before_phase: ScenePreparationActions,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub after_phase : ScenePreparationActions
+    pub after_phase: ScenePreparationActions,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScenePreparationActions {
-    pub actions : Vec<TestActionType>
+    pub actions: Vec<TestActionType>,
 }
 
 impl TestScenario {
@@ -384,16 +510,24 @@ impl TestScenario {
                 // Inject lab.files entries as global variables so ${key} resolves to the lab-specific file path.
                 for (key, path) in &l.files {
                     if merged.global.contains_key(key) {
-                        log::warn!("Lab file key '{}' overwrites an existing scenario variable", key);
+                        log::warn!(
+                            "Lab file key '{}' overwrites an existing scenario variable",
+                            key
+                        );
                     }
-                    merged.global.insert(key, crate::parameters::TestParameter::Text(path.clone()));
+                    merged
+                        .global
+                        .insert(key, crate::parameters::TestParameter::Text(path.clone()));
                 }
                 merged
             }
         }
     }
 
-    pub fn resolve_scene_machine_targets(&self, scene: &TestScene) -> Option<SceneMachineTargetSpec> {
+    pub fn resolve_scene_machine_targets(
+        &self,
+        scene: &TestScene,
+    ) -> Option<SceneMachineTargetSpec> {
         let targets = scene.execution.targets.as_ref()?;
 
         match targets {
@@ -442,18 +576,43 @@ mod tst {
     use super::*;
 
     #[test]
+    pub fn should_round_trip_percentage_execution_strategy_through_yaml() {
+        let target: SceneMachineTargetSpec =
+            serde_yaml::from_str("strategy:\n  percentage: 30\n").unwrap();
+        assert_eq!(target.strategy, SceneExecutionStrategy::Percentage(30));
+
+        let serialized = serde_yaml::to_string(&target).unwrap();
+        let round_tripped: SceneMachineTargetSpec = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(
+            round_tripped.strategy,
+            SceneExecutionStrategy::Percentage(30)
+        );
+    }
+
+    #[test]
+    pub fn should_reject_out_of_range_percentage() {
+        let result: Result<SceneMachineTargetSpec, _> =
+            serde_yaml::from_str("strategy:\n  percentage: 150\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
     pub fn should_parse_basic_scenario() {
         let file_content = std::fs::read_to_string("./src/basic_scenario.yaml").unwrap();
-        let basic_scene : TestScenario = serde_yaml::from_str(&file_content).unwrap();
-        assert_eq!(Duration::from_secs(10), basic_scene.scene_preparation.phase_timeout);
+        let basic_scene: TestScenario = serde_yaml::from_str(&file_content).unwrap();
+        assert_eq!(
+            Duration::from_secs(10),
+            basic_scene.scene_preparation.phase_timeout
+        );
     }
 
     #[test]
     pub fn should_parse_all_scenario_templates() {
         // Verify every .yaml file in the top-level scenarios/ directory parses without error.
         let scenarios_dir = std::path::Path::new("../scenarios");
-        let entries = std::fs::read_dir(scenarios_dir)
-            .expect("scenarios/ directory not found — run tests from the workspace root or common/ crate");
+        let entries = std::fs::read_dir(scenarios_dir).expect(
+            "scenarios/ directory not found — run tests from the workspace root or common/ crate",
+        );
         let mut parsed = 0;
         for entry in entries {
             let path = entry.unwrap().path();
@@ -466,7 +625,10 @@ mod tst {
                 .unwrap_or_else(|e| panic!("Parse error in {}: {}", path.display(), e));
             parsed += 1;
         }
-        assert!(parsed > 0, "No .yaml files found in scenarios/ — check the path");
+        assert!(
+            parsed > 0,
+            "No .yaml files found in scenarios/ — check the path"
+        );
     }
 
     #[test]
@@ -531,19 +693,39 @@ laboratories:
         let merged_params = scenario.merge_parameters_with_lab(Some(lab));
         let merged_vars = scenario.merge_variables_with_lab(Some(lab));
 
-        let version: &str = merged_params.global.get("version").unwrap().try_into().unwrap();
+        let version: &str = merged_params
+            .global
+            .get("version")
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(version, "2.0");
 
-        let global_var: &str = merged_vars.global.get("global_var").unwrap().try_into().unwrap();
+        let global_var: &str = merged_vars
+            .global
+            .get("global_var")
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(global_var, "overridden");
 
         // Lab files are injected as global variables
-        let installer: &str = merged_vars.global.get("installer").unwrap().try_into().unwrap();
+        let installer: &str = merged_vars
+            .global
+            .get("installer")
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(installer, "app-lab.exe");
 
         // No-lab path is unchanged
         let base_params = scenario.merge_parameters_with_lab(None);
-        let base_version: &str = base_params.global.get("version").unwrap().try_into().unwrap();
+        let base_version: &str = base_params
+            .global
+            .get("version")
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(base_version, "1.0");
         drop(TestParameter::Null); // suppress unused import warning
     }
@@ -575,8 +757,14 @@ laboratories:
             strategy: Default::default(),
             execution_once: false,
             environments: vec![
-                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
-                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
+                SceneMachineEnvironment {
+                    os: Some(Os::Windows),
+                    ..Default::default()
+                },
+                SceneMachineEnvironment {
+                    os: Some(Os::Windows),
+                    ..Default::default()
+                },
             ],
         };
         assert_eq!(spec.common_required_os(), Some(Os::Windows));
@@ -589,8 +777,14 @@ laboratories:
             strategy: Default::default(),
             execution_once: false,
             environments: vec![
-                SceneMachineEnvironment { os: Some(Os::Windows), ..Default::default() },
-                SceneMachineEnvironment { os: Some(Os::Linux), ..Default::default() },
+                SceneMachineEnvironment {
+                    os: Some(Os::Windows),
+                    ..Default::default()
+                },
+                SceneMachineEnvironment {
+                    os: Some(Os::Linux),
+                    ..Default::default()
+                },
             ],
         };
         assert!(spec.common_required_os().is_none());
@@ -615,7 +809,9 @@ scenes:
 "#,
         )
         .unwrap();
-        assert!(scenario.resolve_scene_machine_targets(&scenario.scenes[0]).is_none());
+        assert!(scenario
+            .resolve_scene_machine_targets(&scenario.scenes[0])
+            .is_none());
     }
 
     #[test]
@@ -647,8 +843,13 @@ scenes:
         )
         .unwrap();
 
-        let resolved = scenario.resolve_scene_machine_targets(&scenario.scenes[0]).unwrap();
-        assert_eq!(resolved.effective_strategy(), SceneExecutionStrategy::Singleton);
+        let resolved = scenario
+            .resolve_scene_machine_targets(&scenario.scenes[0])
+            .unwrap();
+        assert_eq!(
+            resolved.effective_strategy(),
+            SceneExecutionStrategy::Singleton
+        );
         assert_eq!(resolved.environments.len(), 1);
         assert_eq!(resolved.environments[0].arch.len(), 2);
     }

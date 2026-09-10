@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use moxidize_core::{
     action::TestActionType,
     api::agent::{AgentRole, ConnectAgent, Os, RoleRuntimeConfig, VmTemplate},
-    scenario::{LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, TestScenario},
+    scenario::{
+        LaboratoryAgentSlot, SceneExecutionStrategy, SceneMachineEnvironment, TestScenario,
+    },
     tasks::AgentTask,
 };
 
@@ -13,7 +15,10 @@ const AGENT_ROLE_PATTERNS_ENV: &str = "AGENT_ROLE_PATTERNS";
 const ROLE_DEFAULT_CONFIGS_ENV: &str = "ROLE_DEFAULT_CONFIGS";
 
 pub(super) fn is_server_action(action: &TestActionType) -> bool {
-    matches!(action, TestActionType::HttpRequest | TestActionType::HttpResponse)
+    matches!(
+        action,
+        TestActionType::HttpRequest | TestActionType::HttpResponse
+    )
 }
 
 pub(super) fn has_task_result(run: &ActiveRun, task_id: u32) -> bool {
@@ -30,7 +35,11 @@ pub(super) fn matches_task_requirements(
     if task.required_role != agent.role {
         return false;
     }
-    if task.required_agent_id.as_ref().is_some_and(|required| required != &agent.id) {
+    if task
+        .required_agent_id
+        .as_ref()
+        .is_some_and(|required| required != &agent.id)
+    {
         return false;
     }
     let os_matches = match &task.required_os {
@@ -49,7 +58,9 @@ pub(super) fn matches_task_requirements(
         return false;
     }
     if !lab_agent_slots.is_empty()
-        && !lab_agent_slots.iter().any(|slot| matches_agent_slot(agent, slot))
+        && !lab_agent_slots
+            .iter()
+            .any(|slot| matches_agent_slot(agent, slot))
     {
         return false;
     }
@@ -67,7 +78,10 @@ pub(super) fn matches_agent_slot(agent: &ConnectAgent, slot: &LaboratoryAgentSlo
         return false;
     }
     slot.tags.iter().all(|tag| {
-        agent.tags.iter().any(|agent_tag| agent_tag.eq_ignore_ascii_case(tag))
+        agent
+            .tags
+            .iter()
+            .any(|agent_tag| agent_tag.eq_ignore_ascii_case(tag))
     })
 }
 
@@ -225,9 +239,49 @@ pub(super) fn template_for_os(agent: &ConnectAgent, os: &Option<Os>) -> Option<S
         .map(|v| v.id.clone())
 }
 
+/// Computes how many agents a `Percentage(pct)` task should target out of
+/// `total` matching agents: `ceil(total * pct / 100)`, minimum 1 whenever
+/// `total > 0` and `pct > 0`.
+pub(super) fn select_percentage_agent_count(total: usize, pct: u8) -> usize {
+    if total == 0 || pct == 0 {
+        return 0;
+    }
+    let count = (total * pct as usize).div_ceil(100);
+    count.max(1).min(total)
+}
+
+/// Collects every agent matching `task`'s requirements, in the `BTreeMap`'s
+/// natural (agent-id-sorted) iteration order.
+fn collect_matching_agents<'a>(
+    agents: &'a BTreeMap<String, ConnectAgent>,
+    task: &AgentTask,
+    lab_agent_slots: &[LaboratoryAgentSlot],
+) -> Vec<&'a ConnectAgent> {
+    agents
+        .values()
+        .filter(|agent| matches_task_requirements(agent, task, lab_agent_slots))
+        .collect()
+}
+
+/// Clones `task` once per agent in `matching_agents`, binding each clone to
+/// its agent, and appends the results to `expanded`.
+fn push_agent_bound_tasks(
+    task: &AgentTask,
+    matching_agents: Vec<&ConnectAgent>,
+    expanded: &mut Vec<AgentTask>,
+) {
+    for agent in matching_agents {
+        let mut clone = task.clone();
+        clone.required_agent_id = Some(agent.id.clone());
+        clone.binding_key = format!("scene:{}:agent:{}", task.scene_id, agent.id);
+        expanded.push(clone);
+    }
+}
+
 pub(super) fn expand_agent_targeted_tasks(
     calculated: &mut crate::domains::scenario::CalculatedScenario,
     agents: &BTreeMap<String, ConnectAgent>,
+    rng: &mut impl rand::Rng,
 ) {
     let lab_agent_slots: Vec<LaboratoryAgentSlot> = calculated
         .lab
@@ -242,24 +296,34 @@ pub(super) fn expand_agent_targeted_tasks(
             SceneExecutionStrategy::Broadcast | SceneExecutionStrategy::Iterate
                 if !task.target_environments.is_empty() && task.required_role.is_executor() =>
             {
-                let mut matching_agents: Vec<&ConnectAgent> = agents
-                    .values()
-                    .filter(|agent| matches_task_requirements(agent, &task, &lab_agent_slots))
-                    .collect();
+                let mut matching_agents = collect_matching_agents(agents, &task, &lab_agent_slots);
+                if matching_agents.is_empty() {
+                    expanded.push(task);
+                    continue;
+                }
                 matching_agents.sort_by(|left, right| left.id.cmp(&right.id));
 
+                push_agent_bound_tasks(&task, matching_agents, &mut expanded);
+            }
+            SceneExecutionStrategy::Percentage(pct)
+                if !task.target_environments.is_empty() && task.required_role.is_executor() =>
+            {
+                use rand::seq::SliceRandom;
+
+                let mut matching_agents = collect_matching_agents(agents, &task, &lab_agent_slots);
                 if matching_agents.is_empty() {
                     expanded.push(task);
                     continue;
                 }
 
-                for agent in matching_agents {
-                    let mut clone = task.clone();
-                    clone.required_agent_id = Some(agent.id.clone());
-                    clone.binding_key =
-                        format!("scene:{}:agent:{}", task.scene_id, agent.id);
-                    expanded.push(clone);
-                }
+                // No pre-shuffle sort here: `shuffle` immediately discards
+                // any input ordering, so sorting first would be wasted work.
+                let select_count = select_percentage_agent_count(matching_agents.len(), pct);
+                matching_agents.shuffle(rng);
+                matching_agents.truncate(select_count);
+                matching_agents.sort_by(|left, right| left.id.cmp(&right.id));
+
+                push_agent_bound_tasks(&task, matching_agents, &mut expanded);
             }
             _ => expanded.push(task),
         }
@@ -277,17 +341,16 @@ pub(super) fn build_calculated_scenario(
     lab_id: Option<&str>,
 ) -> crate::domains::scenario::CalculatedScenario {
     let lab = lab_id.and_then(|id| scenario.get_laboratory(id));
-    let mut calculated =
-        crate::domains::scenario::CalculatedScenario::from_scenario(scenario, lab);
-    expand_agent_targeted_tasks(&mut calculated, agents);
+    let mut calculated = crate::domains::scenario::CalculatedScenario::from_scenario(scenario, lab);
+    expand_agent_targeted_tasks(&mut calculated, agents, &mut rand::thread_rng());
     calculated
 }
 
 #[cfg(test)]
 mod tst {
+    use super::*;
     use moxidize_core::api::agent::{AgentCapabilities, Arch};
     use moxidize_core::scenario::SceneMachineEnvironment;
-    use super::*;
 
     fn make_agent(id: &str, hostname: &str) -> ConnectAgent {
         ConnectAgent {
@@ -382,5 +445,70 @@ mod tst {
         assert!(matches_machine_environment(&agent, &env));
         env.tags = vec!["prod".into(), "us".into()];
         assert!(!matches_machine_environment(&agent, &env));
+    }
+
+    // ── expand_agent_targeted_tasks (Percentage strategy) ─────────────────────
+
+    fn make_agents(count: usize) -> BTreeMap<String, ConnectAgent> {
+        (0..count)
+            .map(|i| {
+                let id = format!("agent-{i}");
+                (id.clone(), make_agent(&id, &format!("host-{i}")))
+            })
+            .collect()
+    }
+
+    fn make_percentage_task(pct: u8) -> moxidize_core::tasks::AgentTask {
+        moxidize_core::tasks::AgentTask {
+            execution_strategy: SceneExecutionStrategy::Percentage(pct),
+            target_environments: vec![SceneMachineEnvironment::default()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn should_select_correct_agent_count_for_percentage_strategy() {
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let agents = make_agents(10);
+        let mut calculated = crate::domains::scenario::CalculatedScenario {
+            tasks: vec![make_percentage_task(30)],
+            ..Default::default()
+        };
+        let mut rng = StdRng::seed_from_u64(42);
+
+        expand_agent_targeted_tasks(&mut calculated, &agents, &mut rng);
+
+        assert_eq!(calculated.tasks.len(), 3);
+        let ids: std::collections::BTreeSet<_> = calculated
+            .tasks
+            .iter()
+            .map(|t| {
+                t.required_agent_id
+                    .clone()
+                    .expect("task must be bound to an agent")
+            })
+            .collect();
+        assert_eq!(
+            ids.len(),
+            3,
+            "each selected task must target a distinct agent"
+        );
+    }
+
+    #[test]
+    fn should_select_at_least_one_agent_for_nonzero_percentage_of_small_fleet() {
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let agents = make_agents(3);
+        let mut calculated = crate::domains::scenario::CalculatedScenario {
+            tasks: vec![make_percentage_task(10)],
+            ..Default::default()
+        };
+        let mut rng = StdRng::seed_from_u64(1);
+
+        expand_agent_targeted_tasks(&mut calculated, &agents, &mut rng);
+
+        assert_eq!(calculated.tasks.len(), 1);
     }
 }

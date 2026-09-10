@@ -2243,6 +2243,7 @@ dependencies = [
  "httpmock",
  "log",
  "moxidize-core",
+ "rand 0.8.8",
  "reqwest",
  "rhai",
  "rustls 0.22.4",

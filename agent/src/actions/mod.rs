@@ -1,30 +1,38 @@
 use std::time::Duration;
 
 use moxidize_core::{
-    action::{names::{ENV_VAR_NAME, ENV_VARS_MAP}, wait::WaitParameters, TestActionType},
+    action::{
+        names::{ENV_VARS_MAP, ENV_VAR_NAME},
+        wait::WaitParameters,
+        TestActionType,
+    },
     err::{MoxidizeError, MoxidizeResult},
     parameters::{TestParameter, TestParameters},
 };
 
-use crate::{common::{now_milliseconds, AgentTaskInternal}, state::AgentState};
+use crate::{
+    common::{now_milliseconds, AgentTaskInternal},
+    state::AgentState,
+};
 
-pub mod installation;
-pub mod service;
-pub mod machine;
-pub mod network;
-pub mod workspace;
-pub mod watchlog;
-pub mod upload;
-pub mod download;
-pub mod execute;
-pub mod metrics;
-pub mod spawn;
+pub mod assert_file;
 pub mod build;
 pub mod condition;
-pub mod assert_file;
-pub mod script;
-pub mod registry;
+pub mod download;
+pub mod execute;
+pub mod installation;
+pub mod machine;
+pub mod metrics;
+pub mod network;
 pub mod process;
+pub mod registry;
+pub mod script;
+pub mod service;
+pub mod session;
+pub mod spawn;
+pub mod upload;
+pub mod watchlog;
+pub mod workspace;
 
 /// Returned by `execute_action` to let the caller distinguish an in-progress
 /// async action from a synchronously completed one.
@@ -127,21 +135,27 @@ pub fn execute_action(
         TestActionType::Install => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move |token| installation::execute_install(&params, &effects_tx, &token));
+            state.spawn_action(move |token| {
+                installation::execute_install(&params, &effects_tx, &token)
+            });
             return ActionResult::Pending;
         }
 
         TestActionType::Uninstall => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move |token| installation::execute_uninstall(&params, &effects_tx, &token));
+            state.spawn_action(move |token| {
+                installation::execute_uninstall(&params, &effects_tx, &token)
+            });
             return ActionResult::Pending;
         }
 
         TestActionType::InstallWithError => {
             let params = parameters.clone();
             let effects_tx = state.state_effects_tx.clone();
-            state.spawn_action(move |token| installation::execute_install_with_error(&params, &effects_tx, &token));
+            state.spawn_action(move |token| {
+                installation::execute_install_with_error(&params, &effects_tx, &token)
+            });
             return ActionResult::Pending;
         }
 
@@ -161,11 +175,33 @@ pub fn execute_action(
             let params = parameters.clone();
             let spawn_commands = {
                 let role_config = state.db.get_role_config();
-                role_config.vm_spawn_templates.iter()
+                role_config
+                    .vm_spawn_templates
+                    .iter()
                     .map(|t| (t.id.clone(), t.command.clone()))
                     .collect()
             };
-            state.spawn_action(move |token| spawn::spawn_vm_with_commands(&params, spawn_commands, &token));
+            state.spawn_action(move |token| {
+                spawn::spawn_vm_with_commands(&params, spawn_commands, &token)
+            });
+            return ActionResult::Pending;
+        }
+
+        TestActionType::StartUserSession => {
+            let params = parameters.clone();
+            state.spawn_action(move |token| session::start_user_session(&params, &token));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::CloseUserSession => {
+            let params = parameters.clone();
+            state.spawn_action(move |token| session::close_user_session(&params, &token));
+            return ActionResult::Pending;
+        }
+
+        TestActionType::DisruptProcessKill => {
+            let params = parameters.clone();
+            state.spawn_action(move |token| process::disrupt_process_kill(&params, &token));
             return ActionResult::Pending;
         }
 
@@ -185,7 +221,9 @@ pub fn execute_action(
             let res = workspace::set_app_env_vars(&parameters);
             if res.is_ok() {
                 if let Some(vars) = parameters.get(ENV_VARS_MAP) {
-                    if let Ok(map) = <&std::collections::BTreeMap<String, TestParameter>>::try_from(vars) {
+                    if let Ok(map) =
+                        <&std::collections::BTreeMap<String, TestParameter>>::try_from(vars)
+                    {
                         for name in map.keys() {
                             state.db.add_managed_env_var(name.clone());
                         }
@@ -209,12 +247,6 @@ pub fn execute_action(
         }
         TestActionType::DeleteEnvVar => workspace::delete_env_var(&parameters),
         TestActionType::ResetAppEnvVars => workspace::reset_app_env_vars(&parameters),
-        TestActionType::StartUserSession => Err(MoxidizeError::InvalidInput(
-            "StartUserSession is not implemented on this agent".into(),
-        )),
-        TestActionType::CloseUserSession => Err(MoxidizeError::InvalidInput(
-            "CloseUserSession is not implemented on this agent".into(),
-        )),
         TestActionType::Null => Ok(()),
         TestActionType::HttpRequest => Err(MoxidizeError::InvalidInput(
             "HttpRequest is not implemented on this agent".into(),
@@ -223,11 +255,21 @@ pub fn execute_action(
             "HttpResponse is not implemented on this agent".into(),
         )),
         TestActionType::WatchLog => watchlog::start_listening_to_file_changes(&parameters, state),
-        TestActionType::WatchLogStop => watchlog::stop_listening_to_file_changes(&parameters, state),
-        TestActionType::StartMetricsForProcess => metrics::start_metric_for_process(&parameters, state),
-        TestActionType::StopMetricsForProcess => metrics::stop_metric_for_process(&parameters, state),
-        TestActionType::StartMetricsForService => metrics::start_metric_for_service(&parameters, state),
-        TestActionType::StopMetricsForService => metrics::stop_metric_for_service(&parameters, state),
+        TestActionType::WatchLogStop => {
+            watchlog::stop_listening_to_file_changes(&parameters, state)
+        }
+        TestActionType::StartMetricsForProcess => {
+            metrics::start_metric_for_process(&parameters, state)
+        }
+        TestActionType::StopMetricsForProcess => {
+            metrics::stop_metric_for_process(&parameters, state)
+        }
+        TestActionType::StartMetricsForService => {
+            metrics::start_metric_for_service(&parameters, state)
+        }
+        TestActionType::StopMetricsForService => {
+            metrics::stop_metric_for_service(&parameters, state)
+        }
         TestActionType::DisruptNetworkStart => network::disrupt_network_start(&parameters),
         TestActionType::DisruptNetworkStop => network::disrupt_network_stop(&parameters),
         TestActionType::AssertFile => assert_file::assert_file(&parameters),
@@ -246,7 +288,10 @@ pub fn execute_action(
         | TestActionType::InstallWithError
         | TestActionType::SpawnVm
         | TestActionType::WaitForCondition
-        | TestActionType::RunScript => unreachable!(),
+        | TestActionType::RunScript
+        | TestActionType::StartUserSession
+        | TestActionType::CloseUserSession
+        | TestActionType::DisruptProcessKill => unreachable!(),
     };
 
     ActionResult::Completed(res)

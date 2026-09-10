@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use moxidize_core::api::user_actions::{CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction, UserActionResponse};
+use moxidize_core::api::user_actions::{
+    CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction, UserActionResponse,
+};
 
 use crate::{
     output::{persist_report, persist_report_json, persist_report_with_template, result_to_string},
@@ -27,7 +29,7 @@ pub enum ApiKeyRole {
 }
 
 impl ApiKeyRole {
-    fn as_wire_str(&self) -> &'static str {
+    pub fn as_wire_str(&self) -> &'static str {
         match self {
             Self::Tester => "tester",
             Self::Admin => "admin",
@@ -39,7 +41,10 @@ impl ApiKeyRole {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "moxidize-cli", about = "Moxidize user interface (TUI + command mode)")]
+#[command(
+    name = "moxidize-cli",
+    about = "Moxidize user interface (TUI + command mode)"
+)]
 pub struct Cli {
     #[arg(long, global = true, help = "Print command responses as JSON")]
     pub json: bool,
@@ -62,8 +67,11 @@ pub enum Commands {
         role: ApiKeyRole,
     },
     CreateAgentToken {
-        #[arg(long, help = "Agent's system UUID: 'cat /etc/machine-id' on Linux, \
-            '(Get-CimInstance Win32_ComputerSystemProduct).UUID' on Windows")]
+        #[arg(
+            long,
+            help = "Agent's system UUID: 'cat /etc/machine-id' on Linux, \
+            '(Get-CimInstance Win32_ComputerSystemProduct).UUID' on Windows"
+        )]
         agent_id: String,
         #[arg(long, value_enum, default_value_t = ApiKeyRole::Tester)]
         role: ApiKeyRole,
@@ -71,9 +79,15 @@ pub enum Commands {
     CreateEnrollmentToken {
         #[arg(long, value_enum, default_value_t = ApiKeyRole::Tester)]
         role: ApiKeyRole,
-        #[arg(long, help = "Maximum number of agents that may self-enroll with this token (unlimited if omitted)")]
+        #[arg(
+            long,
+            help = "Maximum number of agents that may self-enroll with this token (unlimited if omitted)"
+        )]
         max_uses: Option<u32>,
-        #[arg(long, help = "Lifetime of the enrollment token in seconds (never expires if omitted)")]
+        #[arg(
+            long,
+            help = "Lifetime of the enrollment token in seconds (never expires if omitted)"
+        )]
         expires_in_secs: Option<i64>,
     },
     ListAgents,
@@ -96,13 +110,24 @@ pub enum Commands {
     Run {
         #[arg(long, help = "Scenario ID to run")]
         id: Option<String>,
-        #[arg(long, help = "Inline YAML scenario or comma-separated action names (e.g. 'Install,StartService')")]
+        #[arg(
+            long,
+            help = "Inline YAML scenario or comma-separated action names (e.g. 'Install,StartService')"
+        )]
         inline: Option<String>,
         #[arg(long, help = "Lab ID to run against (repeatable for parallel runs)")]
         lab: Vec<String>,
-        #[arg(long, value_name = "KEY=VALUE", help = "Parameter override (repeatable)")]
+        #[arg(
+            long,
+            value_name = "KEY=VALUE",
+            help = "Parameter override (repeatable)"
+        )]
         param: Vec<String>,
-        #[arg(long, value_name = "KEY=VALUE", help = "Variable override (repeatable)")]
+        #[arg(
+            long,
+            value_name = "KEY=VALUE",
+            help = "Variable override (repeatable)"
+        )]
         var: Vec<String>,
     },
     StopScenario,
@@ -121,30 +146,62 @@ pub enum Commands {
     AgentLogs {
         #[arg(long)]
         agent: String,
-        #[arg(long, default_value_t = 30, help = "Seconds to wait for log events before exiting")]
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Seconds to wait for log events before exiting"
+        )]
         timeout_secs: u64,
-        #[arg(long, default_value_t = 0, help = "Maximum log events to receive (0 = unlimited)")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Maximum log events to receive (0 = unlimited)"
+        )]
         max_events: usize,
     },
     AgentLogsAll {
-        #[arg(long, default_value_t = 30, help = "Seconds to wait for log events before exiting")]
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Seconds to wait for log events before exiting"
+        )]
         timeout_secs: u64,
-        #[arg(long, default_value_t = 0, help = "Maximum log events to receive (0 = unlimited)")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Maximum log events to receive (0 = unlimited)"
+        )]
         max_events: usize,
     },
     StopAgentLogs,
     AppLogs {
         #[arg(long)]
         agent: String,
-        #[arg(long, default_value_t = 30, help = "Seconds to wait for log events before exiting")]
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Seconds to wait for log events before exiting"
+        )]
         timeout_secs: u64,
-        #[arg(long, default_value_t = 0, help = "Maximum log events to receive (0 = unlimited)")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Maximum log events to receive (0 = unlimited)"
+        )]
         max_events: usize,
     },
     AppLogsAll {
-        #[arg(long, default_value_t = 30, help = "Seconds to wait for log events before exiting")]
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Seconds to wait for log events before exiting"
+        )]
         timeout_secs: u64,
-        #[arg(long, default_value_t = 0, help = "Maximum log events to receive (0 = unlimited)")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Maximum log events to receive (0 = unlimited)"
+        )]
         max_events: usize,
     },
     StopAppLogs,
@@ -180,7 +237,11 @@ pub fn run_login_command(username: String, password: Option<String>) -> Result<(
     Ok(())
 }
 
-pub fn run_create_api_key_command(label: String, role: ApiKeyRole, as_json: bool) -> Result<(), String> {
+pub fn run_create_api_key_command(
+    label: String,
+    role: ApiKeyRole,
+    as_json: bool,
+) -> Result<(), String> {
     let session_token = crate::auth::load_session_token().map_err(|e| {
         format!(
             "No session token found. Run 'moxidize-cli login --username <admin-user>' first \
@@ -211,7 +272,11 @@ pub fn run_create_api_key_command(label: String, role: ApiKeyRole, as_json: bool
     Ok(())
 }
 
-pub fn run_create_agent_token_command(agent_id: String, role: ApiKeyRole, as_json: bool) -> Result<(), String> {
+pub fn run_create_agent_token_command(
+    agent_id: String,
+    role: ApiKeyRole,
+    as_json: bool,
+) -> Result<(), String> {
     let session_token = crate::auth::load_session_token().map_err(|e| {
         format!(
             "No session token found. Run 'moxidize-cli login --username <admin-user>' first \
@@ -232,7 +297,10 @@ pub fn run_create_agent_token_command(agent_id: String, role: ApiKeyRole, as_jso
     if as_json {
         println!("{}", serde_json::to_string_pretty(&response).unwrap());
     } else {
-        println!("Created agent token (agent_id={}, role={}):", response.agent_id, response.role);
+        println!(
+            "Created agent token (agent_id={}, role={}):",
+            response.agent_id, response.role
+        );
         println!("{}", response.agent_token);
         println!();
         println!("On the target machine, either:");
@@ -303,13 +371,19 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                 run_single_action(client, UserAction::RemoveAgent(id), as_json);
             }
         }
-        Commands::ListScenarios => run_single_action(client, UserAction::EnumerateScenarios, as_json),
+        Commands::ListScenarios => {
+            run_single_action(client, UserAction::EnumerateScenarios, as_json)
+        }
         Commands::ListTestScenarios => {
             run_single_action(client, UserAction::EnumerateTestingScenarios, as_json)
         }
         Commands::StartScenario { id, lab } => {
             if require_non_empty("--id", &id) {
-                run_single_action(client, UserAction::StartScenario(StartScenario { id, lab }), as_json);
+                run_single_action(
+                    client,
+                    UserAction::StartScenario(StartScenario { id, lab }),
+                    as_json,
+                );
             }
         }
         Commands::StartScenarioAllLabs { id } => {
@@ -317,12 +391,22 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                 run_single_action(client, UserAction::StartScenarioAllLabs(id), as_json);
             }
         }
-        Commands::Run { id, inline, lab, param, var } => {
+        Commands::Run {
+            id,
+            inline,
+            lab,
+            param,
+            var,
+        } => {
             if id.as_deref().map(|s| s.trim().is_empty()).unwrap_or(false) {
                 eprintln!("Error: --id must not be empty");
                 return;
             }
-            if inline.as_deref().map(|s| s.trim().is_empty()).unwrap_or(false) {
+            if inline
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(false)
+            {
                 eprintln!("Error: --inline must not be empty");
                 return;
             }
@@ -431,9 +515,11 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                 run_single_action(client, UserAction::BackupDB(name), as_json);
             }
         }
-        Commands::Report { run, format, template } => {
-            run_report_action(client, run, format, template, as_json)
-        }
+        Commands::Report {
+            run,
+            format,
+            template,
+        } => run_report_action(client, run, format, template, as_json),
     }
 }
 
@@ -681,7 +767,11 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::EnumerateAgents(v) => {
             println!("Agents:");
             for item in v {
-                let status = if item.connected { "connected" } else { "disconnected" };
+                let status = if item.connected {
+                    "connected"
+                } else {
+                    "disconnected"
+                };
                 println!(
                     "- {} ({}) [{}] last_seen_ms={:?}",
                     item.agent.id, item.agent.hostname, status, item.last_seen_ms
@@ -737,14 +827,16 @@ fn print_response(response: UserActionResponse, as_json: bool) {
                 );
             }
         }
-        UserActionResponse::CreateScenario(v) => println!("Create scenario {}", result_to_string(v)),
-        UserActionResponse::ResyncTestingScenario(v) => println!("Resync scenario {}", result_to_string(v)),
-        UserActionResponse::Report(rprt) => {
-            match persist_report(&rprt.id, &rprt.report) {
-                Ok(file_name) => println!("Generated report {file_name}"),
-                Err(e) => eprintln!("failed to save report: {e}"),
-            }
+        UserActionResponse::CreateScenario(v) => {
+            println!("Create scenario {}", result_to_string(v))
         }
+        UserActionResponse::ResyncTestingScenario(v) => {
+            println!("Resync scenario {}", result_to_string(v))
+        }
+        UserActionResponse::Report(rprt) => match persist_report(&rprt.id, &rprt.report) {
+            Ok(file_name) => println!("Generated report {file_name}"),
+            Err(e) => eprintln!("failed to save report: {e}"),
+        },
         UserActionResponse::Logs(v) => println!("[{}] {}", v.agent, v.msg),
         UserActionResponse::AppLogs(v) => println!("[{}] {}", v.file, v.msg),
         UserActionResponse::AgentCompletion(v) => println!("completion {}/{}", v.0, v.1),
@@ -760,10 +852,12 @@ mod tests {
     fn should_parse_key_value_pairs_and_skip_malformed_entries() {
         let result = parse_kv_pairs(vec!["a=1".into(), "malformed".into(), "b=2".into()]);
 
-        let expected: std::collections::BTreeMap<String, String> =
-            [("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())]
-                .into_iter()
-                .collect();
+        let expected: std::collections::BTreeMap<String, String> = [
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(result, expected);
     }
 

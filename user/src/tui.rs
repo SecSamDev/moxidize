@@ -97,6 +97,21 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand { name: "backup", description: "Saves the server state <name>", tabs: &[] },
     PaletteCommand {
+        name: "create_api_key",
+        description: "Creates an API key <label> [role] (role defaults to tester; requires an Admin session)",
+        tabs: &[AppTab::Admin],
+    },
+    PaletteCommand {
+        name: "create_agent_token",
+        description: "Creates an agent enrollment token <agent_id> [role] (requires an Admin session)",
+        tabs: &[AppTab::Admin],
+    },
+    PaletteCommand {
+        name: "create_enrollment_token",
+        description: "Creates a self-enroll token [role] [max_uses] [expires_in_secs] (requires an Admin session)",
+        tabs: &[AppTab::Admin],
+    },
+    PaletteCommand {
         name: "report",
         description: "Generates a markdown report [run_id] (uses the selected run on the Runs tab if omitted)",
         tabs: &[],
@@ -113,10 +128,10 @@ const ASCII_ART: &str = r#"
         \/              \/         \/           \/     \/
 "#;
 
-const TAB_TITLES: &[&str] = &["Dashboard", "Agents", "Runs", "Scenarios", "Logs"];
+const TAB_TITLES: &[&str] = &["Dashboard", "Agents", "Runs", "Scenarios", "Logs", "Admin"];
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(PartialEq, Eq, Default, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 enum AppTab {
     #[default]
     Dashboard,
@@ -124,6 +139,7 @@ enum AppTab {
     Runs,
     Scenarios,
     Logs,
+    Admin,
 }
 
 impl AppTab {
@@ -134,6 +150,7 @@ impl AppTab {
             AppTab::Runs => 2,
             AppTab::Scenarios => 3,
             AppTab::Logs => 4,
+            AppTab::Admin => 5,
         }
     }
 
@@ -143,7 +160,8 @@ impl AppTab {
             1 => AppTab::Agents,
             2 => AppTab::Runs,
             3 => AppTab::Scenarios,
-            _ => AppTab::Logs,
+            4 => AppTab::Logs,
+            _ => AppTab::Admin,
         }
     }
 
@@ -210,6 +228,10 @@ struct UserApp {
     palette_query: String,
     palette_selected: usize,
     last_refresh: Instant,
+    /// Result channel for an in-flight background admin job (create_api_key /
+    /// create_agent_token / create_enrollment_token) — these are blocking HTTP
+    /// calls, so they run on a spawned thread instead of the render/input loop.
+    pending_admin_job: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 enum CommandState {
@@ -282,6 +304,7 @@ impl UserApp {
             palette_query: String::new(),
             palette_selected: 0,
             last_refresh: Instant::now(),
+            pending_admin_job: None,
         }
     }
 
@@ -344,6 +367,7 @@ impl UserApp {
             AppTab::Runs => self.render_runs(frame, outer_layout[1]),
             AppTab::Scenarios => self.render_scenarios(frame, outer_layout[1]),
             AppTab::Logs => self.render_logs(frame, outer_layout[1]),
+            AppTab::Admin => self.render_admin(frame, outer_layout[1]),
         }
 
         self.render_console(frame, outer_layout[2]);
@@ -377,17 +401,28 @@ impl UserApp {
     fn render_dashboard(&self, frame: &mut Frame, area: Rect) {
         let connected = self.agents.iter().filter(|a| a.connected).count();
         let total = self.agents.len();
-        let running = self.runs.iter().filter(|r| format!("{:?}", r.state) == "Running").count();
+        let running = self
+            .runs
+            .iter()
+            .filter(|r| format!("{:?}", r.state) == "Running")
+            .count();
         let completed = self
             .runs
             .iter()
             .filter(|r| format!("{:?}", r.state) == "Completed")
             .count();
-        let failed = self.runs.iter().filter(|r| format!("{:?}", r.state) == "Failed").count();
+        let failed = self
+            .runs
+            .iter()
+            .filter(|r| format!("{:?}", r.state) == "Failed")
+            .count();
 
         let mut lines: Vec<Line> = ASCII_ART.trim().lines().map(Line::from).collect();
         lines.push(Line::from(""));
-        lines.push(Line::from(format!("Agents: {}/{} connected", connected, total)));
+        lines.push(Line::from(format!(
+            "Agents: {}/{} connected",
+            connected, total
+        )));
         lines.push(Line::from(format!(
             "Runs: {} total  ({} running, {} completed, {} failed)",
             self.runs.len(),
@@ -396,10 +431,13 @@ impl UserApp {
             failed
         )));
         lines.push(Line::from(""));
-        lines.push(Line::from("Press '/' for the command line, '?' for help, 1-5 to switch tabs."));
+        lines.push(Line::from(
+            "Press '/' for the command line, '?' for help, 1-6 to switch tabs.",
+        ));
 
         frame.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" Dashboard ").style(border_style())),
+            Paragraph::new(lines)
+                .block(Block::bordered().title(" Dashboard ").style(border_style())),
             area,
         );
     }
@@ -439,7 +477,9 @@ impl UserApp {
         ];
         frame.render_widget(
             Table::new(rows, widths)
-                .header(Row::new(vec!["ID", "Hostname", "Role", "OS", "Status", "Last seen"]).bold())
+                .header(
+                    Row::new(vec!["ID", "Hostname", "Role", "OS", "Status", "Last seen"]).bold(),
+                )
                 .block(Block::bordered().title(" Agents ").style(border_style())),
             area,
         );
@@ -500,11 +540,17 @@ impl UserApp {
             Constraint::Percentage(10),
             Constraint::Percentage(10),
         ];
-        let file_block = Block::bordered().title(" File Scenarios ").style(border_style());
+        let file_block = Block::bordered()
+            .title(" File Scenarios ")
+            .style(border_style());
         frame.render_widget(
             Table::new(file_rows, file_widths)
                 .header(Row::new(vec!["Name", "Description", "Scenes", "Labs"]).bold())
-                .block(if file_focused { file_block.blue() } else { file_block }),
+                .block(if file_focused {
+                    file_block.blue()
+                } else {
+                    file_block
+                }),
             split[0],
         );
 
@@ -539,11 +585,19 @@ impl UserApp {
             Constraint::Percentage(5),
             Constraint::Percentage(5),
         ];
-        let testing_block = Block::bordered().title(" Testing Scenarios ").style(border_style());
+        let testing_block = Block::bordered()
+            .title(" Testing Scenarios ")
+            .style(border_style());
         frame.render_widget(
             Table::new(testing_rows, testing_widths)
-                .header(Row::new(vec!["Id", "Base", "Sync", "Description", "Scenes", "Labs"]).bold())
-                .block(if testing_focused { testing_block.blue() } else { testing_block }),
+                .header(
+                    Row::new(vec!["Id", "Base", "Sync", "Description", "Scenes", "Labs"]).bold(),
+                )
+                .block(if testing_focused {
+                    testing_block.blue()
+                } else {
+                    testing_block
+                }),
             split[1],
         );
     }
@@ -569,18 +623,32 @@ impl UserApp {
         );
         frame.render_widget(
             if self.logs_focus == LogsFocus::AgentLogs {
-                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                Table::new(
+                    agent_rows,
+                    [Constraint::Max(10), Constraint::Percentage(100)],
+                )
+                .block(
                     Block::bordered()
                         .style(border_style())
-                        .title(format!(" Agent Logs ({}) ", self.current_agent.as_deref().unwrap_or("-")))
+                        .title(format!(
+                            " Agent Logs ({}) ",
+                            self.current_agent.as_deref().unwrap_or("-")
+                        ))
                         .title_bottom(agent_scroll.as_str())
                         .blue(),
                 )
             } else {
-                Table::new(agent_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
+                Table::new(
+                    agent_rows,
+                    [Constraint::Max(10), Constraint::Percentage(100)],
+                )
+                .block(
                     Block::bordered()
                         .style(border_style())
-                        .title(format!(" Agent Logs ({}) ", self.current_agent.as_deref().unwrap_or("-")))
+                        .title(format!(
+                            " Agent Logs ({}) ",
+                            self.current_agent.as_deref().unwrap_or("-")
+                        ))
                         .title_bottom(agent_scroll.as_str()),
                 )
             },
@@ -598,7 +666,10 @@ impl UserApp {
                 Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-")))
+                        .title(format!(
+                            " App Logs ({}) ",
+                            self.current_app.as_deref().unwrap_or("-")
+                        ))
                         .title_bottom(app_scroll.as_str())
                         .blue(),
                 )
@@ -606,12 +677,122 @@ impl UserApp {
                 Table::new(app_rows, [Constraint::Max(10), Constraint::Percentage(100)]).block(
                     Block::bordered()
                         .style(border_style())
-                        .title(format!(" App Logs ({}) ", self.current_app.as_deref().unwrap_or("-")))
+                        .title(format!(
+                            " App Logs ({}) ",
+                            self.current_app.as_deref().unwrap_or("-")
+                        ))
                         .title_bottom(app_scroll.as_str()),
                 )
             },
             split[1],
         );
+    }
+
+    fn render_admin(&self, frame: &mut Frame, area: Rect) {
+        let lines = vec![
+            Line::from("Admin commands (open the command line with '/'):"),
+            Line::from(""),
+            Line::from("  create_api_key <label> [role]           Create an API key for CI/scripting"),
+            Line::from("  create_agent_token <agent_id> [role]    Create a token for one agent to enroll with"),
+            Line::from("  create_enrollment_token [role] [max_uses] [expires_in_secs]"),
+            Line::from("                                           Create a self-enroll token for any agent"),
+            Line::from("  backup <name>                           Snapshot the server's current state"),
+            Line::from(""),
+            Line::from("role defaults to 'tester' — one of: tester, admin, builder, vm_spawner, version_detector"),
+            Line::from(""),
+            Line::from("Requires an Admin session: run 'moxidize-cli login --username <admin-user>' first."),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" Admin ").style(border_style())),
+            area,
+        );
+    }
+
+    /// Runs a blocking admin job (an HTTP call gated on the loaded session
+    /// token) on a background thread so the render/input loop never stalls,
+    /// and stores the result channel for `check_pending_admin_job` to poll.
+    fn spawn_admin_job<F>(&mut self, job: F)
+    where
+        F: FnOnce() -> String + Send + 'static,
+    {
+        if self.pending_admin_job.is_some() {
+            self.show_text(
+                "An admin command is already running — wait for it to finish.".to_string(),
+            );
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        self.pending_admin_job = Some(rx);
+        self.show_text("Running...".to_string());
+    }
+
+    /// Polled every event-loop tick: surfaces the result of an in-flight
+    /// `spawn_admin_job` once its background thread finishes.
+    fn check_pending_admin_job(&mut self) {
+        let Some(rx) = &self.pending_admin_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(text) => {
+                self.pending_admin_job = None;
+                self.show_text(text);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_admin_job = None;
+                self.show_text("Admin command thread ended unexpectedly.".to_string());
+            }
+        }
+    }
+
+    fn create_api_key(&mut self, label: String, role: crate::cli::ApiKeyRole) {
+        self.spawn_admin_job(move || match crate::auth::load_session_token() {
+            Ok(token) => match crate::transport::create_api_key(&token, &label, role.as_wire_str()) {
+                Ok(resp) => format!("Created API key (role={}): {}", resp.role, resp.api_key),
+                Err(e) => format!("create_api_key failed: {}", format_api_key_error(&e)),
+            },
+            Err(e) => format!(
+                "create_api_key: no session token ({e}). Run 'moxidize-cli login --username <admin-user>' first."
+            ),
+        });
+    }
+
+    fn create_agent_token(&mut self, agent_id: String, role: crate::cli::ApiKeyRole) {
+        self.spawn_admin_job(move || match crate::auth::load_session_token() {
+            Ok(token) => match crate::transport::create_agent_token(&token, &agent_id, role.as_wire_str()) {
+                Ok(resp) => format!(
+                    "Created agent token (agent_id={}, role={}): {}",
+                    resp.agent_id, resp.role, resp.agent_token
+                ),
+                Err(e) => format!("create_agent_token failed: {}", format_api_key_error(&e)),
+            },
+            Err(e) => format!(
+                "create_agent_token: no session token ({e}). Run 'moxidize-cli login --username <admin-user>' first."
+            ),
+        });
+    }
+
+    fn create_enrollment_token(
+        &mut self,
+        role: crate::cli::ApiKeyRole,
+        max_uses: Option<u32>,
+        expires_in_secs: Option<i64>,
+    ) {
+        self.spawn_admin_job(move || match crate::auth::load_session_token() {
+            Ok(token) => match crate::transport::create_enrollment_token(&token, role.as_wire_str(), max_uses, expires_in_secs) {
+                Ok(resp) => format!(
+                    "Created enrollment token (role={}): {}",
+                    resp.role, resp.enrollment_token
+                ),
+                Err(e) => format!("create_enrollment_token failed: {}", format_api_key_error(&e)),
+            },
+            Err(e) => format!(
+                "create_enrollment_token: no session token ({e}). Run 'moxidize-cli login --username <admin-user>' first."
+            ),
+        });
     }
 
     fn render_console(&self, frame: &mut Frame, area: Rect) {
@@ -652,7 +833,7 @@ impl UserApp {
                           q           Quit\n\
                           ?           Toggle this help\n\
                           /           Open command line\n\
-                          1-5         Jump to a tab\n\
+                          1-6         Jump to a tab\n\
                           Tab/S-Tab   Cycle tabs\n\
                           \u{2191} / \u{2193}       Scroll active tab's list / logs\n\
                           \u{2190} / \u{2192}       Switch Agent/App logs focus (Logs tab)\n\
@@ -679,8 +860,11 @@ impl UserApp {
         .split(area);
 
         frame.render_widget(
-            Paragraph::new(format!("/{}", self.palette_query))
-                .block(Block::bordered().title(" Command Line ").style(border_style())),
+            Paragraph::new(format!("/{}", self.palette_query)).block(
+                Block::bordered()
+                    .title(" Command Line ")
+                    .style(border_style()),
+            ),
             layout[0],
         );
 
@@ -695,14 +879,18 @@ impl UserApp {
             }
         });
         frame.render_widget(
-            Table::new(rows, [Constraint::Percentage(40), Constraint::Percentage(60)])
-                .block(Block::bordered().style(border_style())),
+            Table::new(
+                rows,
+                [Constraint::Percentage(40), Constraint::Percentage(60)],
+            )
+            .block(Block::bordered().style(border_style())),
             layout[1],
         );
     }
 
     fn handle_events(&mut self) -> io::Result<()> {
         self.check_executed_command();
+        self.check_pending_admin_job();
         self.maybe_auto_refresh();
         if event::poll(std::time::Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
@@ -745,6 +933,7 @@ impl UserApp {
             KeyCode::Char('3') => self.tab = AppTab::Runs,
             KeyCode::Char('4') => self.tab = AppTab::Scenarios,
             KeyCode::Char('5') => self.tab = AppTab::Logs,
+            KeyCode::Char('6') => self.tab = AppTab::Admin,
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.prev(),
             KeyCode::Up => self.scroll_active(true),
@@ -841,13 +1030,17 @@ impl UserApp {
             AppTab::Agents => scroll_index(&mut self.agents_i, self.agents.len(), up),
             AppTab::Runs => scroll_index(&mut self.runs_i, self.runs.len(), up),
             AppTab::Scenarios => match self.scenarios_focus {
-                ScenarioListFocus::File => scroll_index(&mut self.scenarios_i, self.scenarios.len(), up),
+                ScenarioListFocus::File => {
+                    scroll_index(&mut self.scenarios_i, self.scenarios.len(), up)
+                }
                 ScenarioListFocus::Testing => {
                     scroll_index(&mut self.scenarios_i, self.testing_scenarios.len(), up)
                 }
             },
             AppTab::Logs => match self.logs_focus {
-                LogsFocus::AgentLogs => scroll_index(&mut self.agent_logs_i, self.agent_logs.len(), up),
+                LogsFocus::AgentLogs => {
+                    scroll_index(&mut self.agent_logs_i, self.agent_logs.len(), up)
+                }
                 LogsFocus::AppLogs => scroll_index(&mut self.app_logs_i, self.app_logs.len(), up),
             },
             _ => {}
@@ -874,7 +1067,10 @@ impl UserApp {
         }
         match self.scenarios_focus {
             ScenarioListFocus::File => self.scenarios.get(self.scenarios_i).map(|s| s.name.clone()),
-            ScenarioListFocus::Testing => self.testing_scenarios.get(self.scenarios_i).map(|s| s.id.clone()),
+            ScenarioListFocus::Testing => self
+                .testing_scenarios
+                .get(self.scenarios_i)
+                .map(|s| s.id.clone()),
         }
     }
 
@@ -1026,7 +1222,10 @@ impl UserApp {
             "stop_app_logs" => self.stop_app_logs(),
             "create_scenario" => {
                 let id = args.first().cloned();
-                let base_id = args.get(1).cloned().or_else(|| self.contextual_scenario_id());
+                let base_id = args
+                    .get(1)
+                    .cloned()
+                    .or_else(|| self.contextual_scenario_id());
                 match (id, base_id) {
                     (Some(id), Some(base_id)) => self.create_sceanario(id, base_id),
                     (Some(id), None) => self.init_creating_scenario_with_id(id),
@@ -1038,15 +1237,21 @@ impl UserApp {
                 Some(id) => self.start_sceanario(id),
                 None => self.init_start_scenario(),
             },
-            "start_scenario_all_labs" => match first_arg().or_else(|| self.contextual_scenario_id()) {
-                Some(id) => self.start_scenario_all_labs(id),
-                None => self.init_start_scenario_all_labs(),
-            },
+            "start_scenario_all_labs" => {
+                match first_arg().or_else(|| self.contextual_scenario_id()) {
+                    Some(id) => self.start_scenario_all_labs(id),
+                    None => self.init_start_scenario_all_labs(),
+                }
+            }
             "quick_run" => match first_arg().or_else(|| self.contextual_scenario_id()) {
                 Some(id) => {
                     // Any args after the scenario id are `key=value` overrides;
                     // prefix a key with `var:` to set a scenario variable instead of a parameter.
-                    let rest = if !args.is_empty() { args.get(1..).unwrap_or(&[]) } else { &args[..] };
+                    let rest = if !args.is_empty() {
+                        args.get(1..).unwrap_or(&[])
+                    } else {
+                        &args[..]
+                    };
                     let (parameter_overrides, variable_overrides) = parse_kv_overrides(rest);
                     self.quick_run(id, parameter_overrides, variable_overrides);
                 }
@@ -1062,7 +1267,9 @@ impl UserApp {
             "reload_scenarios" => self.send(&UserAction::ReloadScenarios),
             "resync_scenario" => match first_arg().or_else(|| self.contextual_scenario_id()) {
                 Some(id) => self.send(&UserAction::ResyncTestingScenario(id)),
-                None => self.show_text("resync_scenario: no testing scenario id given or selected".to_string()),
+                None => self.show_text(
+                    "resync_scenario: no testing scenario id given or selected".to_string(),
+                ),
             },
             "remove_agent" => match first_arg().or_else(|| self.contextual_agent_id()) {
                 Some(id) => self.remove_agent(id),
@@ -1072,6 +1279,29 @@ impl UserApp {
                 Some(name) => self.do_backup(name),
                 None => self.init_backup(),
             },
+            "create_api_key" => match first_arg() {
+                Some(label) => {
+                    let role = parse_api_key_role(args.get(1));
+                    self.create_api_key(label, role);
+                }
+                None => self
+                    .show_text("create_api_key: usage: create_api_key <label> [role]".to_string()),
+            },
+            "create_agent_token" => match first_arg() {
+                Some(agent_id) => {
+                    let role = parse_api_key_role(args.get(1));
+                    self.create_agent_token(agent_id, role);
+                }
+                None => self.show_text(
+                    "create_agent_token: usage: create_agent_token <agent_id> [role]".to_string(),
+                ),
+            },
+            "create_enrollment_token" => {
+                let role = parse_api_key_role(args.first());
+                let max_uses = args.get(1).and_then(|v| v.parse::<u32>().ok());
+                let expires_in_secs = args.get(2).and_then(|v| v.parse::<i64>().ok());
+                self.create_enrollment_token(role, max_uses, expires_in_secs);
+            }
             "report" => {
                 let run_id = first_arg().or_else(|| self.contextual_run_id());
                 self.send(&UserAction::Report(run_id));
@@ -1379,6 +1609,22 @@ fn parse_kv_overrides(tokens: &[String]) -> (BTreeMap<String, String>, BTreeMap<
     (parameter_overrides, variable_overrides)
 }
 
+/// Parses a role argument (case-insensitive), defaulting to `Tester` when
+/// absent or unrecognized.
+fn parse_api_key_role(arg: Option<&String>) -> crate::cli::ApiKeyRole {
+    arg.and_then(|s| <crate::cli::ApiKeyRole as clap::ValueEnum>::from_str(s, true).ok())
+        .unwrap_or_default()
+}
+
+fn format_api_key_error(e: &crate::transport::ApiKeyError) -> String {
+    match e {
+        crate::transport::ApiKeyError::Forbidden => {
+            "server rejected the request (403) — session may be expired or not Admin".to_string()
+        }
+        crate::transport::ApiKeyError::Other(msg) => msg.clone(),
+    }
+}
+
 fn scroll_index(i: &mut usize, len: usize, up: bool) {
     if len == 0 {
         *i = 0;
@@ -1406,7 +1652,13 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     if first_line.chars().count() <= max_chars {
         first_line.to_string()
     } else {
-        format!("{}…", first_line.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+        format!(
+            "{}…",
+            first_line
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        )
     }
 }
 
@@ -1496,5 +1748,32 @@ where
 {
     fn new(iter: I, element: Option<Row<'a>>) -> Self {
         Self { iter, element }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_advance_from_logs_to_admin_tab() {
+        assert_eq!(AppTab::Logs.next(), AppTab::Admin);
+    }
+
+    #[test]
+    fn should_wrap_from_admin_back_to_dashboard() {
+        assert_eq!(AppTab::Admin.next(), AppTab::Dashboard);
+    }
+
+    #[test]
+    fn should_parse_api_key_role_case_insensitively() {
+        let role = parse_api_key_role(Some(&"ADMIN".to_string()));
+        assert_eq!(role.as_wire_str(), "admin");
+    }
+
+    #[test]
+    fn should_default_to_tester_role_when_arg_absent() {
+        let role = parse_api_key_role(None);
+        assert_eq!(role.as_wire_str(), "tester");
     }
 }

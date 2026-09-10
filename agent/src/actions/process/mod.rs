@@ -8,6 +8,16 @@ use moxidize_core::err::{MoxidizeError, MoxidizeResult};
 
 use crate::common::CancellationToken;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "windows")]
+mod win;
+
+#[cfg(target_os = "linux")]
+pub use linux::disrupt_process_kill;
+#[cfg(target_os = "windows")]
+pub use win::disrupt_process_kill;
+
 /// Interval between `try_wait()` polls — short enough that cancellation and
 /// timeouts are noticed promptly, long enough not to busy-loop.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);

@@ -12,16 +12,17 @@ use crate::{
 
 use self::names::TASK_TIMEOUT;
 
+pub mod download;
 pub mod execute;
 pub mod install;
+pub mod metrics;
 pub mod names;
 pub mod network;
+pub mod process;
 pub mod service;
+pub mod upload;
 pub mod wait;
 pub mod watchlog;
-pub mod upload;
-pub mod download;
-pub mod metrics;
 
 #[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub enum TestActionType {
@@ -85,6 +86,8 @@ pub enum TestActionType {
     RunScript,
     /// Set or delete a Windows registry value
     SetRegistryKey,
+    /// Kill a running process by name, optionally with a specific signal
+    DisruptProcessKill,
     #[default]
     Null,
     Custom(String),
@@ -137,6 +140,7 @@ impl<'a> From<&'a TestActionType> for &'a str {
             TestActionType::AssertFile => "AssertFile",
             TestActionType::RunScript => "RunScript",
             TestActionType::SetRegistryKey => "SetRegistryKey",
+            TestActionType::DisruptProcessKill => "DisruptProcessKill",
             TestActionType::Custom(v) => v.as_str(),
         }
     }
@@ -193,9 +197,9 @@ impl From<&str> for TestActionType {
             "StartUserSession" => TestActionType::StartUserSession,
             "CloseUserSession" => TestActionType::CloseUserSession,
             "StartMetricsForProcess" => TestActionType::StartMetricsForProcess,
-            "StopMetricsForProcess"=> TestActionType::StopMetricsForProcess,
-            "StartMetricsForService"  => TestActionType::StartMetricsForService,
-            "StopMetricsForService" =>   TestActionType::StopMetricsForService,
+            "StopMetricsForProcess" => TestActionType::StopMetricsForProcess,
+            "StartMetricsForService" => TestActionType::StartMetricsForService,
+            "StopMetricsForService" => TestActionType::StopMetricsForService,
             "SpawnVm" => TestActionType::SpawnVm,
             "DisruptNetworkStart" => TestActionType::DisruptNetworkStart,
             "DisruptNetworkStop" => TestActionType::DisruptNetworkStop,
@@ -203,6 +207,7 @@ impl From<&str> for TestActionType {
             "AssertFile" => TestActionType::AssertFile,
             "RunScript" => TestActionType::RunScript,
             "SetRegistryKey" => TestActionType::SetRegistryKey,
+            "DisruptProcessKill" => TestActionType::DisruptProcessKill,
             "Download" => TestActionType::Download,
             "Null" => TestActionType::Null,
             "Wait" => TestActionType::Wait,

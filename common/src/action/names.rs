@@ -1,21 +1,23 @@
+pub const TASK_TIMEOUT: &str = "$timeout";
 
-pub const TASK_TIMEOUT : &str = "$timeout";
-
-pub const INSTALLER_LOCATION : &str = "$installer";
+pub const INSTALLER_LOCATION: &str = "$installer";
 
 /// Numeric error code expected: https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
-pub const INSTALL_ERROR : &str = "install_error";
+pub const INSTALL_ERROR: &str = "install_error";
 
-pub const INSTALL_PARAMETERS : &str = "install_parameters";
+pub const INSTALL_PARAMETERS: &str = "install_parameters";
 
-pub const APP_SERVICE_NAME : &str = "$service";
+pub const APP_SERVICE_NAME: &str = "$service";
 
 /// Optional name of the network interface to target. When absent, all interfaces are affected.
-pub const NETWORK_INTERFACE : &str = "$network_interface";
+pub const NETWORK_INTERFACE: &str = "$network_interface";
 
 /// Network disruption mode: "disable" (NIC down) or "firewall" (block traffic via rules).
 /// Defaults to "disable" when absent.
-pub const NETWORK_MODE : &str = "$network_mode";
+pub const NETWORK_MODE: &str = "$network_mode";
+
+/// StartUserSession / CloseUserSession: username to start/close the interactive session for.
+pub const SESSION_USERNAME: &str = "$session_username";
 
 /// Execute action: path to the binary or script to run.
 pub const EXECUTE_COMMAND: &str = "command";
@@ -68,3 +70,9 @@ pub const REG_VALUE_NAME: &str = "value_name";
 pub const REG_VALUE: &str = "value";
 /// SetRegistryKey: value type — "REG_SZ" (default), "REG_DWORD", "REG_EXPAND_SZ".
 pub const REG_VALUE_TYPE: &str = "value_type";
+
+/// DisruptProcessKill: name of the process to kill (matched by executable name).
+pub const PROCESS_NAME: &str = "process_name";
+/// DisruptProcessKill: optional signal to send — platform-specific (e.g. "SIGKILL",
+/// "SIGTERM" on Linux). Defaults to a forceful kill when absent.
+pub const PROCESS_SIGNAL: &str = "signal";
