@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::{
-    repository::memory::{ActiveRun, MemoryRepository, PendingSpawnRequest, QueuedTriggeredRun, ScenarioOrigin, TriggeredScenarioExecution},
+    repository::{memory::{ActiveRun, PendingSpawnRequest, QueuedTriggeredRun, ScenarioOrigin, TriggeredScenarioExecution}, Repository},
     utils::now_milliseconds,
 };
 
@@ -38,11 +39,12 @@ const MAX_OVERRIDE_ENTRIES: usize = 256;
 const MAX_OVERRIDE_VALUE_LEN: usize = 1_024;
 
 pub struct ProductionService {
-    repo: MemoryRepository,
+    repo: Arc<dyn Repository>,
 }
 impl ProductionService {
-    pub fn new(repo: MemoryRepository) -> Self {
-        let db = repo.db.clone();
+    pub fn new(repo: impl Repository + 'static) -> Self {
+        let repo: Arc<dyn Repository> = Arc::new(repo);
+        let db = repo.db().clone();
         // Only start the background lifecycle task when a Tokio runtime is present.
         // In unit tests that use #[test] (not #[tokio::test]) there is no runtime.
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -412,13 +414,13 @@ fn build_run_summary(run_id: &str, run: &crate::repository::memory::ActiveRun) -
 
 impl ServerServices for ProductionService {
     fn backup_db(&self, location: &str) -> MoxidizeResult<()> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.save_as(location);
         Ok(())
     }
 
     fn register_new_agent(&self, mut info: ConnectAgent) {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let is_reconnect = db.registered_agents.contains_key(&info.id);
         if !is_reconnect && info.role.is_executor() {
             if let Some(inferred_role) = matching::resolve_role_from_hostname(&info.hostname) {
@@ -510,19 +512,19 @@ impl ServerServices for ProductionService {
     }
 
     fn get_agent_role_config(&self, id: &str) -> Option<RoleRuntimeConfig> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let agent = db.agents.get(id)?;
         matching::resolve_role_runtime_config(&agent.role)
     }
 
     fn unregister_agent(&self, id: &str) {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agents.remove(id);
         db.agent_runs.remove(id);
     }
 
     fn remove_agent(&self, id: &str) -> MoxidizeResult<()> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if !db.registered_agents.contains_key(id) && !db.agents.contains_key(id) {
             return Err(MoxidizeError::NotFound("resource not found".to_string()));
         }
@@ -540,7 +542,7 @@ impl ServerServices for ProductionService {
     fn update_agent_task(&self, _task: AgentTask) {}
 
     fn total_tasks_in_run(&self, run_id: &str) -> u32 {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.runs
             .get(run_id)
             .map(|r| r.scenario.tasks.len() as u32)
@@ -550,7 +552,7 @@ impl ServerServices for ProductionService {
 
     #[tracing::instrument(skip(self), fields(agent_id = agent))]
     fn get_next_task_for_agent(&self, agent: &str) -> Option<AgentTask> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let requesting_agent = db.agents.get(agent)?.clone();
         if requesting_agent.role.is_builder() {
             return None;
@@ -648,7 +650,7 @@ impl ServerServices for ProductionService {
     }
 
     fn record_artifact(&self, name: &str, url: &str) {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.available_artifacts.insert(
             name.to_string(),
             crate::repository::memory::ArtifactEntry {
@@ -673,7 +675,7 @@ impl ServerServices for ProductionService {
         scenario: String,
         lab_id: Option<String>,
     ) -> MoxidizeResult<String> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let scenario_def = db
             .scenarios
             .get(&scenario)
@@ -754,7 +756,7 @@ impl ServerServices for ProductionService {
     }
 
     fn start_scenario_all_labs(&self, scenario: String) -> MoxidizeResult<Vec<String>> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let scenario_def = db
             .scenarios
             .get(&scenario)
@@ -830,12 +832,12 @@ impl ServerServices for ProductionService {
         scenario.name = transient_name.clone();
         let remote_server_url = config.remote_server_url.clone();
         {
-            let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+            let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
             db.scenarios.insert(transient_name.clone(), scenario);
         }
         let run_id = self.start_scenario_with_lab(transient_name, config.lab)?;
         if let Some(url) = remote_server_url {
-            let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+            let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
             if let Some(run) = db.runs.get_mut(&run_id) {
                 run.remote_server_url = Some(url);
             }
@@ -844,7 +846,7 @@ impl ServerServices for ProductionService {
     }
 
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if db.runs.remove(run_id).is_none() {
             return Err(MoxidizeError::NotFound("resource not found".to_string()));
         }
@@ -857,19 +859,19 @@ impl ServerServices for ProductionService {
     }
 
     fn list_runs(&self) -> Vec<String> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.runs.keys().cloned().collect()
     }
 
     fn stop_testing_scenario(&self) -> MoxidizeResult<()> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.runs.clear();
         db.agent_runs.clear();
         Ok(())
     }
 
     fn create_testing_scenario(&self, id: String, scenario: &str) -> MoxidizeResult<()> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if db.scenarios.contains_key(&id) {
             return Err(MoxidizeError::Other(format!("Scenario {} alredy exists", id)));
         }
@@ -882,7 +884,7 @@ impl ServerServices for ProductionService {
     }
 
     fn get_testing_scenario(&self, id: &str) -> MoxidizeResult<TestScenario> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         match db.scenarios.get(id) {
             Some(v) => Ok(v.clone()),
             None => Err(MoxidizeError::NotFound("resource not found".to_string())),
@@ -892,7 +894,7 @@ impl ServerServices for ProductionService {
     fn get_scenario(&self, id: &str) -> MoxidizeResult<TestScenario> {
         let scenarios = self
             .repo
-            .scenarios
+            .scenarios()
             .read()
             .unwrap_or_else(|p| p.into_inner());
         for scenario in scenarios.iter() {
@@ -904,7 +906,7 @@ impl ServerServices for ProductionService {
     }
 
     fn list_testing_scenarios(&self) -> Vec<TestingScenarioSummary> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.scenarios
             .iter()
             .map(|(id, scenario)| {
@@ -939,7 +941,7 @@ impl ServerServices for ProductionService {
 
     fn resync_testing_scenario(&self, id: &str) -> MoxidizeResult<()> {
         let base = {
-            let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+            let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
             if !db.scenarios.contains_key(id) {
                 return Err(MoxidizeError::NotFound("resource not found".to_string()));
             }
@@ -951,7 +953,7 @@ impl ServerServices for ProductionService {
         let mut fresh = self.get_scenario(&base)?;
         let base_hash = scenario_content_hash(&fresh);
         fresh.name = id.to_string();
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.scenarios.insert(id.to_string(), fresh);
         db.scenario_origins.insert(id.to_string(), ScenarioOrigin { base, base_hash });
         db.save();
@@ -960,9 +962,9 @@ impl ServerServices for ProductionService {
 
     fn list_scenarios(&self) -> Vec<ScenarioSummary> {
         self.repo
-            .scenarios
+            .scenarios()
             .read()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(ScenarioSummary::from)
             .collect()
@@ -971,7 +973,7 @@ impl ServerServices for ProductionService {
     #[tracing::instrument(skip(self, task), fields(agent_id = %task.agent, task_id = task.id, run_id = %task.run_id))]
     fn set_task_as_executed(&self, task: AgentTaskResult) {
         log::info!("Task completed: {}-{}", task.agent, task.id);
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if task.action == TestActionType::SpawnVm {
             let target = Self::target_task_id_for_spawn_result(&db, &task);
             if let Some((target_run_id, task_id)) = target {
@@ -1111,7 +1113,7 @@ impl ServerServices for ProductionService {
     }
 
     fn remote_server(&self) -> MoxidizeResult<String> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let run = db
             .runs
             .values()
@@ -1128,7 +1130,7 @@ impl ServerServices for ProductionService {
     }
 
     fn remote_server_for_agent(&self, agent_id: &str) -> MoxidizeResult<String> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let run_ids = db.agent_runs.get(agent_id).cloned().unwrap_or_default();
         for run_id in &run_ids {
             if let Some(run) = db.runs.get(run_id) {
@@ -1144,7 +1146,7 @@ impl ServerServices for ProductionService {
     }
 
     fn agent_from_ip(&self, ip: &str) -> MoxidizeResult<ConnectAgent> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         for (_, agent) in &db.agents {
             if agent.ip == ip {
                 return Ok(agent.clone());
@@ -1154,7 +1156,7 @@ impl ServerServices for ProductionService {
     }
 
     fn generate_report(&self, run_id: Option<&str>) -> MoxidizeResult<TestingReport> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let run = match run_id {
             Some(id) => db
                 .runs
@@ -1293,7 +1295,7 @@ impl ServerServices for ProductionService {
     }
 
     fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.registered_agents
             .iter()
             .map(|(id, registered)| {
@@ -1313,7 +1315,7 @@ impl ServerServices for ProductionService {
         agent: &str,
         report: SoftwareVersionReport,
     ) -> MoxidizeResult<Vec<SoftwareVersion>> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let last_seen_id = db.last_version_report.get(agent).copied().unwrap_or_default();
         if report.report_id <= last_seen_id {
             return Ok(Vec::new());
@@ -1336,7 +1338,7 @@ impl ServerServices for ProductionService {
     }
 
     fn next_build_task_for_agent(&self, agent_id: &str) -> Option<BuildTask> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let agent = db.agents.get(agent_id)?.clone();
         if !agent.role.is_builder() {
             return None;
@@ -1357,7 +1359,7 @@ impl ServerServices for ProductionService {
     }
 
     fn register_build_result(&self, result: BuildResult) {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         if result.success {
             if let Some(url) = &result.artifact_url {
                 db.available_artifacts.insert(
@@ -1376,12 +1378,12 @@ impl ServerServices for ProductionService {
     }
 
     fn is_builder_agent(&self, agent_id: &str) -> bool {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agents.get(agent_id).is_some_and(|a| a.role.is_builder())
     }
 
     fn record_agent_heartbeat(&self, agent_id: &str) {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agent_last_seen
             .insert(agent_id.to_string(), crate::utils::now_milliseconds());
     }
@@ -1417,7 +1419,7 @@ impl ServerServices for ProductionService {
         let count = loaded.len();
         *self
             .repo
-            .scenarios
+            .scenarios()
             .write()
             .unwrap_or_else(|p| p.into_inner()) = loaded;
         log::info!("Hot-reloaded {} scenarios from {}", count, location.display());
@@ -1431,7 +1433,7 @@ impl ServerServices for ProductionService {
     ) {
         let used = report.active_vms.len() as u32;
         let max_capacity = report.max_capacity;
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let state = db.vm_pool.entry(spawner_id.to_string()).or_default();
         state.spawner_id = spawner_id.to_string();
         state.max_capacity = max_capacity;
@@ -1446,7 +1448,7 @@ impl ServerServices for ProductionService {
         &self,
         spawner_id: &str,
     ) -> Option<moxidize_core::api::agent::VmDeprovisionRequest> {
-        let mut db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let vm_id = db
             .pending_deprovisions
             .get_mut(spawner_id)
@@ -1455,7 +1457,7 @@ impl ServerServices for ProductionService {
     }
 
     fn is_vm_spawner(&self, agent_id: &str) -> bool {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agents
             .get(agent_id)
             .map(|a| a.role == moxidize_core::api::agent::AgentRole::VmSpawner)
@@ -1463,12 +1465,12 @@ impl ServerServices for ProductionService {
     }
 
     fn list_agent_info(&self) -> Vec<moxidize_core::api::agent::ConnectAgent> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agents.values().cloned().collect()
     }
 
     fn get_run_tasks(&self, run_id: &str) -> Option<super::RunTasksResponse> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let run = db.runs.get(run_id)?;
         let mut tasks = Vec::with_capacity(run.scenario.tasks.len());
         for task in &run.scenario.tasks {
@@ -1532,25 +1534,25 @@ impl ServerServices for ProductionService {
     }
 
     fn get_run_summary(&self, run_id: &str) -> Option<super::RunSummary> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let run = db.runs.get(run_id)?;
         Some(build_run_summary(run_id, run))
     }
 
     fn list_run_summaries(&self) -> Vec<super::RunSummary> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.runs.iter().map(|(run_id, run)| build_run_summary(run_id, run)).collect()
     }
 
     fn agent_has_reserved_task(&self, agent_id: &str) -> bool {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.runs
             .values()
             .any(|run| run.reserved_tasks.values().any(|owner| owner == agent_id))
     }
 
     fn get_idle_executor_agent_ids(&self) -> Vec<String> {
-        let db = self.repo.db.lock().unwrap_or_else(|p| p.into_inner());
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let busy: std::collections::BTreeSet<&str> = db
             .runs
             .values()
@@ -1564,7 +1566,7 @@ impl ServerServices for ProductionService {
     }
 
     fn db_snapshot(&self) -> crate::repository::memory::Database {
-        self.repo.db.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.repo.db().lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -1935,7 +1937,7 @@ scenes: []
     fn should_reserve_pending_spawn_task_for_new_tester() {
         let service = mk_service(vec![mk_task(3, true)]);
         {
-            let mut db = service.repo.db.lock().unwrap();
+            let mut db = service.repo.db().lock().unwrap();
             db.runs
                 .get_mut(TEST_RUN_ID)
                 .unwrap()
@@ -1965,7 +1967,7 @@ scenes: []
             capabilities: AgentCapabilities::default(),
         });
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let run = db.runs.get(TEST_RUN_ID).unwrap();
         assert_eq!(
             run.reserved_tasks.get(&3).map(|v| v.as_str()),
@@ -1978,7 +1980,7 @@ scenes: []
     fn should_fail_task_when_pending_spawn_times_out() {
         let service = mk_service(vec![mk_task(4, true)]);
         {
-            let mut db = service.repo.db.lock().unwrap();
+            let mut db = service.repo.db().lock().unwrap();
             db.runs
                 .get_mut(TEST_RUN_ID)
                 .unwrap()
@@ -2015,7 +2017,7 @@ scenes: []
         });
 
         assert!(service.get_next_task_for_agent("spawner-1").is_none());
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let run = db.runs.get(TEST_RUN_ID).unwrap();
         assert!(!run.pending_spawns.contains_key(&4));
         let state = run.state.get("spawner-1").unwrap();
@@ -2027,7 +2029,7 @@ scenes: []
     fn should_fail_waiting_task_when_spawn_task_fails() {
         let service = mk_service(vec![mk_task(5, true)]);
         {
-            let mut db = service.repo.db.lock().unwrap();
+            let mut db = service.repo.db().lock().unwrap();
             let run = db.runs.get_mut(TEST_RUN_ID).unwrap();
             run.pending_spawns.insert(
                 5,
@@ -2058,7 +2060,7 @@ scenes: []
             result: Err(MoxidizeError::Other("hypervisor error".into())),
         });
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let run = db.runs.get(TEST_RUN_ID).unwrap();
         assert!(!run.pending_spawns.contains_key(&5));
         let state = run.state.get("spawner-1").unwrap();
@@ -2157,7 +2159,7 @@ scenes: []
         let reassigned = service.get_next_task_for_agent("agent-b").unwrap();
         assert_eq!(reassigned.id, 20);
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let run = db.runs.get(TEST_RUN_ID).unwrap();
         let stored_task = run.scenario.tasks.iter().find(|t| t.id == 20).unwrap();
         assert_eq!(stored_task.required_agent_id, None);
@@ -2192,7 +2194,7 @@ scenes: []
         });
 
         {
-            let mut db = service.repo.db.lock().unwrap();
+            let mut db = service.repo.db().lock().unwrap();
             let run = db.runs.get_mut(TEST_RUN_ID).unwrap();
             run.scene_agents.insert("scene:0".into(), "agent-a".into());
         }
@@ -2221,7 +2223,7 @@ scenes: []
         assert_eq!(inserted.len(), 1);
         assert_eq!(inserted[0].software, "myapp");
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let v = db
             .software_versions
             .get("detector-1")
@@ -2264,7 +2266,7 @@ scenes: []
             .unwrap();
         assert!(dup.is_empty());
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         let v = db
             .software_versions
             .get("detector-1")
@@ -2323,7 +2325,7 @@ scenes: []
             .unwrap();
         assert_eq!(inserted.len(), 1);
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         assert_eq!(db.triggered_scenarios.len(), 1);
         assert_eq!(db.triggered_scenarios[0].scenario, "Triggered Scenario");
         assert_eq!(
@@ -2406,7 +2408,7 @@ scenes:
         assert_eq!(task.required_os, Some(Os::Windows));
         assert_eq!(task.required_role, AgentRole::RunExecutor);
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         assert!(db.runs.values().any(|r| r.active_trigger_run.is_some()));
         assert!(db.pending_trigger_runs.is_empty());
     }
@@ -2476,7 +2478,7 @@ scenes: []
             .unwrap();
         assert_eq!(second.len(), 1);
 
-        let db = service.repo.db.lock().unwrap();
+        let db = service.repo.db().lock().unwrap();
         assert_eq!(db.triggered_scenarios.len(), 1);
         assert_eq!(db.pending_trigger_runs.len(), 1);
     }
