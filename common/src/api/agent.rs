@@ -139,6 +139,9 @@ pub struct VmSpawnTemplateConfig {
     pub command: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Named snapshot this template resets to instead of deprovision+reprovision, if any.
+    #[serde(default)]
+    pub base_snapshot: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -341,6 +344,12 @@ pub struct VmDeprovisionRequest {
     pub vm_id: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmRestoreRequest {
+    pub vm_id: String,
+    pub snapshot_name: String,
+}
+
 /// Request from agent to server
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum AgentRequest {
@@ -373,7 +382,31 @@ pub enum AgentResponse {
     BuildTask(BuildTask),
     /// Server asks a VmSpawner to deprovision a specific VM
     VmDeprovision(VmDeprovisionRequest),
+    /// Server asks a VmSpawner to restore a specific VM to a named snapshot
+    VmRestore(VmRestoreRequest),
     Stop,
     #[default]
     Wait,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_roundtrip_vm_restore_response_through_json() {
+        let response = AgentResponse::VmRestore(VmRestoreRequest {
+            vm_id: "vm-1".into(),
+            snapshot_name: "base".into(),
+        });
+
+        let bytes = serde_json::to_vec(&response).expect("serialize AgentResponse::VmRestore");
+        let deserialized: AgentResponse =
+            serde_json::from_slice(&bytes).expect("deserialize AgentResponse::VmRestore");
+
+        assert!(matches!(
+            deserialized,
+            AgentResponse::VmRestore(r) if r.vm_id == "vm-1" && r.snapshot_name == "base"
+        ));
+    }
 }

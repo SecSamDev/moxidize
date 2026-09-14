@@ -137,6 +137,12 @@ pub trait ServerServices: Send + Sync {
         spawner_id: &str,
     ) -> Option<moxidize_core::api::agent::VmDeprovisionRequest>;
 
+    /// Returns the next VM that needs restoring to a snapshot, if any.
+    fn next_restore_for_spawner(
+        &self,
+        spawner_id: &str,
+    ) -> Option<moxidize_core::api::agent::VmRestoreRequest>;
+
     /// Returns true if the given agent is a VmSpawner.
     fn is_vm_spawner(&self, agent_id: &str) -> bool;
 

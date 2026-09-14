@@ -1164,7 +1164,7 @@ impl ServerServices for ProductionService {
                     run.completed_at = Some(now_milliseconds());
                     log::info!("Run {} finished with state {:?}", run_id, run.run_state);
                 }
-                let vms_to_free: Vec<(String, String)> = db
+                let vms_to_free: Vec<(String, String, String)> = db
                     .vm_pool
                     .iter()
                     .flat_map(|(spawner_id, state)| {
@@ -1172,15 +1172,43 @@ impl ServerServices for ProductionService {
                             .active_vms
                             .iter()
                             .filter(|vm| vm.agent_id.as_deref() == Some(&run_id))
-                            .map(|vm| (spawner_id.clone(), vm.vm_id.clone()))
+                            .map(|vm| {
+                                (spawner_id.clone(), vm.vm_id.clone(), vm.template_id.clone())
+                            })
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                for (spawner_id, vm_id) in vms_to_free {
-                    db.pending_deprovisions
-                        .entry(spawner_id)
-                        .or_default()
-                        .push_back(vm_id);
+                for (spawner_id, vm_id, template_id) in vms_to_free {
+                    // Inlined equivalent of get_agent_role_config: `db` is already
+                    // locked in this method, and that helper re-locks it internally.
+                    let base_snapshot = db
+                        .agents
+                        .get(&spawner_id)
+                        .and_then(|agent| matching::resolve_role_runtime_config(&agent.role))
+                        .and_then(|config| {
+                            config
+                                .vm_spawn_templates
+                                .into_iter()
+                                .find(|t| t.id == template_id)
+                        })
+                        .and_then(|t| t.base_snapshot);
+                    match base_snapshot {
+                        Some(snapshot_name) => {
+                            db.pending_restores
+                                .entry(spawner_id)
+                                .or_default()
+                                .push_back(moxidize_core::api::agent::VmRestoreRequest {
+                                    vm_id,
+                                    snapshot_name,
+                                });
+                        }
+                        None => {
+                            db.pending_deprovisions
+                                .entry(spawner_id)
+                                .or_default()
+                                .push_back(vm_id);
+                        }
+                    }
                 }
                 for runs in db.agent_runs.values_mut() {
                     runs.remove(&run_id);
@@ -1558,6 +1586,16 @@ impl ServerServices for ProductionService {
         Some(moxidize_core::api::agent::VmDeprovisionRequest { vm_id })
     }
 
+    fn next_restore_for_spawner(
+        &self,
+        spawner_id: &str,
+    ) -> Option<moxidize_core::api::agent::VmRestoreRequest> {
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        db.pending_restores
+            .get_mut(spawner_id)
+            .and_then(|q| q.pop_front())
+    }
+
     fn is_vm_spawner(&self, agent_id: &str) -> bool {
         let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         db.agents
@@ -1733,8 +1771,9 @@ mod tst {
     use moxidize_core::{
         action::TestActionType,
         api::agent::{
-            AgentCapabilities, AgentRole, Arch, ConnectAgent, Os, SoftwareVersion,
-            SoftwareVersionReport, VmTemplate,
+            ActiveVm, AgentCapabilities, AgentRole, Arch, ConnectAgent, Os, RoleRuntimeConfig,
+            SoftwareVersion, SoftwareVersionReport, VmRestoreRequest, VmSpawnTemplateConfig,
+            VmStatus, VmTemplate,
         },
         err::MoxidizeError,
         parameters::{TestParameter, TestParameters},
@@ -1744,7 +1783,7 @@ mod tst {
 
     use crate::{
         domains::scenario::CalculatedScenario,
-        repository::memory::{ActiveRun, Database},
+        repository::memory::{ActiveRun, Database, VmSpawnerState},
     };
 
     use super::{ProductionService, ServerServices};
@@ -2057,6 +2096,174 @@ scenes: []
         let task = service.get_next_task_for_agent("spawner-1").unwrap();
         assert_eq!(task.action, TestActionType::SpawnVm);
         assert_eq!(task.required_role, AgentRole::VmSpawner);
+    }
+
+    #[test]
+    fn should_pop_queued_restore_request_for_spawner() {
+        let service = mk_service(vec![]);
+        {
+            let mut db = service.repo.db().lock().unwrap();
+            db.pending_restores
+                .entry("spawner-1".to_string())
+                .or_default()
+                .push_back(VmRestoreRequest {
+                    vm_id: "vm-1".into(),
+                    snapshot_name: "base".into(),
+                });
+        }
+
+        let first = service.next_restore_for_spawner("spawner-1");
+        assert!(matches!(
+            first,
+            Some(VmRestoreRequest { ref vm_id, ref snapshot_name })
+                if vm_id == "vm-1" && snapshot_name == "base"
+        ));
+
+        let second = service.next_restore_for_spawner("spawner-1");
+        assert!(second.is_none());
+    }
+
+    // ROLE_DEFAULT_CONFIGS is process-wide state read by
+    // matching::resolve_role_runtime_config; cargo runs this file's tests on
+    // separate threads by default, so any test touching it must hold this
+    // lock for its whole body (same pattern as agent/src/auth.rs's env tests).
+    static ROLE_CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_vm_spawner_role_config<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = ROLE_CONFIG_ENV_LOCK.lock().unwrap();
+        let configs = vec![RoleRuntimeConfig {
+            role: AgentRole::VmSpawner,
+            vm_spawn_templates: vec![
+                VmSpawnTemplateConfig {
+                    id: "win-template-with-snapshot".into(),
+                    os: Os::Windows,
+                    command: "spawn.ps1".into(),
+                    tags: Vec::new(),
+                    base_snapshot: Some("golden".into()),
+                },
+                VmSpawnTemplateConfig {
+                    id: "win-template-no-snapshot".into(),
+                    os: Os::Windows,
+                    command: "spawn.ps1".into(),
+                    tags: Vec::new(),
+                    base_snapshot: None,
+                },
+            ],
+            build_commands: Vec::new(),
+        }];
+        std::env::set_var(
+            "ROLE_DEFAULT_CONFIGS",
+            serde_json::to_string(&configs).unwrap(),
+        );
+        let result = f();
+        std::env::remove_var("ROLE_DEFAULT_CONFIGS");
+        result
+    }
+
+    fn mk_vm_spawner_service_with_freeable_vm(template_id: &str) -> ProductionService {
+        let service = mk_service(vec![mk_task(20, false)]);
+        service.register_new_agent(ConnectAgent {
+            id: "spawner-1".into(),
+            hostname: "spawner-1".into(),
+            os: Os::Windows,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: Vec::new(),
+            role: AgentRole::VmSpawner,
+            capabilities: AgentCapabilities::default(),
+        });
+        {
+            let mut db = service.repo.db().lock().unwrap();
+            db.vm_pool.insert(
+                "spawner-1".to_string(),
+                VmSpawnerState {
+                    spawner_id: "spawner-1".into(),
+                    max_capacity: 1,
+                    active_vms: vec![ActiveVm {
+                        vm_id: "vm-1".into(),
+                        template_id: template_id.into(),
+                        agent_id: Some(TEST_RUN_ID.to_string()),
+                        status: VmStatus::Ready,
+                    }],
+                },
+            );
+            db.runs
+                .get_mut(TEST_RUN_ID)
+                .unwrap()
+                .reserved_tasks
+                .insert(20, "tester-1".into());
+        }
+        service
+    }
+
+    #[test]
+    fn should_queue_restore_not_deprovision_when_template_has_base_snapshot() {
+        with_vm_spawner_role_config(|| {
+            let service = mk_vm_spawner_service_with_freeable_vm("win-template-with-snapshot");
+            service.set_task_as_executed(AgentTaskResult {
+                id: 20,
+                run_id: TEST_RUN_ID.to_string(),
+                scene_id: 0,
+                phase_index: 0,
+                agent: "tester-1".into(),
+                start: 0,
+                end: 1,
+                limit: 1000,
+                action: TestActionType::Wait,
+                parameters: TestParameters::new(),
+                result: Ok(()),
+            });
+
+            let db = service.repo.db().lock().unwrap();
+            let restores = db
+                .pending_restores
+                .get("spawner-1")
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(restores.len(), 1);
+            assert_eq!(restores[0].vm_id, "vm-1");
+            assert_eq!(restores[0].snapshot_name, "golden");
+            assert!(db
+                .pending_deprovisions
+                .get("spawner-1")
+                .map(|q| q.is_empty())
+                .unwrap_or(true));
+        });
+    }
+
+    #[test]
+    fn should_still_queue_deprovision_when_template_has_no_base_snapshot() {
+        with_vm_spawner_role_config(|| {
+            let service = mk_vm_spawner_service_with_freeable_vm("win-template-no-snapshot");
+            service.set_task_as_executed(AgentTaskResult {
+                id: 20,
+                run_id: TEST_RUN_ID.to_string(),
+                scene_id: 0,
+                phase_index: 0,
+                agent: "tester-1".into(),
+                start: 0,
+                end: 1,
+                limit: 1000,
+                action: TestActionType::Wait,
+                parameters: TestParameters::new(),
+                result: Ok(()),
+            });
+
+            let db = service.repo.db().lock().unwrap();
+            let deprovisions = db
+                .pending_deprovisions
+                .get("spawner-1")
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(deprovisions.len(), 1);
+            assert_eq!(deprovisions[0], "vm-1");
+            assert!(db
+                .pending_restores
+                .get("spawner-1")
+                .map(|q| q.is_empty())
+                .unwrap_or(true));
+        });
     }
 
     #[test]

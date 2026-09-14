@@ -271,8 +271,15 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
                     }
                     return;
                 }
-                // VmSpawner agents: check for pending deprovisions first, then normal spawn tasks
+                // VmSpawner agents: check for pending restores/deprovisions first, then normal spawn tasks
                 if self.state.services.is_vm_spawner(&self.id) {
+                    if let Some(restore) = self.state.services.next_restore_for_spawner(&self.id) {
+                        match serde_json::to_vec(&AgentResponse::VmRestore(restore)) {
+                            Ok(bin) => ctx.binary(bin),
+                            Err(e) => log::warn!("Failed to serialize VmRestore: {e}"),
+                        }
+                        return;
+                    }
                     if let Some(deprovision) =
                         self.state.services.next_deprovision_for_spawner(&self.id)
                     {

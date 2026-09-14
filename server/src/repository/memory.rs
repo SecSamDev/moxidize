@@ -170,6 +170,9 @@ pub struct Database {
     /// VMs queued for deprovisioning: maps spawner_id → list of vm_ids
     #[serde(default)]
     pub pending_deprovisions: BTreeMap<String, VecDeque<String>>,
+    /// VMs queued for snapshot restore: maps spawner_id → list of restore requests
+    #[serde(default)]
+    pub pending_restores: BTreeMap<String, VecDeque<moxidize_core::api::agent::VmRestoreRequest>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -493,6 +496,24 @@ mod tests {
             parameters: TestParameters::new(),
             result: Ok(()),
         }
+    }
+
+    // ── Database defaults ─────────────────────────────────────────────────────
+
+    #[test]
+    fn should_default_pending_restores_to_empty_map() {
+        assert!(Database::default().pending_restores.is_empty());
+
+        let json_without_pending_restores = serde_json::json!({
+            "agents": {},
+            "scenarios": {},
+            "pending_deprovisions": {},
+        })
+        .to_string();
+        let deserialized: Database = serde_json::from_str(&json_without_pending_restores)
+            .expect("Database missing pending_restores key should still deserialize");
+
+        assert!(deserialized.pending_restores.is_empty());
     }
 
     // ── RunState transition tests ─────────────────────────────────────────────

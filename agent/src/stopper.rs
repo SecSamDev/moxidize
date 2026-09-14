@@ -500,6 +500,25 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
                 // Report updated status after deprovision
                 send_vm_status(state, client)?;
             }
+            AgentResponse::VmRestore(req) => {
+                log::info!(
+                    "Server requested restore of VM {} to snapshot {}",
+                    req.vm_id,
+                    req.snapshot_name
+                );
+                if let Ok(hv) = crate::hypervisor::detect_hypervisor() {
+                    if let Err(e) = handle_vm_restore(&req, hv.as_ref()) {
+                        log::warn!(
+                            "Restore of {} to snapshot {} failed: {}",
+                            req.vm_id,
+                            req.snapshot_name,
+                            e
+                        );
+                    }
+                }
+                // Report updated status after restore
+                send_vm_status(state, client)?;
+            }
             AgentResponse::Wait => {
                 log::info!("No task to execute. Waiting...");
                 send_logs(state, client)?;
@@ -705,6 +724,13 @@ fn agent_request_to_message(action: &AgentRequest) -> tungstenite::Message {
     }
 }
 
+fn handle_vm_restore(
+    req: &moxidize_core::api::agent::VmRestoreRequest,
+    hv: &dyn crate::hypervisor::Hypervisor,
+) -> moxidize_core::err::MoxidizeResult<()> {
+    hv.restore(&req.vm_id, &req.snapshot_name)
+}
+
 fn send_vm_status(state: &AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
     use moxidize_core::api::agent::{ActiveVm, VmStatusReport};
     let (active_vms, max_capacity) = match crate::hypervisor::detect_hypervisor() {
@@ -747,6 +773,66 @@ fn message_to_agent_response(message: Message) -> Option<AgentResponse> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn should_call_hypervisor_restore_on_vm_restore_response() {
+        use crate::hypervisor::{Hypervisor, VmInfo};
+        use moxidize_core::{
+            api::agent::{VmRestoreRequest, VmStatus},
+            err::MoxidizeResult,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct FakeHypervisor {
+            restore_calls: Mutex<Vec<(String, String)>>,
+        }
+
+        impl Hypervisor for FakeHypervisor {
+            fn list_vms(&self) -> MoxidizeResult<Vec<VmInfo>> {
+                Ok(vec![])
+            }
+            fn provision(&self, _template_id: &str) -> MoxidizeResult<VmInfo> {
+                Err(MoxidizeError::Other("not used in this test".into()))
+            }
+            fn deprovision(&self, _vm_id: &str) -> MoxidizeResult<()> {
+                Ok(())
+            }
+            fn vm_status(&self, _vm_id: &str) -> MoxidizeResult<VmStatus> {
+                Ok(VmStatus::Ready)
+            }
+            fn available_capacity(&self) -> u32 {
+                0
+            }
+            fn max_capacity(&self) -> u32 {
+                0
+            }
+            fn snapshot(&self, _vm_id: &str, _snapshot_name: &str) -> MoxidizeResult<()> {
+                Ok(())
+            }
+            fn restore(&self, vm_id: &str, snapshot_name: &str) -> MoxidizeResult<()> {
+                self.restore_calls
+                    .lock()
+                    .unwrap()
+                    .push((vm_id.to_string(), snapshot_name.to_string()));
+                Ok(())
+            }
+        }
+
+        let hv = FakeHypervisor::default();
+        let req = VmRestoreRequest {
+            vm_id: "vm-1".into(),
+            snapshot_name: "golden".into(),
+        };
+
+        let result = handle_vm_restore(&req, &hv);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            *hv.restore_calls.lock().unwrap(),
+            vec![("vm-1".to_string(), "golden".to_string())]
+        );
+    }
 
     #[test]
     fn should_return_error_within_timeout_when_address_is_unreachable() {

@@ -179,6 +179,12 @@ impl ServerServices for MockServerServices {
     ) -> Option<moxidize_core::api::agent::VmDeprovisionRequest> {
         None
     }
+    fn next_restore_for_spawner(
+        &self,
+        _spawner_id: &str,
+    ) -> Option<moxidize_core::api::agent::VmRestoreRequest> {
+        None
+    }
     fn is_vm_spawner(&self, _agent_id: &str) -> bool {
         false
     }
