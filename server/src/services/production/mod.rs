@@ -1197,6 +1197,14 @@ impl ProductionService {
             )));
         }
         let applied = self.apply_run_values(&mut scenario_def, lab_id_str, &opts)?;
+        let undefined = crate::domains::scenario::unknown_custom_actions(&scenario_def);
+        if !undefined.is_empty() {
+            return Err(MoxidizeError::InvalidInput(format!(
+                "Scenario '{}' uses actions it does not define: {}. Declare them under `actions:` or fix the name.",
+                scenario_def.name,
+                undefined.join(", ")
+            )));
+        }
 
         // H6: Validate that every required lab slot has at least one connected agent.
         if let Some(lab) = scenario_def.get_laboratory(lab_id_str.unwrap_or("")) {
@@ -3837,6 +3845,27 @@ scenes:
             err.contains("Scenario 'needs'") && !err.contains("quickrun"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_action_the_scenario_does_not_define_refuses_the_run() {
+        let f = fixture("undefined");
+        let yaml = NEEDS_VERSION.replace("name: needs", "name: typo").replace(
+            "      - Install\n",
+            "      - Install\n      - NoSuchAction\n",
+        );
+        let s: TestScenario = serde_yaml::from_str(&yaml).unwrap();
+        f.db.lock().unwrap().scenarios.insert(s.name.clone(), s);
+        let err = f
+            .service
+            .start_scenario_with_profiles("typo".into(), None, vec!["rel-2".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("NoSuchAction") && err.contains("does not define"),
+            "{err}"
+        );
+        assert!(f.db.lock().unwrap().runs.is_empty());
     }
 
     #[test]

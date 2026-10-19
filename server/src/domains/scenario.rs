@@ -26,17 +26,17 @@ pub struct CalculatedScenario {
     pub lab: Option<LaboratoryConfig>,
 }
 
-fn warn_unknown_custom_actions(scenario: &TestScenario) {
+/// Action names the scenario uses but does not define (a typo, or a custom action that
+/// was never declared under `actions:`). Nothing can run them: the agent would fail the
+/// task mid-run, so a run is refused at start instead.
+pub fn unknown_custom_actions(scenario: &TestScenario) -> Vec<String> {
     let known: std::collections::BTreeSet<&str> =
         scenario.actions.iter().map(|a| a.name.as_str()).collect();
-    let check = |action: &TestActionType| {
+    let mut unknown = std::collections::BTreeSet::new();
+    let mut check = |action: &TestActionType| {
         if let TestActionType::Custom(name) = action {
             if !known.contains(name.as_str()) {
-                log::warn!(
-                    "Scenario '{}': unknown custom action '{}' — will fail at agent execution time",
-                    scenario.name,
-                    name
-                );
+                unknown.insert(name.clone());
             }
         }
     };
@@ -58,6 +58,17 @@ fn warn_unknown_custom_actions(scenario: &TestScenario) {
         for action in &bucket.actions {
             check(action);
         }
+    }
+    unknown.into_iter().collect()
+}
+
+fn warn_unknown_custom_actions(scenario: &TestScenario) {
+    for name in unknown_custom_actions(scenario) {
+        log::warn!(
+            "Scenario '{}': unknown custom action '{}' — will fail at agent execution time",
+            scenario.name,
+            name
+        );
     }
 }
 

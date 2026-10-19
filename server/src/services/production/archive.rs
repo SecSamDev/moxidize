@@ -24,6 +24,23 @@ fn is_terminal(state: &RunState) -> bool {
     )
 }
 
+/// Values of credential-like keys anywhere in the run (profile variables, scenario
+/// parameters, overrides), for scrubbing text that is not structured: an application
+/// often prints the key it was given in its own log.
+fn run_secrets(run: &crate::repository::memory::ActiveRun) -> Vec<String> {
+    let mut value = serde_json::to_value(run).unwrap_or_default();
+    let keys: Vec<String> = DEFAULT_REDACT_JSON_KEYS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (mut paths, mut secrets) = (Vec::new(), Vec::new());
+    redact_json(&mut value, &keys, "run", &mut paths, &mut secrets);
+    secrets
+        .into_iter()
+        .filter(|s| s.chars().count() >= crate::services::capture::redact::MIN_SCRUB_LEN)
+        .collect()
+}
+
 /// The run as JSON with secrets replaced by fingerprints: scenario parameters often
 /// carry an API key, and bundles get shared.
 fn redacted_run_json(run: &crate::repository::memory::ActiveRun) -> Vec<u8> {
@@ -228,6 +245,7 @@ fn log_excerpts(
     dir: &Path,
     agents: &[String],
     start: &BTreeMap<String, u64>,
+    secrets: &[String],
 ) -> Vec<(String, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut out = Vec::new();
@@ -256,6 +274,8 @@ fn log_excerpts(
             .filter(|l| !is_idle_line(l))
             .map(|l| format!("{l}\n"))
             .collect();
+        // The key a product logs about itself must not travel with the evidence.
+        let kept = crate::services::capture::redact::scrub_text(&kept, secrets).unwrap_or(kept);
         if !kept.is_empty() {
             out.push((format!("logs/{name}"), kept.into_bytes()));
         }
@@ -403,7 +423,12 @@ fn archive_run(
     };
     let mut files = files;
     if let Some(dir) = logs {
-        files.extend(log_excerpts(dir, &entry.agents, &run.log_start));
+        files.extend(log_excerpts(
+            dir,
+            &entry.agents,
+            &run.log_start,
+            &run_secrets(run),
+        ));
     }
     files.extend(upload_entries(&crate::paths::get().uploads_dir, run_id));
     files.push((
@@ -766,13 +791,19 @@ scenes:
         appended
             .push_str("2026-10-19 09:00:00 | unnamed | INFO  | No task to execute. Waiting...\n");
         appended.push_str("during the run\n");
+        appended.push_str("registered with API_KEY='super-secret-api-key'\n");
         std::fs::write(&log, appended).unwrap();
         std::fs::write(&other, "someone else\nmore from someone else\n").unwrap();
 
         service.stop_run(&run_id).unwrap();
         let bundle = store.run_dir(&run_id).join("logs");
         let text = std::fs::read_to_string(bundle.join("agent-a1.log")).unwrap();
-        assert_eq!(text, "during the run\n");
+        assert!(text.starts_with("during the run\n"), "{text}");
+        assert!(text.contains("registered with API_KEY="), "{text}");
+        assert!(
+            !text.contains("super-secret-api-key"),
+            "the key a product logs must not reach the bundle: {text}"
+        );
         assert!(!bundle.join("agent-zz.log").exists());
     }
 
