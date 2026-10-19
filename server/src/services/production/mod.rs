@@ -194,6 +194,16 @@ impl ProductionService {
         archive::archive_finished_runs_with_logs(db, store, self.log_dir.as_deref());
     }
 
+    /// Whether a failed result of task `id` is only noted: scene-cleanup tasks are best
+    /// effort (see `AgentTask::ignore_failure`).
+    pub(super) fn failure_is_ignored(run: &crate::repository::memory::ActiveRun, id: u32) -> bool {
+        run.scenario
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.ignore_failure)
+    }
+
     /// Records a task result and advances the run: critical-failure abort, run
     /// completion, VM release. Works on an already locked database so both agent
     /// results and server-evaluated expectations go through the same path.
@@ -310,7 +320,9 @@ impl ProductionService {
                     .get(&run_id)
                     .map(|run| {
                         run.state.values().any(|agent_state| {
-                            agent_state.results.values().any(|r| r.result.is_err())
+                            agent_state.results.iter().any(|(id, r)| {
+                                r.result.is_err() && !Self::failure_is_ignored(run, *id)
+                            })
                         })
                     })
                     .unwrap_or(false);
@@ -444,6 +456,10 @@ impl ProductionService {
                     Some(r) => {
                         let (status, error) = match &r.result {
                             Ok(_) => ("pass".to_string(), None),
+                            // A failed cleanup is reported but does not fail the scene.
+                            Err(e) if task.ignore_failure => {
+                                ("ignored".to_string(), Some(e.to_string()))
+                            }
                             Err(e) => ("fail".to_string(), Some(e.to_string())),
                         };
                         let duration = if r.start > 0 && r.end > 0 {
@@ -483,7 +499,7 @@ impl ProductionService {
             let mut scene_ok: BTreeSet<String> = state.keys().cloned().collect();
             for task in &scene.tasks {
                 for r in &task.results {
-                    if r.status != "pass" {
+                    if r.status != "pass" && r.status != "ignored" {
                         scene_ok.remove(&r.agent);
                     }
                 }
@@ -708,6 +724,7 @@ impl ProductionService {
             target_environments: Vec::new(),
             requires_fresh_machine: false,
             critical: false,
+            ignore_failure: false,
             action: TestActionType::SpawnVm,
             parameters,
             scenario_context: None,
@@ -983,6 +1000,7 @@ fn render_report_markdown(data: &ReportData) -> String {
                 let icon = match r.status.as_str() {
                     "pass" => "✅",
                     "fail" => "❌",
+                    "ignored" => "⚠️",
                     _ => "🕔",
                 };
                 let error = r.error.as_deref().unwrap_or("");
@@ -1068,6 +1086,9 @@ pub struct RunOptions {
     /// Explicit `--param` / `--var` values: they win over profiles.
     pub parameter_overrides: std::collections::BTreeMap<String, String>,
     pub variable_overrides: std::collections::BTreeMap<String, String>,
+    /// The name to show in messages and run listings when the scenario being started is a
+    /// transient copy (a quick run): the name of the scenario it was copied from.
+    pub display_name: Option<String>,
 }
 
 /// What was applied to a run, for the record.
@@ -1164,6 +1185,9 @@ impl ProductionService {
             .get(&scenario)
             .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?
             .clone();
+        if let Some(name) = &opts.display_name {
+            scenario_def.name = name.clone();
+        }
         let lab_id_str = lab_id.as_deref();
         if lab_id_str.is_some() && scenario_def.get_laboratory(lab_id_str.unwrap()).is_none() {
             return Err(MoxidizeError::Other(format!(
@@ -1239,7 +1263,7 @@ impl ProductionService {
             if !missing.is_empty() {
                 return Err(MoxidizeError::InvalidInput(format!(
                     "Scenario '{}' cannot start, upload these files first:\n{}",
-                    scenario,
+                    scenario_def.name,
                     missing.join("\n")
                 )));
             }
@@ -1662,6 +1686,7 @@ impl ServerServices for ProductionService {
                 profiles: config.profiles.clone(),
                 parameter_overrides: config.parameter_overrides.clone(),
                 variable_overrides: config.variable_overrides.clone(),
+                display_name: Some(source_name.clone()),
             },
         )?;
         {
@@ -2340,6 +2365,7 @@ mod tst {
             target_environments: Vec::new(),
             requires_fresh_machine,
             critical: false,
+            ignore_failure: false,
             action: TestActionType::Install,
             parameters: TestParameters::new(),
             scenario_context: None,
@@ -2454,6 +2480,7 @@ mod tst {
                 target_environments: Vec::new(),
                 requires_fresh_machine: false,
                 critical: false,
+                ignore_failure: false,
                 action: TestActionType::Install,
                 parameters: TestParameters::new(),
                 scenario_context: None,
@@ -2946,6 +2973,7 @@ scenes: []
             target_environments: Vec::new(),
             requires_fresh_machine: false,
             critical: false,
+            ignore_failure: false,
             action: TestActionType::Install,
             parameters: TestParameters::new(),
             scenario_context: None,
@@ -3795,6 +3823,23 @@ scenes:
     }
 
     #[test]
+    fn a_quick_run_refused_at_start_names_the_scenario_not_its_transient_copy() {
+        let f = fixture("quickname");
+        let err = f
+            .service
+            .quick_run(moxidize_core::api::user_actions::QuickRunConfig {
+                inline_scenario: Some(NEEDS_VERSION.to_string()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Scenario 'needs'") && !err.contains("quickrun"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn an_unknown_profile_is_refused_with_the_available_ones() {
         let f = fixture("unknown");
         let err = f
@@ -3849,5 +3894,107 @@ scenes:
         assert_eq!(run.profiles, vec!["env"]);
         assert_eq!(run.profile_values["server"], "s1");
         assert_eq!(run.profile_values["trigger_version"], "3.1.4");
+    }
+}
+
+#[cfg(test)]
+mod cleanup_failure_tests {
+    use super::*;
+    use crate::repository::memory::{Database, MemoryRepository, RunState};
+    use moxidize_core::{
+        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
+        err::MoxidizeError,
+        scenario::TestScenario,
+        tasks::AgentTaskResult,
+    };
+
+    const SCENARIO: &str = r#"
+name: cleans-up
+description: t
+variables: {}
+parameters: {}
+actions: []
+files: []
+scene_preparation:
+  cleanup:
+    actions:
+      - CleanTmpFolder
+scenes:
+  - name: s
+    phases:
+      - Wait
+"#;
+
+    /// Runs the scenario to the end on one agent; `fail` says which task ids fail.
+    fn run_to_end(fail: impl Fn(&moxidize_core::tasks::AgentTask) -> bool) -> (Database, String) {
+        let db = Arc::new(Mutex::new(Database::default()));
+        let scenario: TestScenario = serde_yaml::from_str(SCENARIO).unwrap();
+        db.lock()
+            .unwrap()
+            .scenarios
+            .insert(scenario.name.clone(), scenario);
+        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
+        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios));
+        service.register_new_agent(ConnectAgent {
+            id: "a1".into(),
+            hostname: "host-a1".into(),
+            os: Os::Linux,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: vec![],
+            role: AgentRole::RunExecutor,
+            capabilities: AgentCapabilities::default(),
+        });
+        let run_id = service
+            .start_scenario_with_lab("cleans-up".into(), None)
+            .unwrap();
+        let mut guard = 0;
+        while let Some(task) = service.get_next_task_for_agent("a1") {
+            let mut result = AgentTaskResult::from(task.clone());
+            result.agent = "a1".into();
+            result.result = if fail(&task) {
+                Err(MoxidizeError::Other("nothing to clean".into()))
+            } else {
+                Ok(())
+            };
+            service.set_task_as_executed(result);
+            guard += 1;
+            assert!(guard < 20, "the run never ended");
+        }
+        let snapshot = db.lock().unwrap().clone();
+        (snapshot, run_id)
+    }
+
+    #[test]
+    fn a_failing_cleanup_task_does_not_fail_the_scene_or_the_run() {
+        let (db, run_id) = run_to_end(|t| t.ignore_failure);
+        let run = &db.runs[&run_id];
+        assert!(
+            run.scenario.tasks.iter().any(|t| t.ignore_failure),
+            "cleanup tasks are marked"
+        );
+        assert_eq!(run.run_state, RunState::Completed);
+        let report = ProductionService::build_report(&db, Some(&run_id)).unwrap();
+        assert_eq!(report.data.status, "pass");
+        let statuses: Vec<&str> = report.data.scenes[0]
+            .tasks
+            .iter()
+            .flat_map(|t| t.results.iter().map(|r| r.status.as_str()))
+            .collect();
+        assert!(statuses.contains(&"ignored"), "{statuses:?}");
+        assert!(!statuses.contains(&"fail"), "{statuses:?}");
+        assert!(report.report.contains("⚠️"), "{}", report.report);
+        let junit = crate::services::production::archive::junit_xml(&report.data, 1000);
+        assert!(junit.contains("failures=\"0\""), "{junit}");
+        assert!(junit.contains("cleanup failed (ignored)"), "{junit}");
+    }
+
+    #[test]
+    fn a_failing_scene_task_still_fails_the_run() {
+        let (db, run_id) = run_to_end(|t| !t.ignore_failure);
+        assert_eq!(db.runs[&run_id].run_state, RunState::Failed);
+        let report = ProductionService::build_report(&db, Some(&run_id)).unwrap();
+        assert_eq!(report.data.status, "fail");
     }
 }

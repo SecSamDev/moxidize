@@ -129,8 +129,8 @@ scenario:
 
 scene_preparation:
   phase_timeout: 10s
-  cleanup:
-    actions:
+  cleanup:                 # best effort: a failing cleanup action is reported as a warning
+    actions:               # (status "ignored") and never fails the scene or the run
       - Uninstall
       - CleanFolders
       - ResetEnvVars

@@ -16,7 +16,8 @@ pub struct Log {
 pub struct TaskAgentResult {
     pub agent: String,
     pub hostname: String,
-    /// "pass" | "fail" | "pending"
+    /// "pass" | "fail" | "pending" | "ignored" (a cleanup task that failed; it does not
+    /// fail the scene)
     pub status: String,
     pub error: Option<String>,
     pub start_ms: Option<i64>,

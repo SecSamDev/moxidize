@@ -289,6 +289,7 @@ mod tests {
             target_environments: Vec::new(),
             requires_fresh_machine: false,
             critical: false,
+            ignore_failure: false,
             action: TestActionType::Wait,
             parameters: TestParameters::new(),
             scenario_context: None,

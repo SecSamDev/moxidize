@@ -70,6 +70,11 @@ pub struct AgentTask {
     /// If true, the run is aborted immediately when this task fails.
     #[serde(default)]
     pub critical: bool,
+    /// A failure of this task is recorded (as "ignored") but does not fail the scene or
+    /// the run. Set on scene-cleanup tasks: cleanup is best effort, and an action that
+    /// finds nothing left to clean (an uninstall of what is already gone) is not a defect.
+    #[serde(default)]
+    pub ignore_failure: bool,
     pub action: TestActionType,
     pub parameters: TestParameters,
     /// Resolved scenario context for the run this task belongs to.

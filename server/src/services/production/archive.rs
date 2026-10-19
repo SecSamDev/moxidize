@@ -75,6 +75,11 @@ pub(super) fn junit_xml(data: &ReportData, duration_ms: i64) -> String {
                 ));
                 match r.status.as_str() {
                     "pass" => cases.push_str("/>\n"),
+                    // Passes, with the reason kept for whoever reads the log.
+                    "ignored" => cases.push_str(&format!(
+                        ">\n      <system-out>cleanup failed (ignored): {}</system-out>\n    </testcase>\n",
+                        xml_escape(r.error.as_deref().unwrap_or("failed"))
+                    )),
                     "fail" => {
                         failures += 1;
                         cases.push_str(&format!(
@@ -338,7 +343,7 @@ fn archive_run(
         .flat_map(|t| &t.results)
     {
         match r.status.as_str() {
-            "pass" => tasks_passed += 1,
+            "pass" | "ignored" => tasks_passed += 1,
             "fail" => tasks_failed += 1,
             _ => {}
         }
