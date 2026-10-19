@@ -47,6 +47,61 @@ pub struct SceneReport {
     pub tasks: Vec<SceneTaskReport>,
 }
 
+/// A scenario file the server could not load, with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioLoadError {
+    /// Path relative to the scenarios directory.
+    pub file: String,
+    pub message: String,
+}
+
+/// A profile as listed to users. Variable values whose name looks like a secret are masked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub description: String,
+    pub extends: Vec<String>,
+    pub variables: std::collections::BTreeMap<String, String>,
+    /// Names only: parameter values are often credentials.
+    pub parameters: Vec<String>,
+}
+
+/// Result of (re)loading the scenario files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    /// Scenarios now available.
+    pub loaded: usize,
+    #[serde(default)]
+    pub errors: Vec<ScenarioLoadError>,
+    /// Every file failed, so the scenarios loaded before were kept.
+    #[serde(default)]
+    pub kept_previous: bool,
+    /// Profiles now available.
+    #[serde(default)]
+    pub profiles_loaded: usize,
+    /// Profile files that were skipped, with why.
+    #[serde(default)]
+    pub profile_errors: Vec<ScenarioLoadError>,
+}
+
+/// How one traffic expectation (`HttpRequest` / `HttpResponse` task) concluded, and the
+/// exchanges it rests on. `passing_seqs` / `failing_seqs` are sequence numbers in the run's
+/// traffic capture (`traffic/<agent>.jsonl` in the evidence bundle).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExpectationReport {
+    pub task_id: u32,
+    pub action: String,
+    pub agent: String,
+    /// "pass" | "fail" | "pending"
+    pub status: String,
+    pub message: String,
+    pub matched: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub passing_seqs: Vec<u64>,
+    pub failing_seqs: Vec<u64>,
+}
+
 /// Structured report data — serializes cleanly to JSON and drives template rendering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReportData {
@@ -59,6 +114,8 @@ pub struct ReportData {
     pub total_agents: usize,
     pub passed_agents: usize,
     pub scenes: Vec<SceneReport>,
+    #[serde(default)]
+    pub expectations: Vec<ExpectationReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -67,7 +67,7 @@ impl Actor for AgentConnection {
 }
 
 /// Push a task to all currently-idle RunExecutor agents.
-fn push_to_idle_agents(state: &ServerState) {
+pub(crate) fn push_to_idle_agents(state: &ServerState) {
     let idle_ids = state.services.get_idle_executor_agent_ids();
     if idle_ids.is_empty() {
         return;
@@ -107,9 +107,33 @@ impl Handler<TryDispatch> for AgentConnection {
     }
 }
 
+/// `agent-<id>.log`. The id comes from the agent, so it is reduced to file-name-safe
+/// characters.
+pub(crate) fn agent_log_file_name(agent_id: &str) -> String {
+    format!(
+        "agent-{}.log",
+        crate::services::evidence::safe_component(agent_id)
+    )
+}
+
+/// File for lines streamed by a `WatchLog` task. `app` is the *path* of the watched
+/// file (`/var/log/x/endpoint.log`, `C:\\ProgramData\\...`), which cannot be used in a
+/// file name as is.
+pub(crate) fn app_log_file_name(agent_id: &str, task: u32, app: &str) -> String {
+    let safe = |s: &str| crate::services::evidence::safe_component(s);
+    // The directory part is dropped: it adds nothing but length.
+    let base = app.rsplit(['/', '\\']).next().unwrap_or(app);
+    format!(
+        "agent-{}-task-{}-app-{}.log",
+        safe(agent_id),
+        task,
+        safe(base)
+    )
+}
+
 impl AgentConnection {
     pub fn new(id: String, state: ServerState) -> Self {
-        let log_path = state.log_dir.join(format!("agent-{}.log", id));
+        let log_path = state.log_dir.join(agent_log_file_name(&id));
         let log = match std::fs::File::options()
             .append(true)
             .write(true)
@@ -139,7 +163,7 @@ impl AgentConnection {
         let log_path = self
             .state
             .log_dir
-            .join(format!("agent-{}-task-{}-app-{}.log", self.id, task, app));
+            .join(app_log_file_name(&self.id, task, app));
         match std::fs::File::options()
             .append(true)
             .write(true)
@@ -314,4 +338,45 @@ fn process_agent_message(msg: &[u8]) -> Option<AgentRequest> {
             log::warn!("Failed to parse agent message ({} bytes): {e}", msg.len());
         })
         .ok()
+}
+
+#[cfg(test)]
+mod log_name_tests {
+    use super::*;
+
+    #[test]
+    fn watched_paths_become_plain_file_names() {
+        assert_eq!(
+            app_log_file_name("a1", 3, "/var/log/myapp/endpoint.log"),
+            "agent-a1-task-3-app-endpoint.log.log"
+        );
+        assert_eq!(
+            app_log_file_name("a1", 3, "C:\\ProgramData\\myapp\\endpoint.log"),
+            "agent-a1-task-3-app-endpoint.log.log"
+        );
+    }
+
+    #[test]
+    fn nothing_the_agent_sends_can_leave_the_log_directory() {
+        for name in [
+            app_log_file_name("../../etc", 1, "../../../shadow"),
+            app_log_file_name("a/b", 1, "x"),
+            agent_log_file_name("../../x"),
+            agent_log_file_name("a\\b"),
+        ] {
+            assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+            assert!(
+                std::path::Path::new(&name).components().count() == 1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_agent_ids_are_unchanged() {
+        assert_eq!(
+            agent_log_file_name("3f2a9c1e-0b4d-4e7a-9c11-aa22bb33cc44"),
+            "agent-3f2a9c1e-0b4d-4e7a-9c11-aa22bb33cc44.log"
+        );
+    }
 }

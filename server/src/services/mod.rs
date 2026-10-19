@@ -1,5 +1,8 @@
 pub mod auth;
+pub mod capture;
 pub mod credentials;
+pub mod evidence;
+pub mod expectations;
 pub mod production;
 use moxidize_core::{
     api::{
@@ -42,6 +45,23 @@ pub trait ServerServices: Send + Sync {
     /// Gets the next scenario task for an agent
     fn get_next_task_for_agent(&self, agent: &str) -> Option<AgentTask>;
 
+    /// The running run `agent` is taking part in, if any. Used to file its traffic
+    /// under that run's evidence bundle.
+    fn run_for_agent(&self, _agent: &str) -> Option<String> {
+        None
+    }
+
+    /// Reports an exchange the proxy carried for `agent`. Open `HttpRequest` /
+    /// `HttpResponse` expectations of the agent's runs are evaluated against it; the
+    /// ones it resolves are returned. Must not reserve or dispatch any agent work.
+    fn observe_exchange(
+        &self,
+        _agent: &str,
+        _exchange: expectations::ObservedExchange,
+    ) -> Vec<expectations::ExpectationResult> {
+        Vec::new()
+    }
+
     /// Uploads an agent artifact
     fn upload_artifact(&self, name: &str, location: &str);
 
@@ -64,8 +84,33 @@ pub trait ServerServices: Send + Sync {
     /// Start a run from a quick config: resolve scenario by ID or inline YAML, apply overrides, and start
     fn quick_run(&self, config: QuickRunConfig) -> MoxidizeResult<String>;
 
+    /// Like `start_scenario_with_lab`, applying `profiles` after the scenario's defaults.
+    fn start_scenario_with_profiles(
+        &self,
+        _id: String,
+        _lab: Option<String>,
+        _profiles: Vec<String>,
+    ) -> MoxidizeResult<String> {
+        Err(moxidize_core::err::MoxidizeError::Other(
+            "profiles are not supported".to_string(),
+        ))
+    }
+
+    /// The profiles the server offers, values of credential-like names masked.
+    fn list_profiles(&self) -> Vec<moxidize_core::api::ProfileSummary> {
+        Vec::new()
+    }
+
     /// Stop a specific run by run_id
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()>;
+
+    /// Records who started a run, for the stop permission check and the archive.
+    fn set_run_owner(&self, _run_id: &str, _owner: &str) {}
+
+    /// The user who started a run; `None` for runs started by a trigger.
+    fn run_owner(&self, _run_id: &str) -> Option<String> {
+        None
+    }
 
     /// Remove a scenario from the queue (stops all active runs)
     fn stop_testing_scenario(&self) -> MoxidizeResult<()>;
@@ -126,7 +171,7 @@ pub trait ServerServices: Send + Sync {
     fn record_agent_heartbeat(&self, agent_id: &str);
 
     /// Reload YAML scenario files from the `scenarios/` directory without restarting.
-    fn reload_file_scenarios(&self) -> MoxidizeResult<usize>;
+    fn reload_file_scenarios(&self) -> MoxidizeResult<moxidize_core::api::ReloadOutcome>;
 
     /// Update the VM pool status for a VmSpawner agent based on its status report.
     fn update_vm_pool(&self, spawner_id: &str, report: VmStatusReport);

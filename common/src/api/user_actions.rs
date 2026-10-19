@@ -29,6 +29,8 @@ pub enum UserAction {
     ListRuns,
     CreateScenario(CreateScenario),
     EnumerateScenarios,
+    /// The profiles the server offers (`--profile NAME`).
+    EnumerateProfiles,
     EnumerateTestingScenarios,
     EnumerateAgents,
     RemoveAgent(String),
@@ -51,6 +53,9 @@ pub struct StartScenario {
     pub id: String,
     #[serde(default)]
     pub lab: Option<String>,
+    /// Profiles applied after the scenario's `default_profiles`; later ones win.
+    #[serde(default)]
+    pub profiles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,6 +70,10 @@ pub struct QuickRunConfig {
     pub parameter_overrides: BTreeMap<String, String>,
     #[serde(default)]
     pub variable_overrides: BTreeMap<String, String>,
+    /// Profiles applied after the scenario's `default_profiles`; later ones win. Explicit
+    /// parameter and variable overrides win over all of them.
+    #[serde(default)]
+    pub profiles: Vec<String>,
     /// Override the remote proxy target for this run only. Takes precedence over
     /// the scenario-level `remote_server` and the `REMOTE_SERVER` environment variable.
     #[serde(default)]
@@ -90,11 +99,13 @@ pub enum UserActionResponse {
     ListRuns(Vec<RunSummary>),
     CreateScenario(MoxidizeResult<()>),
     EnumerateScenarios(Vec<ScenarioSummary>),
+    EnumerateProfiles(Vec<crate::api::ProfileSummary>),
     EnumerateTestingScenarios(Vec<TestingScenarioSummary>),
     EnumerateAgents(Vec<AgentStatus>),
     RemoveAgent(MoxidizeResult<()>),
     Report(TestingReport),
     ResyncTestingScenario(MoxidizeResult<()>),
+    ReloadScenarios(crate::api::ReloadOutcome),
     #[default]
     None,
 }
@@ -104,6 +115,7 @@ fn should_serialize_and_deserialize() {
     let action = UserAction::StartScenario(StartScenario {
         id: "scenario 1".into(),
         lab: None,
+        profiles: Vec::new(),
     });
     let txt = serde_json::to_string(&action).unwrap();
     println!("{}", txt);

@@ -1383,9 +1383,15 @@ impl UserApp {
                 UserActionResponse::RemoveAgent(v) => {
                     self.show_text(format!("Remove agent {}", result_to_string(v)));
                 }
+                // The TUI does not list profiles yet; use `list-profiles`.
+                UserActionResponse::EnumerateProfiles(_) => {}
                 UserActionResponse::EnumerateScenarios(v) => {
                     self.scenarios = v;
                     return;
+                }
+                UserActionResponse::ReloadScenarios(outcome) => {
+                    self.show_text(crate::cli::format_reload_outcome(&outcome));
+                    self.send(&UserAction::EnumerateScenarios);
                 }
                 UserActionResponse::EnumerateTestingScenarios(v) => {
                     self.testing_scenarios = v;
@@ -1545,7 +1551,11 @@ impl UserApp {
     }
 
     fn start_sceanario(&mut self, id: String) {
-        self.send(&UserAction::StartScenario(StartScenario { id, lab: None }));
+        self.send(&UserAction::StartScenario(StartScenario {
+            id,
+            lab: None,
+            profiles: Vec::new(),
+        }));
     }
 
     fn start_scenario_all_labs(&mut self, id: String) {

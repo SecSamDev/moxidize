@@ -1,0 +1,4 @@
+description: Release 1.3.0 of the application under test
+extends: [release-1.2.0]   # applied first; only what differs needs to be written
+variables:
+  version: "1.3.0"

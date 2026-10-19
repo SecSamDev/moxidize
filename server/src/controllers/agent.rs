@@ -71,7 +71,8 @@ async fn connect_agent(
 }
 
 /// Validate the agent's authentication token
-async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<(), AuthError> {
+/// Validates the agent's token and identity headers; returns the agent id.
+async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
     // Extract Authorization header
     let auth_header = req
         .headers()
@@ -141,7 +142,7 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
         }
     }
 
-    Ok(())
+    Ok(token_agent_id.clone())
 }
 
 /// Self-enrollment endpoint: an agent presents a shared enrollment token
@@ -194,7 +195,11 @@ async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Respon
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let key_str = format!("Agent::{:x}::{}", now, info.id.replace(' ', "_"));
+    let key_str = format!(
+        "Agent::{}::{}",
+        crate::services::auth::random_secret(),
+        info.id.replace(' ', "_")
+    );
     let token = Token::Agent(key_str.clone());
     let metadata = TokenMetadata {
         token_type: TokenType::Agent,
@@ -226,25 +231,24 @@ async fn download_file(
     state: Data<ServerState>,
 ) -> impl Responder {
     // Validate agent token for file download
-    match validate_agent_token(&request, state.as_ref()).await {
-        Err(e) => {
-            log::warn!("File download authentication failed: {:?}", e);
-            return HttpResponse::Forbidden().finish();
-        }
-        Ok(_) => {}
+    if let Err(e) = validate_agent_token(&request, state.as_ref()).await {
+        log::warn!("File download authentication failed: {:?}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    if !crate::paths::is_plain_file_name(&filename) {
+        log::warn!("Rejected download of {:?}: not a plain file name", filename);
+        return HttpResponse::BadRequest().finish();
     }
 
     log::info!("Downloading file: {}", filename);
-    let file_path = std::env::current_dir()
-        .unwrap()
-        .join("workspace")
-        .join(filename.as_str());
-
-    let file = match actix_files::NamedFile::open_async(file_path).await {
-        Ok(v) => v,
-        Err(_) => return HttpResponse::NotFound().finish(),
+    // Curated files first, then what agents uploaded (a build's output, for example).
+    let Some(file_path) = crate::paths::get().locate_download(&filename) else {
+        return HttpResponse::NotFound().finish();
     };
-    file.into_response(&request)
+    match actix_files::NamedFile::open_async(file_path).await {
+        Ok(file) => file.into_response(&request),
+        Err(_) => HttpResponse::NotFound().finish(),
+    }
 }
 
 async fn upload_file(
@@ -253,26 +257,47 @@ async fn upload_file(
     body: web::Bytes,
     state: Data<ServerState>,
 ) -> impl Responder {
-    match validate_agent_token(&request, state.as_ref()).await {
+    use crate::paths::UploadError;
+    let agent_id = match validate_agent_token(&request, state.as_ref()).await {
+        Ok(id) => id,
         Err(e) => {
             log::warn!("File upload authentication failed: {:?}", e);
             return HttpResponse::Forbidden().finish();
         }
+    };
+    let run = state
+        .services
+        .run_for_agent(&agent_id)
+        .unwrap_or_else(|| "unassigned".to_string());
+    match crate::paths::get().store_upload(&run, &filename, &body) {
         Ok(_) => {}
-    }
-    let workspace = std::env::current_dir().unwrap().join("workspace");
-    if let Err(e) = std::fs::create_dir_all(&workspace) {
-        log::error!("Cannot create workspace dir: {}", e);
-        return HttpResponse::InternalServerError().finish();
-    }
-    let file_path = workspace.join(filename.as_str());
-    if let Err(e) = std::fs::write(&file_path, &body) {
-        log::error!("Cannot save uploaded file {}: {}", filename, e);
-        return HttpResponse::InternalServerError().finish();
+        Err(UploadError::BadName) => {
+            log::warn!("Rejected upload of {:?}: not a plain file name", filename);
+            return HttpResponse::BadRequest().finish();
+        }
+        Err(UploadError::Curated) => {
+            log::warn!(
+                "Agent {} tried to overwrite the curated file '{}'",
+                agent_id,
+                filename
+            );
+            return HttpResponse::Conflict().json(serde_json::json!({
+                "error": "a file with this name is managed on the server and cannot be overwritten"
+            }));
+        }
+        Err(UploadError::Io(e)) => {
+            log::error!("Cannot save uploaded file {}: {}", filename, e);
+            return HttpResponse::InternalServerError().finish();
+        }
     }
     let url = format!("/_agent/file/{}", filename);
     state.services.record_artifact(filename.as_str(), &url);
-    log::info!("Stored artifact '{}' ({} bytes)", filename, body.len());
+    log::info!(
+        "Stored artifact '{}' ({} bytes) for run {}",
+        filename,
+        body.len(),
+        run
+    );
     HttpResponse::Ok().finish()
 }
 

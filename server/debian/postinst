@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# The service account owns /var/lib/moxidize and /var/log/moxidize (created by systemd).
+if [ "$1" = "configure" ]; then
+    getent group moxidize >/dev/null || addgroup --system moxidize
+    getent passwd moxidize >/dev/null || adduser --system --ingroup moxidize \
+        --home /var/lib/moxidize --no-create-home --shell /usr/sbin/nologin moxidize
+fi
+#DEBHELPER#
+exit 0

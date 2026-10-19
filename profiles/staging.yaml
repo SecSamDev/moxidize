@@ -1,0 +1,4 @@
+description: Staging environment the installed application reports to
+variables:
+  server: staging.example.com:443
+  api_key: replace-me     # values of credential-like names are masked in listings and history

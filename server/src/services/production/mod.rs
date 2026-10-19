@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::{
     repository::{
@@ -14,7 +14,13 @@ use crate::{
     utils::now_milliseconds,
 };
 
-use super::ServerServices;
+use super::{
+    evidence::EvidenceStore,
+    expectations::{ExpectationResult, ObservedExchange},
+    ServerServices,
+};
+
+pub use archive::archive_all_finished;
 use moxidize_core::{
     action::TestActionType,
     api::{
@@ -45,8 +51,11 @@ fn scenario_content_hash(scenario: &TestScenario) -> u64 {
     hasher.finish()
 }
 
+mod archive;
 mod lifecycle;
 mod matching;
+mod server_tasks;
+mod traffic;
 mod triggers;
 
 const SPAWN_TASK_OFFSET: u32 = 1_000_000_000;
@@ -57,11 +66,51 @@ const MAX_OVERRIDE_VALUE_LEN: usize = 1_024;
 
 pub struct ProductionService {
     repo: Arc<dyn Repository>,
+    /// Recently proxied exchanges, for expectation evaluation. Lock order: `db`
+    /// first, then `traffic`.
+    traffic: Arc<Mutex<traffic::TrafficBuffer>>,
+    /// Where finished and stopped runs are archived, when configured.
+    evidence: Option<Arc<EvidenceStore>>,
+    /// Per-agent log directory, so a run's bundle can carry its share of the logs.
+    log_dir: Option<std::path::PathBuf>,
+    /// The workspace agents download from (`files/`, then the old flat layout); when set,
+    /// a run whose files are not there is refused at start.
+    workspace_dir: Option<std::path::PathBuf>,
+    /// Profiles offered to runs (see `moxidize_core::profile`); replaced on reload.
+    profiles: Arc<std::sync::RwLock<moxidize_core::profile::ProfileSet>>,
 }
 impl ProductionService {
     pub fn new(repo: impl Repository + 'static) -> Self {
+        Self::new_with_evidence(repo, None)
+    }
+
+    pub fn new_with_evidence(
+        repo: impl Repository + 'static,
+        evidence: Option<Arc<EvidenceStore>>,
+    ) -> Self {
+        Self::new_with_evidence_and_logs(repo, evidence, None)
+    }
+
+    /// Refuse runs whose declared files are missing from `dir`.
+    pub fn with_workspace_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.workspace_dir = Some(dir);
+        self
+    }
+
+    pub fn new_with_evidence_and_logs(
+        repo: impl Repository + 'static,
+        evidence: Option<Arc<EvidenceStore>>,
+        log_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        let tick_logs = log_dir.clone();
+        let tick_profiles_owner: Arc<std::sync::RwLock<moxidize_core::profile::ProfileSet>> =
+            Arc::default();
+        let tick_profiles = tick_profiles_owner.clone();
         let repo: Arc<dyn Repository> = Arc::new(repo);
+        let tick_evidence = evidence.clone();
         let db = repo.db().clone();
+        let traffic: Arc<Mutex<traffic::TrafficBuffer>> = Arc::default();
+        let tick_traffic = traffic.clone();
         // Only start the background lifecycle task when a Tokio runtime is present.
         // In unit tests that use #[test] (not #[tokio::test]) there is no runtime.
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -71,17 +120,501 @@ impl ProductionService {
                 loop {
                     ticker.tick().await;
                     let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-                    triggers::maybe_activate_next_triggered_scenario(&mut db);
+                    triggers::maybe_activate_next_triggered_scenario(
+                        &mut db,
+                        tick_logs.as_deref(),
+                        &tick_profiles.read().unwrap_or_else(|p| p.into_inner()),
+                    );
                     lifecycle::expire_pending_spawns(&mut db);
                     lifecycle::expire_pending_builds(&mut db);
                     lifecycle::expire_unmatched_tasks(&mut db);
                     lifecycle::evict_stale_agents(&mut db);
                     lifecycle::prune_stale_registered_agents(&mut db);
+                    // Archive before pruning: the bundle outlives the in-memory run.
+                    if let Some(store) = &tick_evidence {
+                        archive::archive_finished_runs_with_logs(
+                            &mut db,
+                            store,
+                            tick_logs.as_deref(),
+                        );
+                    }
                     lifecycle::prune_completed_runs(&mut db);
+                    // Deadlines of expectations nothing new arrived for.
+                    let traffic = tick_traffic.lock().unwrap_or_else(|p| p.into_inner());
+                    server_tasks::evaluate_open_expectations(&mut db, &traffic, now_milliseconds());
                 }
             });
         }
-        Self { repo }
+        Self {
+            repo,
+            traffic,
+            evidence,
+            log_dir,
+            workspace_dir: None,
+            profiles: tick_profiles_owner,
+        }
+    }
+
+    /// The report of an archived run (the newest one without an id), read from its bundle.
+    fn archived_report(&self, run_id: Option<&str>) -> Option<TestingReport> {
+        let store = self.evidence.as_ref()?;
+        let id = match run_id {
+            Some(id) => id.to_string(),
+            None => store.list().first()?.run_id.clone(),
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(&store.read_bundle_file(&id, "report.json")?).ok()?;
+        let data: moxidize_core::api::ReportData =
+            serde_json::from_value(json.get("report")?.clone()).ok()?;
+        let markdown = String::from_utf8(store.read_bundle_file(&id, "report.md")?).ok()?;
+        Some(TestingReport {
+            id: data.id.clone(),
+            date: data.date,
+            data,
+            report: markdown,
+        })
+    }
+
+    /// Marks the unfinished run(s) `Aborted` and writes their bundle. `only` limits it
+    /// to one run. Without an evidence store this is a no-op, as before.
+    fn archive_stopped(&self, db: &mut crate::repository::memory::Database, only: Option<&str>) {
+        let Some(store) = &self.evidence else {
+            return;
+        };
+        let now = now_milliseconds();
+        for (id, run) in db.runs.iter_mut() {
+            if only.map_or(true, |o| o == id)
+                && run
+                    .transition_state(crate::repository::memory::RunState::Aborted)
+                    .is_ok()
+            {
+                run.completed_at = Some(now);
+            }
+        }
+        archive::archive_finished_runs_with_logs(db, store, self.log_dir.as_deref());
+    }
+
+    /// Records a task result and advances the run: critical-failure abort, run
+    /// completion, VM release. Works on an already locked database so both agent
+    /// results and server-evaluated expectations go through the same path.
+    pub(super) fn record_result(
+        db: &mut crate::repository::memory::Database,
+        task: AgentTaskResult,
+    ) {
+        log::info!("Task completed: {}-{}", task.agent, task.id);
+        if task.action == TestActionType::SpawnVm {
+            let target = Self::target_task_id_for_spawn_result(db, &task);
+            if let Some((target_run_id, task_id)) = target {
+                if let Some(run) = db.runs.get_mut(&target_run_id) {
+                    run.pending_spawns.remove(&task_id);
+                    run.reserved_tasks.remove(&task_id);
+                }
+                if let Err(err) = &task.result {
+                    lifecycle::mark_task_failed(
+                        db,
+                        &target_run_id,
+                        task_id,
+                        &task.agent,
+                        format!("SpawnVm failed for task {}: {}", task_id, err),
+                    );
+                }
+            }
+        }
+        let agent_id = task.agent.clone();
+        let task_id = task.id;
+        let task_failed = task.result.is_err();
+        let task_error_msg = task.result.as_ref().err().map(|e| e.to_string());
+        let run_id_for_task: Option<String> = db
+            .runs
+            .iter()
+            .find(|(_, run)| run.reserved_tasks.contains_key(&task_id))
+            .map(|(id, _)| id.clone())
+            .or_else(|| {
+                db.runs
+                    .contains_key(&task.run_id)
+                    .then(|| task.run_id.clone())
+            });
+        db.set_task(task);
+
+        // H2: If a critical task failed, abort the run immediately by marking all
+        // remaining pending tasks as failed and setting run state to Failed.
+        if task_failed {
+            if let Some(run_id) = &run_id_for_task {
+                let is_critical = db
+                    .runs
+                    .get(run_id)
+                    .and_then(|run| run.scenario.tasks.iter().find(|t| t.id == task_id))
+                    .map(|t| t.critical)
+                    .unwrap_or(false);
+                if is_critical {
+                    let error_msg =
+                        task_error_msg.unwrap_or_else(|| "critical task failed".to_string());
+                    let pending_ids: Vec<u32> = db
+                        .runs
+                        .get(run_id)
+                        .map(|run| {
+                            run.scenario
+                                .tasks
+                                .iter()
+                                .filter(|t| !matching::has_task_result(run, t.id))
+                                .map(|t| t.id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    log::warn!(
+                        "Run {}: critical task {} failed — aborting {} remaining task(s): {}",
+                        run_id,
+                        task_id,
+                        pending_ids.len(),
+                        error_msg
+                    );
+                    let abort_msg =
+                        format!("Aborted: critical task {} failed: {}", task_id, error_msg);
+                    for pending_id in pending_ids {
+                        lifecycle::mark_task_failed(
+                            db,
+                            run_id,
+                            pending_id,
+                            "server",
+                            abort_msg.clone(),
+                        );
+                    }
+                    if let Some(run) = db.runs.get_mut(run_id) {
+                        let _ = run.transition_state(crate::repository::memory::RunState::Failed);
+                        run.completed_at = Some(now_milliseconds());
+                        run.reserved_tasks.clear();
+                    }
+                    for runs in db.agent_runs.values_mut() {
+                        runs.remove(run_id);
+                    }
+                    db.save();
+                    return;
+                }
+            }
+        }
+
+        if let Some(run_id) = run_id_for_task {
+            let all_done = db
+                .runs
+                .get(&run_id)
+                .map(|run| {
+                    run.scenario
+                        .tasks
+                        .iter()
+                        .all(|t| matching::has_task_result(run, t.id))
+                })
+                .unwrap_or(false);
+            if all_done {
+                let any_failed = db
+                    .runs
+                    .get(&run_id)
+                    .map(|run| {
+                        run.state.values().any(|agent_state| {
+                            agent_state.results.values().any(|r| r.result.is_err())
+                        })
+                    })
+                    .unwrap_or(false);
+                if let Some(run) = db.runs.get_mut(&run_id) {
+                    let target = if any_failed {
+                        crate::repository::memory::RunState::Failed
+                    } else {
+                        crate::repository::memory::RunState::Completed
+                    };
+                    let _ = run.transition_state(target);
+                    run.completed_at = Some(now_milliseconds());
+                    log::info!("Run {} finished with state {:?}", run_id, run.run_state);
+                }
+                let vms_to_free: Vec<(String, String, String)> = db
+                    .vm_pool
+                    .iter()
+                    .flat_map(|(spawner_id, state)| {
+                        state
+                            .active_vms
+                            .iter()
+                            .filter(|vm| vm.agent_id.as_deref() == Some(&run_id))
+                            .map(|vm| {
+                                (spawner_id.clone(), vm.vm_id.clone(), vm.template_id.clone())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                for (spawner_id, vm_id, template_id) in vms_to_free {
+                    // Inlined equivalent of get_agent_role_config: `db` is already
+                    // locked in this method, and that helper re-locks it internally.
+                    let base_snapshot = db
+                        .agents
+                        .get(&spawner_id)
+                        .and_then(|agent| matching::resolve_role_runtime_config(&agent.role))
+                        .and_then(|config| {
+                            config
+                                .vm_spawn_templates
+                                .into_iter()
+                                .find(|t| t.id == template_id)
+                        })
+                        .and_then(|t| t.base_snapshot);
+                    match base_snapshot {
+                        Some(snapshot_name) => {
+                            db.pending_restores
+                                .entry(spawner_id)
+                                .or_default()
+                                .push_back(moxidize_core::api::agent::VmRestoreRequest {
+                                    vm_id,
+                                    snapshot_name,
+                                });
+                        }
+                        None => {
+                            db.pending_deprovisions
+                                .entry(spawner_id)
+                                .or_default()
+                                .push_back(vm_id);
+                        }
+                    }
+                }
+                for runs in db.agent_runs.values_mut() {
+                    runs.remove(&run_id);
+                }
+            }
+        }
+        if let Some(runs) = db.agent_runs.get(&agent_id) {
+            if runs.is_empty() {
+                db.agent_runs.remove(&agent_id);
+            }
+        }
+        db.save();
+    }
+
+    /// Builds the report of a run from the database. Without an id it is the most
+    /// recently created run.
+    pub(super) fn build_report(
+        db: &crate::repository::memory::Database,
+        run_id: Option<&str>,
+    ) -> MoxidizeResult<TestingReport> {
+        let run = match run_id {
+            Some(id) => db
+                .runs
+                .get(id)
+                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
+            None => db
+                .runs
+                .values()
+                .max_by_key(|r| r.created_at)
+                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
+        };
+        let scenario = &run.scenario;
+        let state = &run.state;
+        let now = now_milliseconds();
+        let agents_total = state.len();
+
+        // Build structured ReportData first, then derive markdown from it.
+        let mut scene_map: BTreeMap<u32, SceneReport> = BTreeMap::new();
+        for task in &scenario.tasks {
+            let scene_entry = scene_map.entry(task.scene_id).or_insert_with(|| {
+                let name = scenario
+                    .scenes
+                    .get(&task.scene_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Unknown scene".to_string());
+                SceneReport {
+                    id: task.scene_id,
+                    name,
+                    status: String::new(),
+                    passed: 0,
+                    failed: 0,
+                    total: 0,
+                    tasks: Vec::new(),
+                }
+            });
+
+            let task_type: &str = (&task.action).into();
+            let mut task_report = SceneTaskReport {
+                id: task.id,
+                action: task_type.to_string(),
+                phase_index: task.phase_index,
+                is_preparation: task.preparation,
+                results: Vec::new(),
+            };
+
+            for (agent, agent_state) in state.iter() {
+                let hostname = db
+                    .agents
+                    .get(agent.as_str())
+                    .map(|v| v.hostname.clone())
+                    .unwrap_or_default();
+                let agent_result = match agent_state.results.get(&task.id) {
+                    Some(r) => {
+                        let (status, error) = match &r.result {
+                            Ok(_) => ("pass".to_string(), None),
+                            Err(e) => ("fail".to_string(), Some(e.to_string())),
+                        };
+                        let duration = if r.start > 0 && r.end > 0 {
+                            Some(r.end - r.start)
+                        } else {
+                            None
+                        };
+                        TaskAgentResult {
+                            agent: agent.clone(),
+                            hostname,
+                            status,
+                            error,
+                            start_ms: if r.start > 0 { Some(r.start) } else { None },
+                            end_ms: if r.end > 0 { Some(r.end) } else { None },
+                            duration_ms: duration,
+                        }
+                    }
+                    None => TaskAgentResult {
+                        agent: agent.clone(),
+                        hostname,
+                        status: "pending".to_string(),
+                        error: None,
+                        start_ms: None,
+                        end_ms: None,
+                        duration_ms: None,
+                    },
+                };
+                task_report.results.push(agent_result);
+            }
+
+            scene_entry.tasks.push(task_report);
+        }
+
+        // Compute per-scene pass/fail and track which agents passed every scene.
+        let mut global_passing: BTreeSet<String> = state.keys().cloned().collect();
+        for scene in scene_map.values_mut() {
+            let mut scene_ok: BTreeSet<String> = state.keys().cloned().collect();
+            for task in &scene.tasks {
+                for r in &task.results {
+                    if r.status != "pass" {
+                        scene_ok.remove(&r.agent);
+                    }
+                }
+            }
+            scene.passed = scene_ok.len();
+            scene.failed = agents_total.saturating_sub(scene.passed);
+            scene.total = agents_total;
+            scene.status = if scene.passed == agents_total {
+                "pass".to_string()
+            } else if scene.passed == 0 {
+                "fail".to_string()
+            } else {
+                "partial".to_string()
+            };
+            for agent in state.keys() {
+                if !scene_ok.contains(agent) {
+                    global_passing.remove(agent);
+                }
+            }
+        }
+
+        let passed_agents = global_passing.len();
+        let overall_status = if passed_agents == agents_total {
+            "pass"
+        } else if passed_agents == 0 && agents_total > 0 {
+            "fail"
+        } else {
+            "partial"
+        };
+
+        let data = ReportData {
+            id: scenario.name.clone(),
+            run_id: run.run_id.clone(),
+            date: now,
+            scenario_name: scenario.name.clone(),
+            status: overall_status.to_string(),
+            total_agents: agents_total,
+            passed_agents,
+            scenes: scene_map.into_values().collect(),
+            expectations: expectation_reports(run),
+        };
+
+        let report = render_report_markdown(&data);
+        Ok(TestingReport {
+            date: now,
+            id: data.id.clone(),
+            report,
+            data,
+        })
+    }
+
+    /// Loads the scenario files under `dir` (see `moxidize_core::scenario_loader`) and
+    /// replaces the file scenarios in one step. Files that fail are reported and skipped.
+    /// If nothing at all could be loaded because of errors, the scenarios already loaded
+    /// are kept: a typo must not empty the list.
+    pub(crate) fn reload_scenarios_from(
+        &self,
+        dir: &std::path::Path,
+    ) -> moxidize_core::api::ReloadOutcome {
+        let report = moxidize_core::scenario_loader::load_scenarios(dir);
+        for e in &report.errors {
+            log::warn!("Scenario file {}: {}", e.file, e.message);
+        }
+        let errors = report.errors;
+        let mut current = self
+            .repo
+            .scenarios()
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if report.scenarios.is_empty() && !errors.is_empty() && !current.is_empty() {
+            log::error!(
+                "Reload of {} loaded nothing ({} error(s)); keeping the {} scenario(s) already loaded",
+                dir.display(),
+                errors.len(),
+                current.len()
+            );
+            return moxidize_core::api::ReloadOutcome {
+                loaded: current.len(),
+                errors,
+                kept_previous: true,
+                ..Default::default()
+            };
+        }
+        *current = report.scenarios.into_iter().map(|l| l.scenario).collect();
+        log::info!(
+            "Reloaded {} scenarios from {} ({} file(s) skipped)",
+            current.len(),
+            dir.display(),
+            errors.len()
+        );
+        moxidize_core::api::ReloadOutcome {
+            loaded: current.len(),
+            errors,
+            kept_previous: false,
+            ..Default::default()
+        }
+    }
+
+    /// Re-reads the profiles directory. Profiles that fail to load are reported and left
+    /// out; the previous set stays when nothing loads but something failed.
+    fn reload_profiles_from(
+        &self,
+        dir: &std::path::Path,
+    ) -> (usize, Vec<moxidize_core::api::ScenarioLoadError>) {
+        let load = moxidize_core::profile::load_profiles(dir);
+        for e in &load.errors {
+            log::warn!("Profile {}: {}", e.file, e.message);
+        }
+        let mut current = self.profiles.write().unwrap_or_else(|p| p.into_inner());
+        if load.set.is_empty() && !load.errors.is_empty() && !current.is_empty() {
+            log::error!(
+                "Reload of profiles in {} loaded nothing ({} error(s)); keeping the {} already loaded",
+                dir.display(),
+                load.errors.len(),
+                current.len()
+            );
+            return (current.len(), load.errors);
+        }
+        *current = load.set;
+        (current.len(), load.errors)
+    }
+
+    /// Loads the profiles at startup (call once, after construction).
+    pub fn load_profiles_from(&self, dir: &std::path::Path) {
+        let (n, errors) = self.reload_profiles_from(dir);
+        log::info!(
+            "Loaded {} profile(s) from {} ({} file(s) skipped)",
+            n,
+            dir.display(),
+            errors.len()
+        );
     }
 
     fn build_task_from_config(cfg: &BuildConfig) -> BuildTask {
@@ -385,6 +918,53 @@ impl ProductionService {
     }
 }
 
+/// One line per traffic expectation of the run, with what each concluded.
+fn expectation_reports(run: &ActiveRun) -> Vec<moxidize_core::api::ExpectationReport> {
+    run.scenario
+        .tasks
+        .iter()
+        .filter(|t| matching::is_server_action(&t.action))
+        .map(|t| {
+            let action: &str = (&t.action).into();
+            let result = run
+                .state
+                .iter()
+                .find_map(|(agent, st)| st.results.get(&t.id).map(|r| (agent.clone(), r.clone())));
+            let outcome = run
+                .expectation_outcomes
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_default();
+            let (agent, status, message) = match &result {
+                Some((agent, r)) => match &r.result {
+                    Ok(()) => (agent.clone(), "pass", outcome.message.clone()),
+                    Err(e) => (agent.clone(), "fail", e.to_string()),
+                },
+                None => (String::new(), "pending", String::new()),
+            };
+            moxidize_core::api::ExpectationReport {
+                task_id: t.id,
+                action: action.to_string(),
+                agent,
+                status: status.to_string(),
+                message,
+                matched: outcome.matched,
+                passed: outcome.passed,
+                failed: outcome.failed,
+                passing_seqs: outcome.passing_seqs,
+                failing_seqs: outcome.failing_seqs,
+            }
+        })
+        .collect()
+}
+
+fn seqs_text(seqs: &[u64]) -> String {
+    seqs.iter()
+        .map(|s| format!("#{s}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn render_report_markdown(data: &ReportData) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("# ");
@@ -414,6 +994,38 @@ fn render_report_markdown(data: &ReportData) -> String {
         }
         out.push_str("\n</details>\n");
         out.push_str(&format!("**Resume {}/{}**\n\n", scene.passed, scene.total));
+    }
+    if !data.expectations.is_empty() {
+        out.push_str("## Traffic expectations\n\n");
+        out.push_str(
+            "|ID|State|Action|Agent|Matched|Passed|Failed|Evidence (capture #seq)|Detail|\n\
+             |---|---|---|---|---|---|---|---|---|\n",
+        );
+        for e in &data.expectations {
+            let icon = match e.status.as_str() {
+                "pass" => "✅",
+                "fail" => "❌",
+                _ => "🕔",
+            };
+            let evidence = if e.status == "fail" {
+                seqs_text(&e.failing_seqs)
+            } else {
+                seqs_text(&e.passing_seqs)
+            };
+            out.push_str(&format!(
+                "|{}|{}|{}|{}|{}|{}|{}|{}|{}|\n",
+                e.task_id,
+                icon,
+                e.action,
+                e.agent,
+                e.matched,
+                e.passed,
+                e.failed,
+                evidence,
+                e.message.replace('|', "\\|")
+            ));
+        }
+        out.push('\n');
     }
     let status_icon = if data.passed_agents == data.total_agents {
         "✅"
@@ -448,10 +1060,245 @@ fn build_run_summary(
     }
 }
 
+/// What a caller adds to a scenario when starting a run.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Profiles to apply after the scenario's `default_profiles`.
+    pub profiles: Vec<String>,
+    /// Explicit `--param` / `--var` values: they win over profiles.
+    pub parameter_overrides: std::collections::BTreeMap<String, String>,
+    pub variable_overrides: std::collections::BTreeMap<String, String>,
+}
+
+/// What was applied to a run, for the record.
+pub(super) struct AppliedValues {
+    pub profiles: Vec<String>,
+    pub values: std::collections::BTreeMap<String, String>,
+}
+
+impl ProductionService {
+    /// Replaces the profiles the server offers (startup and reload).
+    pub fn set_profiles(&self, set: moxidize_core::profile::ProfileSet) {
+        *self.profiles.write().unwrap_or_else(|p| p.into_inner()) = set;
+    }
+
+    /// Applies `default_profiles`, the run's profiles and its explicit overrides to the
+    /// working copy of the scenario, then checks `required_variables`.
+    fn apply_run_values(
+        &self,
+        scenario: &mut TestScenario,
+        lab_id: Option<&str>,
+        opts: &RunOptions,
+    ) -> MoxidizeResult<AppliedValues> {
+        use moxidize_core::profile::{apply_profiles, apply_values, OsBuckets};
+        let names: Vec<String> = scenario
+            .default_profiles
+            .iter()
+            .chain(opts.profiles.iter())
+            .cloned()
+            .collect();
+        let set = self.profiles.read().unwrap_or_else(|p| p.into_inner());
+        let chain = set.resolve(&names).map_err(|e| {
+            MoxidizeError::InvalidInput(format!("Scenario '{}': {}", scenario.name, e))
+        })?;
+        apply_profiles(scenario, lab_id, &chain);
+        let mut values = std::collections::BTreeMap::new();
+        for p in &chain {
+            values.extend(p.text_variables());
+        }
+
+        let mut vars = moxidize_core::variables::ScenarioVariables::default();
+        for (k, v) in &opts.variable_overrides {
+            vars.global.insert(k, TestParameter::Text(v.clone()));
+            values.insert(k.clone(), v.clone());
+        }
+        let mut params = moxidize_core::parameters::ScenarioParameters::default();
+        for (k, v) in &opts.parameter_overrides {
+            params.global.insert(k, TestParameter::Text(v.clone()));
+        }
+        apply_values(scenario, lab_id, &vars, &params);
+
+        let merged =
+            scenario.merge_variables_with_lab(scenario.get_laboratory(lab_id.unwrap_or("")));
+        let missing: Vec<&String> = scenario
+            .required_variables
+            .iter()
+            .filter(|name| {
+                !merged
+                    .buckets()
+                    .iter()
+                    .any(|b| b.contains_key(name.as_str()))
+            })
+            .collect();
+        if !missing.is_empty() {
+            return Err(MoxidizeError::InvalidInput(format!(
+                "Scenario '{}' needs a value for: {}.\nPass a profile (--profile NAME; available: {}) or --var NAME=VALUE.",
+                scenario.name,
+                missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                match set.names().join(", ") {
+                    n if n.is_empty() => "none".to_string(),
+                    n => n,
+                }
+            )));
+        }
+        for p in crate::domains::scenario::unresolved_references(scenario, &merged) {
+            log::warn!("Scenario '{}': {}", scenario.name, p);
+        }
+        Ok(AppliedValues {
+            profiles: names,
+            values: crate::domains::scenario::mask_secret_values(values),
+        })
+    }
+
+    /// Starts a run. `opts` carries what the caller chose on top of the template: profiles
+    /// (after the scenario's `default_profiles`) and explicit overrides, which win over both.
+    fn start_run(
+        &self,
+        scenario: String,
+        lab_id: Option<String>,
+        opts: RunOptions,
+    ) -> MoxidizeResult<String> {
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        let mut scenario_def = db
+            .scenarios
+            .get(&scenario)
+            .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?
+            .clone();
+        let lab_id_str = lab_id.as_deref();
+        if lab_id_str.is_some() && scenario_def.get_laboratory(lab_id_str.unwrap()).is_none() {
+            return Err(MoxidizeError::Other(format!(
+                "Laboratory '{}' not found in scenario '{}'",
+                lab_id_str.unwrap(),
+                scenario
+            )));
+        }
+        let applied = self.apply_run_values(&mut scenario_def, lab_id_str, &opts)?;
+
+        // H6: Validate that every required lab slot has at least one connected agent.
+        if let Some(lab) = scenario_def.get_laboratory(lab_id_str.unwrap_or("")) {
+            for slot in lab.agents.iter().filter(|s| s.required) {
+                let any_match = db
+                    .agents
+                    .values()
+                    .any(|agent| matching::matches_agent_slot(agent, slot));
+                if !any_match {
+                    let slot_desc = format!(
+                        "role={:?}{}{}{}",
+                        slot.role,
+                        if let Some(os) = &slot.os {
+                            format!(" os={:?}", os)
+                        } else {
+                            String::new()
+                        },
+                        if let Some(arch) = &slot.arch {
+                            format!(" arch={:?}", arch)
+                        } else {
+                            String::new()
+                        },
+                        if !slot.tags.is_empty() {
+                            format!(" tags=[{}]", slot.tags.join(","))
+                        } else {
+                            String::new()
+                        },
+                    );
+                    return Err(MoxidizeError::InvalidInput(format!(
+                        "No connected agent satisfies required lab slot: {}",
+                        slot_desc
+                    )));
+                }
+            }
+        }
+
+        // M5: Validate required action parameters against the merged (scenario + lab) param set.
+        let merged_params = scenario_def
+            .merge_parameters_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
+        crate::domains::scenario::validate_scenario(&scenario_def, &merged_params)?;
+
+        // Fail now, naming the file, instead of after the agent's first download.
+        if let Some(dir) = &self.workspace_dir {
+            let lab_files = scenario_def
+                .get_laboratory(lab_id_str.unwrap_or(""))
+                .map(|l| l.files.clone())
+                .unwrap_or_default();
+            let oses: Vec<Os> = db
+                .agents
+                .values()
+                .filter(|a| a.role.is_executor())
+                .map(|a| a.os.clone())
+                .collect();
+            let variables = scenario_def
+                .merge_variables_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
+            let missing = crate::domains::scenario::missing_files(
+                &scenario_def,
+                &merged_params,
+                &variables,
+                &lab_files,
+                &oses,
+                |name| crate::paths::find_in_workspace(dir, name).is_some(),
+            );
+            if !missing.is_empty() {
+                return Err(MoxidizeError::InvalidInput(format!(
+                    "Scenario '{}' cannot start, upload these files first:\n{}",
+                    scenario,
+                    missing.join("\n")
+                )));
+            }
+        }
+
+        let run_id = format!(
+            "run-{}-{}-{}",
+            scenario,
+            lab_id.as_deref().unwrap_or("default"),
+            now_milliseconds()
+        );
+        let calculated = matching::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
+
+        let pending_build_names: Vec<String> =
+            scenario_def.builds.iter().map(|b| b.name.clone()).collect();
+        for build in &scenario_def.builds {
+            db.pending_builds.push(Self::build_task_from_config(build));
+        }
+
+        // M1: pre-build dispatch queue so active scene/phase lookup is O(1).
+        // Server-evaluated expectations are included: a phase waits for them.
+        let pending_queue: std::collections::BTreeSet<(u32, u32, u32)> = calculated
+            .tasks
+            .iter()
+            .map(|t| (t.scene_id, t.phase_index, t.id))
+            .collect();
+
+        db.runs.insert(
+            run_id.clone(),
+            ActiveRun {
+                run_id: run_id.clone(),
+                trace_id: crate::utils::generate_trace_id(),
+                scenario: calculated,
+                active_trigger_run: None,
+                pending_build_names,
+                created_at: now_milliseconds(),
+                pending_queue,
+                profiles: applied.profiles,
+                profile_values: applied.values,
+                log_start: self
+                    .log_dir
+                    .as_deref()
+                    .map(archive::log_sizes)
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+        db.save();
+        Ok(run_id)
+    }
+}
+
 impl ServerServices for ProductionService {
     fn backup_db(&self, location: &str) -> MoxidizeResult<()> {
         let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        db.save_as(location);
+        let path = db
+            .save_as(location)
+            .map_err(|e| MoxidizeError::Io(format!("cannot write the backup: {e}")))?;
+        log::info!("Database backed up to {}", path.display());
         Ok(())
     }
 
@@ -620,7 +1467,11 @@ impl ServerServices for ProductionService {
         }
 
         // Activate any pending triggered runs before looking for tasks.
-        triggers::maybe_activate_next_triggered_scenario(&mut db);
+        triggers::maybe_activate_next_triggered_scenario(
+            &mut db,
+            self.log_dir.as_deref(),
+            &self.profiles.read().unwrap_or_else(|p| p.into_inner()),
+        );
         let active_runs = db.agent_runs.get(agent).cloned().unwrap_or_default();
         let mut all_run_ids: Vec<String> = db.runs.keys().cloned().collect();
         all_run_ids.sort_by(|a, b| {
@@ -714,97 +1565,23 @@ impl ServerServices for ProductionService {
         scenario: String,
         lab_id: Option<String>,
     ) -> MoxidizeResult<String> {
-        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        let scenario_def = db
-            .scenarios
-            .get(&scenario)
-            .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?
-            .clone();
-        let lab_id_str = lab_id.as_deref();
-        if lab_id_str.is_some() && scenario_def.get_laboratory(lab_id_str.unwrap()).is_none() {
-            return Err(MoxidizeError::Other(format!(
-                "Laboratory '{}' not found in scenario '{}'",
-                lab_id_str.unwrap(),
-                scenario
-            )));
-        }
-        // H6: Validate that every required lab slot has at least one connected agent.
-        if let Some(lab) = scenario_def.get_laboratory(lab_id_str.unwrap_or("")) {
-            for slot in lab.agents.iter().filter(|s| s.required) {
-                let any_match = db
-                    .agents
-                    .values()
-                    .any(|agent| matching::matches_agent_slot(agent, slot));
-                if !any_match {
-                    let slot_desc = format!(
-                        "role={:?}{}{}{}",
-                        slot.role,
-                        if let Some(os) = &slot.os {
-                            format!(" os={:?}", os)
-                        } else {
-                            String::new()
-                        },
-                        if let Some(arch) = &slot.arch {
-                            format!(" arch={:?}", arch)
-                        } else {
-                            String::new()
-                        },
-                        if !slot.tags.is_empty() {
-                            format!(" tags=[{}]", slot.tags.join(","))
-                        } else {
-                            String::new()
-                        },
-                    );
-                    return Err(MoxidizeError::InvalidInput(format!(
-                        "No connected agent satisfies required lab slot: {}",
-                        slot_desc
-                    )));
-                }
-            }
-        }
+        self.start_run(scenario, lab_id, RunOptions::default())
+    }
 
-        // M5: Validate required action parameters against the merged (scenario + lab) param set.
-        let merged_params = scenario_def
-            .merge_parameters_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
-        crate::domains::scenario::validate_scenario(&scenario_def, &merged_params)?;
-
-        let run_id = format!(
-            "run-{}-{}-{}",
+    fn start_scenario_with_profiles(
+        &self,
+        scenario: String,
+        lab_id: Option<String>,
+        profiles: Vec<String>,
+    ) -> MoxidizeResult<String> {
+        self.start_run(
             scenario,
-            lab_id.as_deref().unwrap_or("default"),
-            now_milliseconds()
-        );
-        let calculated = matching::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
-
-        let pending_build_names: Vec<String> =
-            scenario_def.builds.iter().map(|b| b.name.clone()).collect();
-        for build in &scenario_def.builds {
-            db.pending_builds.push(Self::build_task_from_config(build));
-        }
-
-        // M1: pre-build dispatch queue so active scene/phase lookup is O(1).
-        let pending_queue: std::collections::BTreeSet<(u32, u32, u32)> = calculated
-            .tasks
-            .iter()
-            .filter(|t| !matching::is_server_action(&t.action))
-            .map(|t| (t.scene_id, t.phase_index, t.id))
-            .collect();
-
-        db.runs.insert(
-            run_id.clone(),
-            ActiveRun {
-                run_id: run_id.clone(),
-                trace_id: crate::utils::generate_trace_id(),
-                scenario: calculated,
-                active_trigger_run: None,
-                pending_build_names,
-                created_at: now_milliseconds(),
-                pending_queue,
+            lab_id,
+            RunOptions {
+                profiles,
                 ..Default::default()
             },
-        );
-        db.save();
-        Ok(run_id)
+        )
     }
 
     fn start_scenario_all_labs(&self, scenario: String) -> MoxidizeResult<Vec<String>> {
@@ -870,19 +1647,7 @@ impl ServerServices for ProductionService {
             ));
         };
 
-        for (k, v) in &config.parameter_overrides {
-            scenario
-                .parameters
-                .global
-                .insert(k, TestParameter::Text(v.clone()));
-        }
-        for (k, v) in &config.variable_overrides {
-            scenario
-                .variables
-                .global
-                .insert(k, TestParameter::Text(v.clone()));
-        }
-
+        let source_name = scenario.name.clone();
         let transient_name = format!("quickrun-{}", crate::utils::now_milliseconds());
         scenario.name = transient_name.clone();
         let remote_server_url = config.remote_server_url.clone();
@@ -890,11 +1655,20 @@ impl ServerServices for ProductionService {
             let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
             db.scenarios.insert(transient_name.clone(), scenario);
         }
-        let run_id = self.start_scenario_with_lab(transient_name, config.lab)?;
-        if let Some(url) = remote_server_url {
+        let run_id = self.start_run(
+            transient_name,
+            config.lab,
+            RunOptions {
+                profiles: config.profiles.clone(),
+                parameter_overrides: config.parameter_overrides.clone(),
+                variable_overrides: config.variable_overrides.clone(),
+            },
+        )?;
+        {
             let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
             if let Some(run) = db.runs.get_mut(&run_id) {
-                run.remote_server_url = Some(url);
+                run.remote_server_url = remote_server_url;
+                run.source_scenario = Some(source_name);
             }
         }
         Ok(run_id)
@@ -902,15 +1676,44 @@ impl ServerServices for ProductionService {
 
     fn stop_run(&self, run_id: &str) -> MoxidizeResult<()> {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        if db.runs.remove(run_id).is_none() {
+        if !db.runs.contains_key(run_id) {
             return Err(MoxidizeError::NotFound("resource not found".to_string()));
         }
+        // A stopped run is evidence too: archive it before it leaves memory.
+        self.archive_stopped(&mut db, Some(run_id));
+        db.runs.remove(run_id);
         for runs in db.agent_runs.values_mut() {
             runs.remove(run_id);
         }
         db.agent_runs.retain(|_, runs| !runs.is_empty());
         db.save();
         Ok(())
+    }
+
+    fn run_for_agent(&self, agent_id: &str) -> Option<String> {
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        // Only a run still in progress: an agent's old, finished runs stay listed too.
+        db.agent_runs
+            .get(agent_id)?
+            .iter()
+            .find(|id| {
+                db.runs
+                    .get(*id)
+                    .is_some_and(|r| r.run_state == crate::repository::memory::RunState::Running)
+            })
+            .cloned()
+    }
+
+    fn set_run_owner(&self, run_id: &str, owner: &str) {
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(run) = db.runs.get_mut(run_id) {
+            run.started_by = Some(owner.to_string());
+        }
+    }
+
+    fn run_owner(&self, run_id: &str) -> Option<String> {
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        db.runs.get(run_id)?.started_by.clone()
     }
 
     fn list_runs(&self) -> Vec<String> {
@@ -920,6 +1723,7 @@ impl ServerServices for ProductionService {
 
     fn stop_testing_scenario(&self) -> MoxidizeResult<()> {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        self.archive_stopped(&mut db, None);
         db.runs.clear();
         db.agent_runs.clear();
         Ok(())
@@ -1042,185 +1846,16 @@ impl ServerServices for ProductionService {
 
     #[tracing::instrument(skip(self, task), fields(agent_id = %task.agent, task_id = task.id, run_id = %task.run_id))]
     fn set_task_as_executed(&self, task: AgentTaskResult) {
-        log::info!("Task completed: {}-{}", task.agent, task.id);
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        if task.action == TestActionType::SpawnVm {
-            let target = Self::target_task_id_for_spawn_result(&db, &task);
-            if let Some((target_run_id, task_id)) = target {
-                if let Some(run) = db.runs.get_mut(&target_run_id) {
-                    run.pending_spawns.remove(&task_id);
-                    run.reserved_tasks.remove(&task_id);
-                }
-                if let Err(err) = &task.result {
-                    lifecycle::mark_task_failed(
-                        &mut db,
-                        &target_run_id,
-                        task_id,
-                        &task.agent,
-                        format!("SpawnVm failed for task {}: {}", task_id, err),
-                    );
-                }
-            }
-        }
-        let agent_id = task.agent.clone();
-        let task_id = task.id;
-        let task_failed = task.result.is_err();
-        let task_error_msg = task.result.as_ref().err().map(|e| e.to_string());
-        let run_id_for_task: Option<String> = db
-            .runs
-            .iter()
-            .find(|(_, run)| run.reserved_tasks.contains_key(&task_id))
-            .map(|(id, _)| id.clone());
-        db.set_task(task);
+        Self::record_result(&mut db, task);
+    }
 
-        // H2: If a critical task failed, abort the run immediately by marking all
-        // remaining pending tasks as failed and setting run state to Failed.
-        if task_failed {
-            if let Some(run_id) = &run_id_for_task {
-                let is_critical = db
-                    .runs
-                    .get(run_id)
-                    .and_then(|run| run.scenario.tasks.iter().find(|t| t.id == task_id))
-                    .map(|t| t.critical)
-                    .unwrap_or(false);
-                if is_critical {
-                    let error_msg =
-                        task_error_msg.unwrap_or_else(|| "critical task failed".to_string());
-                    let pending_ids: Vec<u32> = db
-                        .runs
-                        .get(run_id)
-                        .map(|run| {
-                            run.scenario
-                                .tasks
-                                .iter()
-                                .filter(|t| {
-                                    !matching::is_server_action(&t.action)
-                                        && !matching::has_task_result(run, t.id)
-                                })
-                                .map(|t| t.id)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    log::warn!(
-                        "Run {}: critical task {} failed — aborting {} remaining task(s): {}",
-                        run_id,
-                        task_id,
-                        pending_ids.len(),
-                        error_msg
-                    );
-                    let abort_msg =
-                        format!("Aborted: critical task {} failed: {}", task_id, error_msg);
-                    for pending_id in pending_ids {
-                        lifecycle::mark_task_failed(
-                            &mut db,
-                            run_id,
-                            pending_id,
-                            "server",
-                            abort_msg.clone(),
-                        );
-                    }
-                    if let Some(run) = db.runs.get_mut(run_id) {
-                        let _ = run.transition_state(crate::repository::memory::RunState::Failed);
-                        run.completed_at = Some(now_milliseconds());
-                        run.reserved_tasks.clear();
-                    }
-                    for runs in db.agent_runs.values_mut() {
-                        runs.remove(run_id);
-                    }
-                    db.save();
-                    return;
-                }
-            }
-        }
-
-        if let Some(run_id) = run_id_for_task {
-            let all_done = db
-                .runs
-                .get(&run_id)
-                .map(|run| {
-                    run.scenario.tasks.iter().all(|t| {
-                        matching::is_server_action(&t.action)
-                            || matching::has_task_result(run, t.id)
-                    })
-                })
-                .unwrap_or(false);
-            if all_done {
-                let any_failed = db
-                    .runs
-                    .get(&run_id)
-                    .map(|run| {
-                        run.state.values().any(|agent_state| {
-                            agent_state.results.values().any(|r| r.result.is_err())
-                        })
-                    })
-                    .unwrap_or(false);
-                if let Some(run) = db.runs.get_mut(&run_id) {
-                    let target = if any_failed {
-                        crate::repository::memory::RunState::Failed
-                    } else {
-                        crate::repository::memory::RunState::Completed
-                    };
-                    let _ = run.transition_state(target);
-                    run.completed_at = Some(now_milliseconds());
-                    log::info!("Run {} finished with state {:?}", run_id, run.run_state);
-                }
-                let vms_to_free: Vec<(String, String, String)> = db
-                    .vm_pool
-                    .iter()
-                    .flat_map(|(spawner_id, state)| {
-                        state
-                            .active_vms
-                            .iter()
-                            .filter(|vm| vm.agent_id.as_deref() == Some(&run_id))
-                            .map(|vm| {
-                                (spawner_id.clone(), vm.vm_id.clone(), vm.template_id.clone())
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                for (spawner_id, vm_id, template_id) in vms_to_free {
-                    // Inlined equivalent of get_agent_role_config: `db` is already
-                    // locked in this method, and that helper re-locks it internally.
-                    let base_snapshot = db
-                        .agents
-                        .get(&spawner_id)
-                        .and_then(|agent| matching::resolve_role_runtime_config(&agent.role))
-                        .and_then(|config| {
-                            config
-                                .vm_spawn_templates
-                                .into_iter()
-                                .find(|t| t.id == template_id)
-                        })
-                        .and_then(|t| t.base_snapshot);
-                    match base_snapshot {
-                        Some(snapshot_name) => {
-                            db.pending_restores
-                                .entry(spawner_id)
-                                .or_default()
-                                .push_back(moxidize_core::api::agent::VmRestoreRequest {
-                                    vm_id,
-                                    snapshot_name,
-                                });
-                        }
-                        None => {
-                            db.pending_deprovisions
-                                .entry(spawner_id)
-                                .or_default()
-                                .push_back(vm_id);
-                        }
-                    }
-                }
-                for runs in db.agent_runs.values_mut() {
-                    runs.remove(&run_id);
-                }
-            }
-        }
-        if let Some(runs) = db.agent_runs.get(&agent_id) {
-            if runs.is_empty() {
-                db.agent_runs.remove(&agent_id);
-            }
-        }
-        db.save();
+    fn observe_exchange(&self, agent: &str, exchange: ObservedExchange) -> Vec<ExpectationResult> {
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        let mut traffic = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+        let now = exchange.ts_ms.max(now_milliseconds());
+        traffic.push(agent, exchange);
+        server_tasks::evaluate_open_expectations(&mut db, &traffic, now)
     }
 
     fn remote_server(&self) -> MoxidizeResult<String> {
@@ -1269,150 +1904,17 @@ impl ServerServices for ProductionService {
     }
 
     fn generate_report(&self, run_id: Option<&str>) -> MoxidizeResult<TestingReport> {
-        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        let run = match run_id {
-            Some(id) => db
-                .runs
-                .get(id)
-                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
-            None => db
-                .runs
-                .values()
-                .next()
-                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
+        let live = {
+            let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+            Self::build_report(&db, run_id)
         };
-        let scenario = &run.scenario;
-        let state = &run.state;
-        let now = now_milliseconds();
-        let agents_total = state.len();
-
-        // Build structured ReportData first, then derive markdown from it.
-        let mut scene_map: BTreeMap<u32, SceneReport> = BTreeMap::new();
-        for task in &scenario.tasks {
-            let scene_entry = scene_map.entry(task.scene_id).or_insert_with(|| {
-                let name = scenario
-                    .scenes
-                    .get(&task.scene_id)
-                    .cloned()
-                    .unwrap_or_else(|| "Unknown scene".to_string());
-                SceneReport {
-                    id: task.scene_id,
-                    name,
-                    status: String::new(),
-                    passed: 0,
-                    failed: 0,
-                    total: 0,
-                    tasks: Vec::new(),
-                }
-            });
-
-            let task_type: &str = (&task.action).into();
-            let mut task_report = SceneTaskReport {
-                id: task.id,
-                action: task_type.to_string(),
-                phase_index: task.phase_index,
-                is_preparation: task.preparation,
-                results: Vec::new(),
-            };
-
-            for (agent, agent_state) in state.iter() {
-                let hostname = db
-                    .agents
-                    .get(agent.as_str())
-                    .map(|v| v.hostname.clone())
-                    .unwrap_or_default();
-                let agent_result = match agent_state.results.get(&task.id) {
-                    Some(r) => {
-                        let (status, error) = match &r.result {
-                            Ok(_) => ("pass".to_string(), None),
-                            Err(e) => ("fail".to_string(), Some(e.to_string())),
-                        };
-                        let duration = if r.start > 0 && r.end > 0 {
-                            Some(r.end - r.start)
-                        } else {
-                            None
-                        };
-                        TaskAgentResult {
-                            agent: agent.clone(),
-                            hostname,
-                            status,
-                            error,
-                            start_ms: if r.start > 0 { Some(r.start) } else { None },
-                            end_ms: if r.end > 0 { Some(r.end) } else { None },
-                            duration_ms: duration,
-                        }
-                    }
-                    None => TaskAgentResult {
-                        agent: agent.clone(),
-                        hostname,
-                        status: "pending".to_string(),
-                        error: None,
-                        start_ms: None,
-                        end_ms: None,
-                        duration_ms: None,
-                    },
-                };
-                task_report.results.push(agent_result);
-            }
-
-            scene_entry.tasks.push(task_report);
+        match live {
+            // A run pruned from memory still has its bundle.
+            Err(MoxidizeError::NotFound(_)) => self
+                .archived_report(run_id)
+                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string())),
+            other => other,
         }
-
-        // Compute per-scene pass/fail and track which agents passed every scene.
-        let mut global_passing: BTreeSet<String> = state.keys().cloned().collect();
-        for scene in scene_map.values_mut() {
-            let mut scene_ok: BTreeSet<String> = state.keys().cloned().collect();
-            for task in &scene.tasks {
-                for r in &task.results {
-                    if r.status != "pass" {
-                        scene_ok.remove(&r.agent);
-                    }
-                }
-            }
-            scene.passed = scene_ok.len();
-            scene.failed = agents_total.saturating_sub(scene.passed);
-            scene.total = agents_total;
-            scene.status = if scene.passed == agents_total {
-                "pass".to_string()
-            } else if scene.passed == 0 {
-                "fail".to_string()
-            } else {
-                "partial".to_string()
-            };
-            for agent in state.keys() {
-                if !scene_ok.contains(agent) {
-                    global_passing.remove(agent);
-                }
-            }
-        }
-
-        let passed_agents = global_passing.len();
-        let overall_status = if passed_agents == agents_total {
-            "pass"
-        } else if passed_agents == 0 && agents_total > 0 {
-            "fail"
-        } else {
-            "partial"
-        };
-
-        let data = ReportData {
-            id: scenario.name.clone(),
-            run_id: run.run_id.clone(),
-            date: now,
-            scenario_name: scenario.name.clone(),
-            status: overall_status.to_string(),
-            total_agents: agents_total,
-            passed_agents,
-            scenes: scene_map.into_values().collect(),
-        };
-
-        let report = render_report_markdown(&data);
-        Ok(TestingReport {
-            date: now,
-            id: data.id.clone(),
-            report,
-            data,
-        })
     }
 
     fn list_agents(&self) -> Vec<moxidize_core::api::agent::AgentStatus> {
@@ -1518,46 +2020,38 @@ impl ServerServices for ProductionService {
             .insert(agent_id.to_string(), crate::utils::now_milliseconds());
     }
 
-    fn reload_file_scenarios(&self) -> MoxidizeResult<usize> {
-        let location = match std::env::var("SCENARIOS") {
-            Ok(v) => std::path::PathBuf::from(v),
-            Err(_) => std::env::current_dir().unwrap().join("scenarios"),
-        };
-        if !location.exists() {
-            return Err(MoxidizeError::Other(format!(
-                "Scenarios directory not found: {}",
-                location.display()
-            )));
-        }
-        let mut loaded = Vec::new();
-        for entry in std::fs::read_dir(&location)
-            .map_err(|e| MoxidizeError::Other(format!("Cannot read scenarios dir: {}", e)))?
-        {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let content = match std::fs::read_to_string(entry.path()) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            match serde_yaml::from_str::<TestScenario>(&content) {
-                Ok(scenario) => loaded.push(scenario),
-                Err(e) => log::warn!("Cannot parse scenario {:?}: {}", entry.file_name(), e),
-            }
-        }
-        let count = loaded.len();
-        *self
-            .repo
-            .scenarios()
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = loaded;
-        log::info!(
-            "Hot-reloaded {} scenarios from {}",
-            count,
-            location.display()
-        );
-        Ok(count)
+    fn reload_file_scenarios(&self) -> MoxidizeResult<moxidize_core::api::ReloadOutcome> {
+        let env = |k: &str| std::env::var(k).ok();
+        let dir = crate::config::resolve_scenarios_dir(&env);
+        let mut outcome = self.reload_scenarios_from(&dir);
+        let (profiles_loaded, profile_errors) =
+            self.reload_profiles_from(&crate::config::resolve_profiles_dir(&env));
+        outcome.profiles_loaded = profiles_loaded;
+        outcome.profile_errors = profile_errors;
+        Ok(outcome)
+    }
+
+    fn list_profiles(&self) -> Vec<moxidize_core::api::ProfileSummary> {
+        use moxidize_core::profile::OsBuckets;
+        self.profiles
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(name, p)| moxidize_core::api::ProfileSummary {
+                name: name.clone(),
+                description: p.description.clone(),
+                extends: p.extends.clone(),
+                variables: crate::domains::scenario::mask_secret_values(p.text_variables()),
+                parameters: p
+                    .parameters
+                    .buckets()
+                    .iter()
+                    .flat_map(|b| b.keys().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            })
+            .collect()
     }
 
     fn update_vm_pool(&self, spawner_id: &str, report: moxidize_core::api::agent::VmStatusReport) {
@@ -2741,6 +3235,23 @@ scenes:
         let db = service.repo.db().lock().unwrap();
         assert!(db.runs.values().any(|r| r.active_trigger_run.is_some()));
         assert!(db.pending_trigger_runs.is_empty());
+        let run = db
+            .runs
+            .values()
+            .find(|r| r.active_trigger_run.is_some())
+            .unwrap();
+        assert!(run.created_at > 0, "timeouts need a creation time");
+        assert!(
+            !run.pending_queue.is_empty(),
+            "the phase queue must be built"
+        );
+        let version = run
+            .scenario
+            .scenario
+            .parameters
+            .global
+            .get("trigger_version");
+        assert!(matches!(version, Some(TestParameter::Text(v)) if v == "1.2.7"));
     }
 
     #[test]
@@ -2878,5 +3389,465 @@ scenes: []
 
         let result = service.get_scenario(known_name);
         assert_eq!(result.unwrap().name, known_name);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::repository::memory::{Database, MemoryRepository};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    const SOLO: &str = "name: NAME\ndescription: d\nvariables: {}\nparameters: {}\nactions: []\nscene_preparation: {}\nscenes:\n  - name: s\n    phases: [Install]\n";
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "mox-reload-{}-{}-{}",
+            tag,
+            std::process::id(),
+            crate::utils::generate_trace_id()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn service() -> (ProductionService, Arc<RwLock<Vec<TestScenario>>>) {
+        let db = Arc::new(Mutex::new(Database::default()));
+        let scenarios = Arc::new(RwLock::new(Vec::<TestScenario>::new()));
+        (
+            ProductionService::new(MemoryRepository::new(&db, &scenarios)),
+            scenarios,
+        )
+    }
+
+    fn names(s: &Arc<RwLock<Vec<TestScenario>>>) -> Vec<String> {
+        s.read().unwrap().iter().map(|x| x.name.clone()).collect()
+    }
+
+    #[test]
+    fn a_reload_replaces_the_scenarios_and_reports_skipped_files() {
+        let d = dir("partial");
+        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
+        std::fs::write(d.join("b.yaml"), "name: [broken\n").unwrap();
+        let (svc, scenarios) = service();
+
+        let out = svc.reload_scenarios_from(&d);
+
+        assert_eq!(out.loaded, 1);
+        assert!(!out.kept_previous);
+        assert_eq!(out.errors.len(), 1);
+        assert_eq!(out.errors[0].file, "b.yaml");
+        assert_eq!(names(&scenarios), ["alpha"]);
+    }
+
+    #[test]
+    fn a_reload_where_every_file_is_broken_keeps_the_previous_scenarios() {
+        let d = dir("allbroken");
+        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
+        let (svc, scenarios) = service();
+        assert_eq!(svc.reload_scenarios_from(&d).loaded, 1);
+
+        std::fs::write(d.join("a.yaml"), "name: [oops\n").unwrap();
+        let out = svc.reload_scenarios_from(&d);
+
+        assert!(out.kept_previous);
+        assert_eq!(out.loaded, 1);
+        assert_eq!(out.errors.len(), 1);
+        assert_eq!(
+            names(&scenarios),
+            ["alpha"],
+            "a typo must not empty the list"
+        );
+    }
+
+    #[test]
+    fn deleting_every_file_cleanly_does_empty_the_list() {
+        let d = dir("emptied");
+        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
+        let (svc, scenarios) = service();
+        svc.reload_scenarios_from(&d);
+        std::fs::remove_file(d.join("a.yaml")).unwrap();
+
+        let out = svc.reload_scenarios_from(&d);
+
+        assert_eq!(
+            (out.loaded, out.errors.len(), out.kept_previous),
+            (0, 0, false)
+        );
+        assert!(names(&scenarios).is_empty());
+    }
+
+    #[test]
+    fn a_reload_follows_a_main_yaml_edit() {
+        let d = dir("group");
+        std::fs::write(d.join("main.yaml"), "parameters:\n  app: one\n").unwrap();
+        std::fs::write(
+            d.join("x.yaml"),
+            "name: x\nscenes:\n  - name: s\n    phases: [Install]\n",
+        )
+        .unwrap();
+        let (svc, scenarios) = service();
+        svc.reload_scenarios_from(&d);
+        let app = |s: &Arc<RwLock<Vec<TestScenario>>>| {
+            String::try_from(s.read().unwrap()[0].parameters.global.get("app").unwrap()).unwrap()
+        };
+        assert_eq!(app(&scenarios), "one");
+
+        std::fs::write(d.join("main.yaml"), "parameters:\n  app: two\n").unwrap();
+        svc.reload_scenarios_from(&d);
+
+        assert_eq!(app(&scenarios), "two");
+    }
+}
+
+#[cfg(test)]
+mod file_preflight_tests {
+    use super::*;
+    use crate::repository::memory::{Database, MemoryRepository};
+    use moxidize_core::{
+        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
+        scenario::TestScenario,
+    };
+
+    const SCENARIO: &str = r#"
+name: needs-files
+description: t
+variables: {}
+parameters:
+  windows:
+    $installer: MyApp.msi
+  linux:
+    $installer: myapp.deb
+actions: []
+files: [MyApp.msi, myapp.deb]
+scene_preparation: {}
+scenes:
+  - name: s
+    phases:
+      - Install
+"#;
+
+    #[test]
+    fn a_run_is_refused_until_its_installer_is_uploaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "mox-files-{}-{}",
+            std::process::id(),
+            crate::utils::generate_trace_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Mutex::new(Database::default()));
+        let scenario: TestScenario = serde_yaml::from_str(SCENARIO).unwrap();
+        db.lock()
+            .unwrap()
+            .scenarios
+            .insert(scenario.name.clone(), scenario);
+        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
+        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios))
+            .with_workspace_dir(dir.clone());
+        service.register_new_agent(ConnectAgent {
+            id: "w1".into(),
+            hostname: "w1".into(),
+            os: Os::Windows,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: vec![],
+            role: AgentRole::RunExecutor,
+            capabilities: AgentCapabilities::default(),
+        });
+
+        let err = service
+            .start_scenario_with_lab("needs-files".into(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MyApp.msi") && err.contains("upload"), "{err}");
+        assert!(
+            !err.contains("myapp.deb"),
+            "no Linux agent is connected: {err}"
+        );
+        assert!(db.lock().unwrap().runs.is_empty());
+
+        std::fs::write(dir.join("MyApp.msi"), b"x").unwrap();
+        assert!(service
+            .start_scenario_with_lab("needs-files".into(), None)
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod profile_run_tests {
+    use super::*;
+    use crate::repository::memory::{Database, MemoryRepository};
+    use moxidize_core::{
+        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
+        parameters::TestParameter,
+        scenario::TestScenario,
+    };
+
+    const SCENARIO: &str = r#"
+name: versioned
+description: t
+variables:
+  windows:
+    version: "0.0.1"
+parameters:
+  windows:
+    $installer: "myapp-${version}.msi"
+files: ["myapp-${version}.msi"]
+required_variables: [version]
+default_profiles: [env]
+actions: []
+scene_preparation: {}
+scenes:
+  - name: s
+    phases:
+      - Install
+laboratories:
+  - id: lab
+    variables:
+      version: "lab-version"
+"#;
+
+    const NEEDS_VERSION: &str = r#"
+name: needs
+description: t
+variables: {}
+parameters:
+  $installer: "myapp-${version}.msi"
+required_variables: [version]
+actions: []
+files: []
+scene_preparation: {}
+scenes:
+  - name: s
+    phases:
+      - Install
+"#;
+
+    struct Fx {
+        service: ProductionService,
+        db: Arc<Mutex<Database>>,
+        files: std::path::PathBuf,
+    }
+
+    fn fixture(tag: &str) -> Fx {
+        let root = std::env::temp_dir().join(format!(
+            "mox-profrun-{tag}-{}-{}",
+            std::process::id(),
+            crate::utils::generate_trace_id()
+        ));
+        let files = root.join("files");
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("env.yaml"),
+            "variables:\n  server: s1\n  api_key: abc123\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("rel-2.yaml"),
+            "variables:\n  version: \"2.0.0\"\n",
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(Database::default()));
+        for yaml in [SCENARIO, NEEDS_VERSION] {
+            let s: TestScenario = serde_yaml::from_str(yaml).unwrap();
+            db.lock().unwrap().scenarios.insert(s.name.clone(), s);
+        }
+        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
+        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios))
+            .with_workspace_dir(root.clone());
+        service.load_profiles_from(&profiles);
+        service.register_new_agent(ConnectAgent {
+            id: "w1".into(),
+            hostname: "w1".into(),
+            os: Os::Windows,
+            arch: Arch::X64,
+            ip: "127.0.0.1".into(),
+            os_version: String::new(),
+            tags: vec![],
+            role: AgentRole::RunExecutor,
+            capabilities: AgentCapabilities::default(),
+        });
+        Fx { service, db, files }
+    }
+
+    fn windows_version(f: &Fx, run: &str) -> String {
+        let db = f.db.lock().unwrap();
+        let r = &db.runs[run];
+        let merged = r
+            .scenario
+            .scenario
+            .merge_variables_with_lab(r.scenario.lab.as_ref());
+        match merged.windows.0.get("version") {
+            Some(TestParameter::Text(t)) => t.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_profile_beats_the_template_even_in_the_os_bucket_and_the_lab() {
+        let f = fixture("beats");
+        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
+        let run = f
+            .service
+            .start_scenario_with_profiles(
+                "versioned".into(),
+                Some("lab".into()),
+                vec!["rel-2".into()],
+            )
+            .unwrap();
+        assert_eq!(windows_version(&f, &run), "2.0.0");
+        let db = f.db.lock().unwrap();
+        // The scenario's own default profile came first, then the one the run named.
+        assert_eq!(db.runs[&run].profiles, vec!["env", "rel-2"]);
+        assert_eq!(
+            db.runs[&run]
+                .profile_values
+                .get("version")
+                .map(String::as_str),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            db.runs[&run]
+                .profile_values
+                .get("server")
+                .map(String::as_str),
+            Some("s1")
+        );
+    }
+
+    #[test]
+    fn credential_like_values_are_masked_in_the_record_and_in_the_listing() {
+        let f = fixture("mask");
+        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
+        let run = f
+            .service
+            .start_scenario_with_profiles("versioned".into(), None, vec!["rel-2".into()])
+            .unwrap();
+        assert_eq!(
+            f.db.lock().unwrap().runs[&run].profile_values["api_key"],
+            "***"
+        );
+        let listed = f.service.list_profiles();
+        let env = listed.iter().find(|p| p.name == "env").unwrap();
+        assert_eq!(env.variables["api_key"], "***");
+        assert_eq!(env.variables["server"], "s1");
+    }
+
+    #[test]
+    fn explicit_overrides_beat_profiles_and_the_os_bucket() {
+        let f = fixture("override");
+        std::fs::write(f.files.join("myapp-9.9.9.msi"), b"x").unwrap();
+        let run = f
+            .service
+            .start_run(
+                "versioned".into(),
+                None,
+                RunOptions {
+                    profiles: vec!["rel-2".into()],
+                    variable_overrides: [("version".to_string(), "9.9.9".to_string())].into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(windows_version(&f, &run), "9.9.9");
+        assert_eq!(
+            f.db.lock().unwrap().runs[&run].profile_values["version"],
+            "9.9.9"
+        );
+    }
+
+    #[test]
+    fn the_file_check_sees_through_the_version_variable() {
+        let f = fixture("preflight");
+        let err = f
+            .service
+            .start_scenario_with_profiles("versioned".into(), None, vec!["rel-2".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("myapp-2.0.0.msi") && err.contains("upload"),
+            "{err}"
+        );
+        assert!(f.db.lock().unwrap().runs.is_empty());
+    }
+
+    #[test]
+    fn a_missing_required_variable_names_it_and_the_profiles_that_exist() {
+        let f = fixture("required");
+        let err = f
+            .service
+            .start_scenario_with_lab("needs".into(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("version") && err.contains("--profile"),
+            "{err}"
+        );
+        assert!(err.contains("env, rel-2"), "{err}");
+        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
+        let started =
+            f.service
+                .start_scenario_with_profiles("needs".into(), None, vec!["rel-2".into()]);
+        assert!(started.is_ok(), "{started:?}");
+    }
+
+    #[test]
+    fn an_unknown_profile_is_refused_with_the_available_ones() {
+        let f = fixture("unknown");
+        let err = f
+            .service
+            .start_scenario_with_profiles("versioned".into(), None, vec!["nope".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown profile 'nope'") && err.contains("rel-2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_trigger_applies_its_profiles_and_the_detected_version_wins() {
+        let f = fixture("trigger");
+        let yaml = r#"
+name: triggered
+description: t
+variables: {}
+parameters:
+  $installer: "myapp-${trigger_version}.msi"
+required_variables: [server]
+default_profiles: [env]
+triggers:
+  - software: myapp
+actions: []
+files: []
+scene_preparation: {}
+scenes:
+  - name: s
+    phases:
+      - Install
+"#;
+        let s: TestScenario = serde_yaml::from_str(yaml).unwrap();
+        f.db.lock().unwrap().scenarios.insert(s.name.clone(), s);
+        {
+            let mut db = f.db.lock().unwrap();
+            db.pending_trigger_runs
+                .push(crate::repository::memory::QueuedTriggeredRun {
+                    scenario: "triggered".into(),
+                    software: "myapp".into(),
+                    version: "3.1.4".into(),
+                    environment: "default".into(),
+                    ..Default::default()
+                });
+            let set = f.service.profiles.read().unwrap();
+            triggers::maybe_activate_next_triggered_scenario(&mut db, None, &set);
+        }
+        let db = f.db.lock().unwrap();
+        let run = db.runs.values().next().expect("the trigger started a run");
+        assert_eq!(run.profiles, vec!["env"]);
+        assert_eq!(run.profile_values["server"], "s1");
+        assert_eq!(run.profile_values["trigger_version"], "3.1.4");
     }
 }

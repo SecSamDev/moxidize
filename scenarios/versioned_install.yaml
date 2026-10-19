@@ -1,0 +1,55 @@
+name: Versioned Install
+description: >
+  Installs a chosen version of an application, checks its service and uninstalls it. The
+  version and the environment are not written here: they come from profiles, so a new
+  release needs a new profile file and no change to this scenario.
+  Run it with:  moxidize-cli run --id "Versioned Install" --profile release-1.2.0
+
+# The run is refused at start, naming what is missing, unless a profile (or --var) gives
+# a value for each of these.
+required_variables: [version]
+# Applied first on every run; a profile named on the command line is applied after it.
+default_profiles: [staging]
+
+parameters:
+  windows:
+    $installer: "myapp-${version}-x86_64.msi"
+    $service: myapp
+    install_parameters:
+      SERVER: "${server}"
+      API_KEY: "${api_key}"
+  linux:
+    $installer: "myapp-${version}-amd64.deb"
+    $service: myapp
+    install_parameters:
+      SERVER: "${server}"
+      API_KEY: "${api_key}"
+
+variables: {}
+
+# Templates are expanded with the run's values before the files are looked up, so a
+# missing myapp-1.3.0-x86_64.msi is reported before the run starts.
+files:
+  - "myapp-${version}-x86_64.msi"
+  - "myapp-${version}-amd64.deb"
+
+actions: []
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanTmpFolder
+
+scenes:
+  - name: Install, verify, uninstall
+    description: The application must install, run its service, and uninstall without errors
+    phase_timeout: 5m
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall

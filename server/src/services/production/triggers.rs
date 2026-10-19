@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use moxidize_core::{api::agent::SoftwareVersion, scenario::EnvironmentSelector};
+use moxidize_core::{
+    api::agent::SoftwareVersion, parameters::TestParameter, scenario::EnvironmentSelector,
+};
 
 use crate::{
     repository::memory::{Database, QueuedTriggeredRun, TriggeredScenarioExecution},
@@ -116,7 +118,11 @@ pub(super) fn enqueue_trigger_run_if_new(db: &mut Database, mut run: QueuedTrigg
     db.pending_trigger_runs.push(run);
 }
 
-pub(super) fn maybe_activate_next_triggered_scenario(db: &mut Database) {
+pub(super) fn maybe_activate_next_triggered_scenario(
+    db: &mut Database,
+    log_dir: Option<&std::path::Path>,
+    profiles: &moxidize_core::profile::ProfileSet,
+) {
     if db.pending_trigger_runs.is_empty() {
         return;
     }
@@ -132,6 +138,78 @@ pub(super) fn maybe_activate_next_triggered_scenario(db: &mut Database) {
             return;
         }
     };
+    let mut scenario = scenario;
+    // Profiles first (the scenario's defaults, then the trigger's own): the detected
+    // version is applied after them so it cannot be shadowed.
+    let mut profile_names = scenario.default_profiles.clone();
+    if let Some(t) = scenario
+        .triggers
+        .iter()
+        .find(|t| t.software.trim().eq_ignore_ascii_case(&next.software))
+    {
+        profile_names.extend(t.profiles.iter().cloned());
+    }
+    let mut values = std::collections::BTreeMap::new();
+    match profiles.resolve(&profile_names) {
+        Ok(chain) => {
+            moxidize_core::profile::apply_profiles(&mut scenario, None, &chain);
+            for p in &chain {
+                values.extend(p.text_variables());
+            }
+        }
+        Err(e) => {
+            log::error!(
+                "Triggered run of '{}' ({} {}) dropped: {}",
+                next.scenario,
+                next.software,
+                next.version,
+                e
+            );
+            return;
+        }
+    }
+    // The detected version reaches the scenario as parameters and as variables, so
+    // actions can install or assert exactly what the trigger saw, and `${trigger_version}`
+    // works inside installer names.
+    let mut trigger_vars = moxidize_core::variables::ScenarioVariables::default();
+    for (name, value) in [
+        ("trigger_software", &next.software),
+        ("trigger_version", &next.version),
+        ("trigger_environment", &next.environment),
+    ] {
+        scenario
+            .parameters
+            .global
+            .insert(name, TestParameter::Text(value.clone()));
+        trigger_vars
+            .global
+            .insert(name, TestParameter::Text(value.clone()));
+        values.insert(name.to_string(), value.clone());
+    }
+    moxidize_core::profile::apply_values(
+        &mut scenario,
+        None,
+        &trigger_vars,
+        &moxidize_core::parameters::ScenarioParameters::default(),
+    );
+    {
+        use moxidize_core::profile::OsBuckets;
+        let merged = scenario.merge_variables_with_lab(None);
+        let missing: Vec<&str> = scenario
+            .required_variables
+            .iter()
+            .filter(|n| !merged.buckets().iter().any(|b| b.contains_key(n.as_str())))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            log::error!(
+                "Triggered run of '{}' dropped: no value for required variable(s) {}; name a profile in the trigger or in default_profiles",
+                next.scenario,
+                missing.join(", ")
+            );
+            return;
+        }
+    }
     let mut calculated = build_calculated_scenario(&scenario, &db.agents, None);
     for task in calculated.tasks.iter_mut() {
         if is_server_action(&task.action) {
@@ -149,6 +227,18 @@ pub(super) fn maybe_activate_next_triggered_scenario(db: &mut Database) {
     } else {
         next.run_id.clone()
     };
+    // Same bookkeeping as a manual start: without it the run never times out, its
+    // server-evaluated expectations never start and its builds are never queued.
+    let pending_queue: BTreeSet<(u32, u32, u32)> = calculated
+        .tasks
+        .iter()
+        .map(|t| (t.scene_id, t.phase_index, t.id))
+        .collect();
+    let pending_build_names: Vec<String> = scenario.builds.iter().map(|b| b.name.clone()).collect();
+    for build in &scenario.builds {
+        db.pending_builds
+            .push(super::ProductionService::build_task_from_config(build));
+    }
     let active_trigger = next;
     db.runs.insert(
         run_id.clone(),
@@ -157,6 +247,12 @@ pub(super) fn maybe_activate_next_triggered_scenario(db: &mut Database) {
             trace_id: crate::utils::generate_trace_id(),
             scenario: calculated,
             active_trigger_run: Some(active_trigger),
+            pending_build_names,
+            profiles: profile_names,
+            profile_values: crate::domains::scenario::mask_secret_values(values),
+            created_at: now_milliseconds(),
+            pending_queue,
+            log_start: log_dir.map(super::archive::log_sizes).unwrap_or_default(),
             ..Default::default()
         },
     );

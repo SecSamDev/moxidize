@@ -1,0 +1,23 @@
+# Changes a few inherited things; everything else still comes from main.yaml.
+name: Multi-file service restart
+description: Restart the service and confirm it comes back
+
+parameters:
+  linux:
+    install_parameters:
+      # Only this key changes: MODE stays "normal" from main.yaml (nested maps are merged).
+      SERVER: 10.0.0.9:443
+
+# Replaces only `phase_timeout`; the `before` and `cleanup` buckets come from main.yaml.
+scene_preparation:
+  phase_timeout: 60s
+
+scenes:
+  - name: Restart
+    execution:
+      targets: smoke_once
+      requires_fresh_machine: true
+    phases:
+      - Install
+      - RestartService
+      - ServiceIsRunning

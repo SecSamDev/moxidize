@@ -256,7 +256,7 @@ pub(super) fn expire_pending_builds(db: &mut Database) {
                     .scenario
                     .tasks
                     .iter()
-                    .filter(|t| !has_task_result(run, t.id) && !is_server_action(&t.action))
+                    .filter(|t| !has_task_result(run, t.id))
                     .map(|t| t.id)
                     .collect();
                 (names, ids)

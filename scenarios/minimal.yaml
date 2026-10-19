@@ -3,6 +3,9 @@ description: >
   Smallest possible scenario: install, confirm the service is running, uninstall.
   Use this as a starting point when setting up a new product in moxidize.
 
+# Replace MyApp.msi / myapp.deb with your installers and upload them to the server's
+# file store (workspace/files/). A run is refused at start, naming any file that is missing
+# for the operating systems of the connected agents.
 parameters:
   windows:
     $installer: MyApp.msi

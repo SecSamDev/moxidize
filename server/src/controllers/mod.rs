@@ -1,5 +1,5 @@
 mod agent;
-mod proxy;
+pub mod proxy;
 mod user;
 
 #[cfg(test)]

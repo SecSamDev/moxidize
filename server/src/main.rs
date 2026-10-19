@@ -9,7 +9,6 @@ use actix_web::{middleware::Logger, web::Data, App, HttpServer};
 use actors::logs::LogServer;
 use moxidize_core::scenario::TestScenario;
 use repository::memory::{Database, MemoryRepository};
-use rustls::server::ServerConfig;
 use services::auth::{InMemoryTokenStore, TokenStore};
 use services::production::ProductionService;
 use state::ServerState;
@@ -18,10 +17,12 @@ pub mod actors;
 pub mod config;
 pub mod controllers;
 pub mod domains;
+pub mod paths;
 pub mod repository;
 pub mod services;
 pub mod state;
 pub mod telemetry;
+pub mod tls;
 pub mod utils;
 
 pub const SERVER_CERTIFICATE: &[u8] = include_bytes!(env!("SERVER_CERTIFICATE"));
@@ -40,37 +41,90 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let cert_chain = match rustls_pemfile::read_one_from_slice(SERVER_CERTIFICATE) {
-        Ok(Some((rustls_pemfile::Item::X509Certificate(v), _))) => vec![v],
-        Ok(_) => {
-            log::error!("SERVER_CERTIFICATE is not a valid X.509 PEM certificate");
-            std::process::exit(1);
-        }
+    // Before anything reads or writes state: every path hangs off this directory.
+    paths::init(server_cfg.data_dir.clone());
+    log::info!(
+        "Data directory {} | scenarios {} | profiles {} | logs {} | archive {}",
+        server_cfg.data_dir.display(),
+        server_cfg.scenarios_dir.display(),
+        server_cfg.profiles_dir.display(),
+        server_cfg.log_dir.display(),
+        server_cfg.runs_dir.display()
+    );
+
+    let tls_config = match tls::load_server_tls(&server_cfg.tls) {
+        Ok(c) => c,
         Err(e) => {
-            log::error!("Failed to parse SERVER_CERTIFICATE: {:?}", e);
-            std::process::exit(1);
-        }
-    };
-    let key_der = match rustls_pemfile::read_one_from_slice(SERVER_KEY) {
-        Ok(Some((rustls_pemfile::Item::Pkcs1Key(v), _))) => v.into(),
-        Ok(Some((rustls_pemfile::Item::Pkcs8Key(v), _))) => v.into(),
-        Ok(Some((rustls_pemfile::Item::Sec1Key(v), _))) => v.into(),
-        Ok(_) => {
-            log::error!("SERVER_KEY has an unsupported private key format");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            log::error!("Failed to parse SERVER_KEY: {:?}", e);
-            std::process::exit(1);
-        }
-    };
-    let tls_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key_der)
-        .unwrap_or_else(|e| {
             log::error!("TLS configuration error: {}", e);
             std::process::exit(1);
-        });
+        }
+    };
+    let proxy_tls_config = match &server_cfg.proxy_listen {
+        Some(l) => match tls::load_server_tls(&l.tls) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::error!("Proxy listener TLS configuration error: {}", e);
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    // Built once: create_server_state runs once per worker, and the capture sink
+    // and HTTP client must be shared by all of them.
+    let evidence = match services::evidence::EvidenceStore::open(&server_cfg.runs_dir) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            log::error!(
+                "Cannot open the run evidence directory '{}': {}",
+                server_cfg.runs_dir.display(),
+                e
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Some(store) = &evidence {
+        if server_cfg.run_retention_days > 0 {
+            let removed =
+                store.prune_older_than(server_cfg.run_retention_days, utils::now_milliseconds());
+            if removed > 0 {
+                log::info!(
+                    "Removed {} evidence bundle(s) older than {} days",
+                    removed,
+                    server_cfg.run_retention_days
+                );
+            }
+        }
+        // Not only at startup: a server that stays up for months would never prune.
+        if server_cfg.run_retention_days > 0 {
+            let (store, days) = (store.clone(), server_cfg.run_retention_days);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+                ticker.tick().await; // the startup prune above covers the first one
+                loop {
+                    ticker.tick().await;
+                    let removed = store.prune_older_than(days, crate::utils::now_milliseconds());
+                    if removed > 0 {
+                        log::info!(
+                            "Removed {} evidence bundle(s) older than {} days",
+                            removed,
+                            days
+                        );
+                    }
+                }
+            });
+        }
+        log::info!("Run evidence is archived under {}", store.root().display());
+    }
+    let proxy_runtime = match state::ProxyRuntime::build(server_cfg.proxy.clone()) {
+        Ok(p) => p.with_evidence(evidence.clone()),
+        Err(e) => {
+            log::error!("Proxy configuration error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if let Some(path) = &server_cfg.proxy.capture_file {
+        log::info!("Recording proxied traffic to {}", path.display());
+    }
 
     log::info!(
         "Listening on: {}:{}",
@@ -87,7 +141,7 @@ async fn main() -> std::io::Result<()> {
     let log_server = LogServer::new().start();
     log::info!("Started logserver");
     let agent_registry: state::AgentRegistry = Arc::new(Mutex::new(BTreeMap::new()));
-    let token_path = std::env::current_dir().unwrap().join("tokens.json");
+    let token_path = paths::get().tokens_path.clone();
     let token_store: Arc<InMemoryTokenStore> =
         Arc::new(InMemoryTokenStore::with_persist_path(token_path));
     let credentials: Arc<RwLock<services::credentials::CredentialStore>> = Arc::new(RwLock::new(
@@ -128,27 +182,70 @@ async fn main() -> std::io::Result<()> {
     let ts = token_store.clone();
     let cfg = server_cfg.clone();
     let creds = credentials.clone();
+    let proxy_for_main = proxy_runtime.clone();
+    // Built once: the services own the lifecycle tick loop and the traffic buffer, so
+    // one per worker would run duplicate ticks and split an agent's traffic.
+    let shared_state = create_server_state(
+        &scenarios,
+        &database,
+        &log_server,
+        &agent_registry,
+        &ts,
+        &cfg,
+        creds,
+        &proxy_for_main,
+    );
+    let state_main = shared_state.clone();
     let server = HttpServer::new(move || {
         App::new()
-            .app_data(Data::new(create_server_state(
-                &scenarios,
-                &database,
-                &log_server,
-                &agent_registry,
-                &ts,
-                &cfg,
-                creds.clone(),
-            )))
+            .app_data(Data::new(state_main.clone()))
             .wrap(Logger::default())
             .configure(controllers::config)
-    });
-    let _ = server
-        .bind_rustls_0_22(
-            (server_cfg.server_address.as_str(), server_cfg.server_port),
-            tls_config,
-        )?
-        .run()
-        .await;
+    })
+    // Do not wait the default 30 s for an open long-poll when stopping.
+    .shutdown_timeout(5)
+    .bind_rustls_0_22(
+        (server_cfg.server_address.as_str(), server_cfg.server_port),
+        tls_config,
+    )?
+    .run();
+
+    // Optional second listener that serves only the interception proxy, with its own
+    // certificate (the one the application under test trusts).
+    let proxy_server = match (&server_cfg.proxy_listen, proxy_tls_config) {
+        (Some(listen), Some(tls)) => {
+            log::info!("Proxy listener on {}:{}", listen.address, listen.port);
+            let state_proxy = shared_state.clone();
+            let srv = HttpServer::new(move || {
+                App::new()
+                    .app_data(Data::new(state_proxy.clone()))
+                    .wrap(Logger::default())
+                    .configure(controllers::proxy::proxy_config)
+            })
+            .shutdown_timeout(5)
+            .bind_rustls_0_22((listen.address.as_str(), listen.port), tls)?
+            .run();
+            Some(actix_web::rt::spawn(async move {
+                let _ = srv.await;
+            }))
+        }
+        _ => None,
+    };
+
+    let _ = server.await;
+    if let Some(handle) = proxy_server {
+        let _ = handle.await;
+    }
+    if let Some(capture) = &proxy_runtime.capture {
+        capture.shutdown();
+    }
+    if let Some(store) = &evidence {
+        // Runs that finished since the last lifecycle tick.
+        let n = services::production::archive_all_finished(&db, store, Some(&server_cfg.log_dir));
+        if n > 0 {
+            log::info!("Archived {} run(s) at shutdown", n);
+        }
+    }
     db.lock().unwrap_or_else(|p| p.into_inner()).save();
     token_store.save().await;
     Ok(())
@@ -162,6 +259,7 @@ pub fn create_server_state(
     token_store: &Arc<InMemoryTokenStore>,
     cfg: &config::ServerConfig,
     credentials: Arc<RwLock<services::credentials::CredentialStore>>,
+    proxy: &state::ProxyRuntime,
 ) -> ServerState {
     if let Err(e) = std::fs::create_dir_all(&cfg.log_dir) {
         log::warn!(
@@ -170,8 +268,15 @@ pub fn create_server_state(
             e
         );
     }
+    let services = ProductionService::new_with_evidence_and_logs(
+        MemoryRepository::new(db, scenarios),
+        proxy.evidence.clone(),
+        Some(cfg.log_dir.clone()),
+    )
+    .with_workspace_dir(paths::get().workspace_dir.clone());
+    services.load_profiles_from(&cfg.profiles_dir);
     ServerState {
-        services: Arc::new(ProductionService::new(MemoryRepository::new(db, scenarios))),
+        services: Arc::new(services),
         scenarios: scenarios.clone(),
         log_server: log_server.clone(),
         token_store: token_store.clone(),
@@ -179,60 +284,24 @@ pub fn create_server_state(
         agent_registry: agent_registry.clone(),
         log_dir: Arc::new(cfg.log_dir.clone()),
         admin_users: cfg.admin_users.clone(),
+        proxy: proxy.clone(),
+        evidence: proxy.evidence.clone(),
     }
 }
 
 pub fn read_test_scenarios(location: &PathBuf) -> Vec<TestScenario> {
-    if !location.exists() {
-        if let Err(e) = std::fs::create_dir_all(location) {
-            log::warn!(
-                "Cannot create scenarios directory '{}': {}",
-                location.display(),
-                e
-            );
-            return Vec::new();
-        }
+    let report = moxidize_core::scenario_loader::load_scenarios(location);
+    for e in &report.errors {
+        log::warn!("Scenario file {}: {}", e.file, e.message);
     }
-    let read_dir = match location.read_dir() {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "Cannot read scenarios directory '{}': {}",
-                location.display(),
-                e
-            );
-            return Vec::new();
-        }
-    };
-    let mut ret = Vec::with_capacity(32);
-    for entry in read_dir {
-        if let Ok(entry) = entry {
-            let content = match std::fs::read_to_string(entry.path()) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!(
-                        "Cannot read scenario file '{}': {}",
-                        entry.path().display(),
-                        e
-                    );
-                    continue;
-                }
-            };
-            let scenario = match serde_yaml::from_str(&content) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::info!(
-                        "Cannot parse Scenario {}: {}",
-                        entry.file_name().to_str().unwrap_or_default(),
-                        e
-                    );
-                    continue;
-                }
-            };
-            ret.push(scenario);
-        }
+    if !report.errors.is_empty() {
+        log::warn!(
+            "{} scenario file(s) in '{}' were skipped",
+            report.errors.len(),
+            location.display()
+        );
     }
-    ret
+    report.scenarios.into_iter().map(|l| l.scenario).collect()
 }
 
 pub fn read_database() -> Arc<Mutex<Database>> {

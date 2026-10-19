@@ -1,0 +1,252 @@
+name: Traffic Expectations
+description: >
+  Installs an application on pool machines, points it at the moxidize proxy, and checks
+  the real traffic between the application and its server. Every JSON exchange is
+  recorded per run and per agent in the run's evidence bundle
+  (`moxidize-cli export --run <id>`); the expectations below are what the evidence
+  rests on. Adapt the endpoints, scripts and config file to your product.
+
+  SETUP (once per lab):
+    1. Run moxidize-server with the proxy pointed at the application's server:
+         MOXIDIZE_PROXY_LISTEN=0.0.0.0:8443
+         MOXIDIZE_PROXY_TLS_CERT / MOXIDIZE_PROXY_TLS_KEY   a certificate signed by the CA the
+                                                            application trusts, whose SAN is the
+                                                            proxy_host below
+         MOXIDIZE_PROXY_ALLOWED_TARGETS=<server host:port>   (private IPs are blocked otherwise)
+         MOXIDIZE_PROXY_UPSTREAM_CA=<CA>                     (only for an https server)
+         MOXIDIZE_PROXY_CLIENT_ID_HEADER=x-client-id         (optional, recorded in captures)
+         MOXIDIZE_PROXY_CAPTURE_FILE=<path>                  (optional global capture)
+    2. Put the installers and the CA in the moxidize file store (see `files:`).
+    3. Make proxy_host resolve to the moxidize server from every pool machine.
+    4. One moxidize-agent per pool machine: the proxy attributes traffic to an agent by
+       its source IP, so two moxidize-agents behind one IP cannot be told apart.
+
+  RUN:
+    moxidize-cli run --id "Traffic Expectations" --lab linux \
+      --remote-server http://<server host:port>
+
+parameters:
+  linux:
+    application_folders:
+      - /etc/myapp
+      - /var/lib/myapp
+      - /var/log/myapp
+  windows:
+    application_folders:
+      - C:\ProgramData\myapp
+
+# Declared here, overridden per lab. `${name}` in an action's parameters resolves from here.
+variables:
+  # The name the application is configured with. It must match the proxy certificate's SAN.
+  proxy_host: proxy.lab
+  proxy_port: "8443"
+  # The credential the application registers with. Replace per lab; redacted in bundles.
+  api_key: CHANGE-ME
+  ca_file: lab-ca.crt
+  linux:
+    config_dir: /etc/myapp
+    log_file: /var/log/myapp/app.log
+  windows:
+    config_dir: C:\ProgramData\myapp
+    log_file: C:\ProgramData\myapp\app.log
+
+files:
+  - myapp.deb
+  - myapp.msi
+  - lab-ca.crt
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+  # Fetch the CA into the application's config directory. The application trusts only it.
+  - name: DownloadLabCa
+    action: Download
+    parameters:
+      linux:
+        artifact_name: "${ca_file}"
+        destination_dir: "${config_dir}"
+      windows:
+        artifact_name: "${ca_file}"
+        destination_dir: "${config_dir}"
+
+  # Write the config the application starts with. `server` is the proxy, not the real
+  # server. The service is stopped first so it cannot overwrite the file.
+  - name: WriteAppConfig
+    action: RunScript
+    parameters:
+      linux:
+        shell: sh
+        script: |
+          set -e
+          mv "${config_dir}/${ca_file}" "${config_dir}/ca.crt"
+          cat > "${config_dir}/config.json" <<CONFIG
+          {
+            "server": "${proxy_host}:${proxy_port}",
+            "api_key": "${api_key}",
+            "heartbeat_seconds": 5
+          }
+          CONFIG
+      windows:
+        shell: powershell
+        script: |
+          $ErrorActionPreference = 'Stop'
+          Move-Item -Force "${config_dir}\${ca_file}" "${config_dir}\ca.crt"
+          $config = @"
+          {
+            "server": "${proxy_host}:${proxy_port}",
+            "api_key": "${api_key}",
+            "heartbeat_seconds": 5
+          }
+          "@
+          Set-Content -Path "${config_dir}\config.json" -Value $config -Encoding ascii
+
+  - name: WatchAppLog
+    action: WatchLog
+    parameters:
+      linux:
+        watchlog_file: "${log_file}"
+        watchlog_step: 5s
+      windows:
+        watchlog_file: "${log_file}"
+        watchlog_step: 5s
+
+  # ── Traffic expectations ────────────────────────────────────────────────────
+  # Evaluated by the server against what the proxy sees; never sent to an agent.
+  # `timeout` is how long the expectation may stay unmet.
+
+  # The application registered: one 200 whose body carries its identity and a token.
+  - name: ExpectRegister
+    action: HttpResponse
+    parameters:
+      match_method: POST
+      match_path: /api/register
+      script: 'status_code == 200 && ("id" in body) && ("token" in body)'
+      timeout: 120s
+
+  # Heartbeats keep succeeding after registration.
+  - name: ExpectHeartbeats
+    action: HttpResponse
+    parameters:
+      match_method: POST
+      match_path: /api/heartbeat
+      script: 'status_code == 200'
+      min_count: 3
+      timeout: 120s
+
+  # The application uploads its own log.
+  - name: ExpectLogUploads
+    action: HttpResponse
+    parameters:
+      match_method: POST
+      match_path: /api/logs
+      script: 'status_code == 200'
+      timeout: 120s
+
+  # Watches a window: the proxy must not have failed, nor the server answered 5xx.
+  - name: ExpectNoServerErrors
+    action: HttpResponse
+    parameters:
+      script: 'status_code < 500'
+      mode: all
+      timeout: 60s
+
+  # The application announces its identity on every heartbeat.
+  - name: ExpectClientIdOnRequests
+    action: HttpRequest
+    parameters:
+      match_path: /api/heartbeat
+      script: 'headers["x-client-id"] != ()'
+      mode: all
+      min_count: 1
+      timeout: 30s
+
+  - name: UploadAppLog
+    action: UploadArtifact
+    parameters:
+      linux:
+        artifact_location: "${log_file}"
+        artifact_name: app.log
+      windows:
+        artifact_location: "${log_file}"
+        artifact_name: app.log
+
+machine_profiles:
+  # Every connected pool machine tagged for this application, each running its own copy.
+  app_pool:
+    strategy: broadcast
+    environments:
+      - tags: ["app-pool"]
+
+scene_preparation:
+  phase_timeout: 120s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+laboratories:
+  - id: linux
+    description: The application on Linux pool machines
+    overrides:
+      linux:
+        $installer: myapp.deb
+        $service: myapp
+    agents:
+      - role: RunExecutor
+        os: Linux
+        tags: ["app-pool"]
+        required: true
+
+  - id: windows
+    description: The application on Windows pool machines
+    overrides:
+      windows:
+        $installer: myapp.msi
+        $service: myapp
+    agents:
+      - role: RunExecutor
+        os: Windows
+        tags: ["app-pool"]
+        required: true
+
+scenes:
+  - name: Install
+    description: Install the package, then replace its config so it talks to the moxidize proxy
+    execution:
+      targets: app_pool
+      requires_fresh_machine: true
+    phases:
+      - Install
+      - StopService
+      - DownloadLabCa
+      - WriteAppConfig
+      - StartService
+      - ServiceIsRunning
+
+  - name: Talks to the server
+    description: >
+      Through the proxy the application registers, keeps heartbeating and uploads its log,
+      with no server error anywhere. This is the evidence of the whole path.
+    execution:
+      targets: app_pool
+    phases:
+      - WatchAppLog
+      - ExpectRegister
+      - ExpectHeartbeats
+      - ExpectLogUploads
+      - ExpectClientIdOnRequests
+      - ExpectNoServerErrors
+
+  - name: Collect
+    description: Keep the application's own log with the run
+    execution:
+      targets: app_pool
+    phases:
+      - UploadAppLog

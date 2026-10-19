@@ -26,6 +26,9 @@ pub fn user_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_user/runs/{run_id}").route(web::get().to(get_run)));
     cfg.service(web::resource("/_user/runs/{run_id}/tasks").route(web::get().to(get_run_tasks)));
     cfg.service(web::resource("/_user/runs/{run_id}/stop").route(web::post().to(stop_run)));
+    cfg.service(web::resource("/_user/profiles").route(web::get().to(list_profiles)));
+    cfg.service(web::resource("/_user/archive").route(web::get().to(list_archive)));
+    cfg.service(web::resource("/_user/runs/{run_id}/export").route(web::get().to(export_run)));
     cfg.service(web::resource("/_user/agents").route(web::get().to(list_agents)));
 }
 
@@ -79,14 +82,7 @@ async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) ->
     }
     drop(credentials);
 
-    let random_part = format!(
-        "{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let token_string = format!("Session::{}", random_part);
+    let token_string = format!("Session::{}", crate::services::auth::random_secret());
     let token = Token::Session(token_string.clone());
 
     let now = SystemTime::now()
@@ -131,7 +127,7 @@ async fn reload_scenarios(req: HttpRequest, state: Data<ServerState>) -> impl Re
         return HttpResponse::Forbidden().finish();
     }
     match state.services.reload_file_scenarios() {
-        Ok(count) => HttpResponse::Ok().json(serde_json::json!({ "loaded": count })),
+        Ok(outcome) => HttpResponse::Ok().json(outcome),
         Err(e) => {
             HttpResponse::InternalServerError().json(serde_json::json!({ "error": e.to_string() }))
         }
@@ -144,12 +140,16 @@ async fn quick_run(
     body: Json<QuickRunConfig>,
     state: Data<ServerState>,
 ) -> impl Responder {
-    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
-        log::warn!("quick_run auth failed: {}", e);
-        return HttpResponse::Forbidden().finish();
-    }
+    let user = match validate_user_token(&req, state.as_ref()).await {
+        Ok(user) => user,
+        Err(e) => {
+            log::warn!("quick_run auth failed: {}", e);
+            return HttpResponse::Forbidden().finish();
+        }
+    };
     match state.services.quick_run(body.into_inner()) {
         Ok(run_id) => {
+            state.services.set_run_owner(&run_id, &user);
             push_to_idle_agents(state.as_ref());
             HttpResponse::Ok().json(serde_json::json!({ "run_id": run_id }))
         }
@@ -161,6 +161,67 @@ async fn quick_run(
 struct ListRunsQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+/// Archived runs (evidence bundles), newest first. Unlike `/_user/runs` these outlive
+/// the in-memory run.
+async fn list_profiles(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("list_profiles auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    HttpResponse::Ok().json(state.services.list_profiles())
+}
+
+async fn list_archive(req: HttpRequest, state: Data<ServerState>) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("list_archive auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    match &state.evidence {
+        Some(store) => HttpResponse::Ok().json(store.list()),
+        None => HttpResponse::NotFound()
+            .json(serde_json::json!({"error": "evidence archive is disabled"})),
+    }
+}
+
+/// The run's evidence bundle as a gzipped tar.
+async fn export_run(
+    req: HttpRequest,
+    run_id: web::Path<String>,
+    state: Data<ServerState>,
+) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("export_run auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    let Some(store) = state.evidence.clone() else {
+        return HttpResponse::NotFound()
+            .json(serde_json::json!({"error": "evidence archive is disabled"}));
+    };
+    let id = run_id.into_inner();
+    let name = crate::services::evidence::safe_component(&id);
+    let result = web::block(move || store.export_tar_gz(&id)).await;
+    match result {
+        Ok(Ok(bytes)) => HttpResponse::Ok()
+            .content_type("application/gzip")
+            .insert_header((
+                "content-disposition",
+                format!("attachment; filename=\"{name}.tar.gz\""),
+            ))
+            .body(bytes),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            HttpResponse::NotFound().json(serde_json::json!({"error": "run is not archived (yet)"}))
+        }
+        Ok(Err(e)) => {
+            log::error!("export of {name} failed: {e}");
+            HttpResponse::InternalServerError().finish()
+        }
+        Err(e) => {
+            log::error!("export of {name} failed: {e}");
+            HttpResponse::InternalServerError().finish()
+        }
+    }
 }
 
 async fn list_runs(
@@ -225,9 +286,20 @@ async fn stop_run(
     run_id: web::Path<String>,
     state: Data<ServerState>,
 ) -> impl Responder {
-    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
-        log::warn!("stop_run auth failed: {}", e);
-        return HttpResponse::Forbidden().finish();
+    let user = match validate_user_token(&req, state.as_ref()).await {
+        Ok(user) => user,
+        Err(e) => {
+            log::warn!("stop_run auth failed: {}", e);
+            return HttpResponse::Forbidden().finish();
+        }
+    };
+    let admin = validate_user_token_role(&req, state.as_ref(), PrincipalRole::Admin)
+        .await
+        .is_ok();
+    if !state.may_stop_run(&run_id, &user, admin) {
+        log::warn!("{user} tried to stop run {run_id} started by someone else");
+        return HttpResponse::Forbidden()
+            .json(serde_json::json!({ "error": "only the user who started the run or an admin can stop it" }));
     }
     match state.services.stop_run(&run_id) {
         Ok(()) => HttpResponse::Ok().json(serde_json::json!({ "stopped": run_id.as_str() })),
@@ -291,7 +363,11 @@ async fn create_api_key(
         _ => PrincipalRole::Tester,
     };
 
-    let key_str = format!("ApiKey::{:x}::{}", now, body.label.replace(' ', "_"));
+    let key_str = format!(
+        "ApiKey::{}::{}",
+        crate::services::auth::random_secret(),
+        body.label.replace(' ', "_")
+    );
     let token = Token::ApiKey(key_str.clone());
     let metadata = TokenMetadata {
         token_type: TokenType::ApiKey,
@@ -353,7 +429,11 @@ async fn create_agent_token(
         _ => PrincipalRole::Tester,
     };
 
-    let key_str = format!("Agent::{:x}::{}", now, body.agent_id.replace(' ', "_"));
+    let key_str = format!(
+        "Agent::{}::{}",
+        crate::services::auth::random_secret(),
+        body.agent_id.replace(' ', "_")
+    );
     let token = Token::Agent(key_str.clone());
     let metadata = TokenMetadata {
         token_type: TokenType::Agent,
@@ -416,11 +496,7 @@ async fn create_enrollment_token(
 
     let expires_at = body.expires_in_secs.map(|secs| now + secs);
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let key_str = format!("Enroll::{:x}", nanos);
+    let key_str = format!("Enroll::{}", crate::services::auth::random_secret());
     let token = Token::Enrollment(key_str.clone());
     let metadata = TokenMetadata {
         token_type: TokenType::Enrollment,

@@ -177,6 +177,40 @@ scenes:
       - InstallParameterError # Install with erroneous parameters. Must give error
 ```
 
+## Multi-file scenarios<a id="multi-file"></a>
+
+Scenarios that share most of their setup can keep it in one place. Put a `main.yaml` in a directory under `SCENARIOS`; every other `.yaml`/`.yml` file in that directory is a scenario of its own that **inherits** from it, so it only writes its `name`, its `scenes` and whatever it changes. A directory without a `main.yaml` works as before: each file is a complete scenario.
+
+```
+scenarios/
+  minimal.yaml            standalone, as before
+  multi_file/
+    main.yaml             the shared base (not a scenario itself)
+    install_smoke.yaml    name + scenes only
+    service_restart.yaml  overrides a parameter and the preparation timeout
+  other_product/          a separate group: it does not inherit from multi_file/
+    main.yaml
+    ...
+```
+
+Subdirectories are separate groups (nothing is inherited from a parent directory). `main.yaml` is itself listed as a scenario only if it has a `name` and non-empty `scenes`, and those scenes are not inherited by its siblings.
+
+| Field | How a file combines with `main.yaml` |
+|---|---|
+| `parameters`, `variables` | Merged key by key, nested maps included, per scope (global/`windows`/`linux`): a file can change `install_parameters.SERVER` and keep the other `install_parameters` keys. Lists and scalars replace; `key: ~` unsets |
+| `files` | `main.yaml`'s entries, then the file's that are not already there |
+| `actions` | By `name`: a file's action replaces the one in `main.yaml`; new ones are added |
+| `machine_profiles` | By key: a file's profile replaces the one in `main.yaml` |
+| `scene_preparation` | By bucket (`before`, `cleanup`, …): a file's bucket replaces `main.yaml`'s, it does not append. `phase_timeout` overrides |
+| `laboratories` | By `id`: a file's lab replaces the one in `main.yaml` wholesale |
+| `name`, `description`, `scenes`, `triggers`, `builds` | Never inherited: each file defines its own (a shared trigger would fire every scenario on one version event) |
+
+A file in a group may omit `variables`, `parameters`, `actions` and `scene_preparation`, and may not use unknown top-level keys: a typo such as `paramters:` is an error there (standalone files keep ignoring unknown keys, as before).
+
+Loading is deterministic: directories are read in name order, `main.yaml` first in its directory, hidden files and non-YAML files are ignored, symbolic links to directories are not followed. Scenario names must be unique across the whole tree: the first file wins and a later one with the same name is reported and skipped.
+
+When a file cannot be loaded it is skipped and the others still load; a `main.yaml` that is not valid skips its whole group, and two base files (`main.yaml` and `main.yml`) in one directory are ambiguous and skip it too. Startup logs each skipped file. `moxidize-cli reload` (and the TUI `reload_scenarios` command, and `POST /_user/reload`) reports them: `loaded` and a list of `{file, message}`. If a reload loads nothing because of errors, the scenarios already loaded are kept, so a typo cannot empty the list. A scenario cloned into a testing scenario shows as `Diverged` after its `main.yaml` changes; `resync` picks the change up.
+
 ## Report Generation<a id="report-gen"></a>
 
 <details>
@@ -206,10 +240,150 @@ scenes:
 
 ## Http interception<a id="http-intercept"></a>
 
-The Moxidize server allows you to intercept HTTP traffic and apply scripts to validate that the requests and responses from the application being tested are as expected.
-This can be achieved with the Actions HttpRequest and HttpResponse which forwards the petition to the real server.
-The scripting language is *Rhai* to simplify the compilation process. In the scope of the executed script the request body is seted as "body", the headers as a map of strings named "headers" and the status code of the response as "status_code". Depending on the content type the body will be a serde_json::Value or a Vec\<u8\>.
-For the interception to work properly the application must include the SSL certificate of the Moxidize server.
+The Moxidize server can sit between the application under test and its server: a reverse proxy that forwards every request, **records each exchange**, and checks them against expectations declared in the scenario.
+The application must trust the proxy's certificate (its CA must be the one the application accepts) and its configured server name must resolve to the Moxidize server and match the certificate's name.
+
+### Pointing the proxy at the real server
+
+Environment variables, read at start (all optional; each problem is reported together at startup):
+
+| Variable | Meaning |
+|---|---|
+| `MOXIDIZE_PROXY_LISTEN` | `host:port` of a second listener serving only the proxy. With `MOXIDIZE_PROXY_TLS_CERT` / `MOXIDIZE_PROXY_TLS_KEY` it presents its own certificate (the one the application trusts) while the agent API keeps its own. Without it the proxy is the fallback route on the main port |
+| `MOXIDIZE_TLS_CERT` / `MOXIDIZE_TLS_KEY` | Certificate chain and key for the main listener, instead of the compile-time pair |
+| `MOXIDIZE_PROXY_UPSTREAM` | Target when the run names none, e.g. `http://10.0.0.5:29080` |
+| `MOXIDIZE_PROXY_ALLOWED_TARGETS` | `host:port` list exempt from the SSRF guard. Loopback, RFC 1918 and link-local targets are refused otherwise, which includes most lab dispatchers |
+| `MOXIDIZE_PROXY_UPSTREAM_CA` | Extra root certificate for an https target with a private CA |
+| `MOXIDIZE_PROXY_UPSTREAM_TIMEOUT_SECS` | Default 300, `0` for none. Must exceed the longest long-poll the application uses |
+| `MOXIDIZE_PROXY_MAX_BODY_BYTES` | Default 10 MiB |
+| `MOXIDIZE_PROXY_PRESERVE_HOST` | Default `true`: the client's `Host` header is forwarded |
+| `MOXIDIZE_PROXY_ALLOW_UNKNOWN_CLIENTS` | Forward clients no moxidize-agent registered from (recorded, never attributed to a run). Default `false` (401) |
+| `MOXIDIZE_PROXY_CLIENT_ID_HEADER` | Request header whose value is recorded as `client_id` in captures (e.g. the id the application announces for itself). Unset by default |
+| `MOXIDIZE_PROXY_TRUST_XFF` | Believe `X-Forwarded-For` when attributing a request to an agent. Default `false` |
+
+The target of a request is, in order: the run's own `remote_server` (scenario parameter, or `moxidize-cli run --remote-server`), the configured upstream, the global scenario value. A target written as `host:port` is reached over https; write `http://host:port` for plain http.
+A client is attributed to an agent by source IP, so there must be one moxidize-agent per machine.
+Headers are forwarded exactly once, hop-by-hop headers are dropped, redirects are returned to the client, and bodies (including compressed ones) pass through untouched. Replies carry `Via: 1.1 moxidize`; a failed upstream is a 502 (504 on timeout) with a JSON error.
+
+### Recording
+
+With `MOXIDIZE_PROXY_CAPTURE_FILE=<path>` every exchange is appended as one JSON line (`moxidize.capture/v1`), flushed per line, and a `<path>.summary.json` is written at shutdown. Independently of that file, the traffic of an agent that is part of a run is filed under that run (see *Run evidence*). A line has the method, path and query, both sides' headers and body (JSON parsed, gzip/deflate decoded; the wire size and a SHA-256 are kept too), the upstream URL, the client identity (see `MOXIDIZE_PROXY_CLIENT_ID_HEADER`), timing, any proxy error, and the expectations the exchange resolved.
+
+Secrets are not stored. Header values (`x-api-key`, `authorization`, `cookie`, `set-cookie`) and JSON values under `token`, `api_key`, `apikey`, `password`, `secret`, `jwt`, `private_key` are replaced by `<redacted sha256:<12 hex> len:<n>>`. A secret found that way is then scrubbed from everything else too, wherever the same value turns up (another key, the URL, a text body, a later exchange of the run), and carries the same fingerprint, so exchanges can still be correlated. Override the lists with `MOXIDIZE_PROXY_REDACT_HEADERS` / `MOXIDIZE_PROXY_REDACT_JSON_KEYS` (`none` turns one off). A JSON body larger than `MOXIDIZE_PROXY_CAPTURE_MAX_BODY` (default 1 MiB) is not stored at all, only its sizes and hash, because a cut-off document cannot be redacted. Redaction is by value and key name: a secret that appears only in a free-text body cannot be recognised.
+
+### Expectations: `HttpRequest` and `HttpResponse`
+
+These actions are never sent to an agent. The server evaluates them against the exchanges of the agent under test, and a scene's phase does not advance until they resolve. Declare them as custom actions:
+
+```yaml
+actions:
+  - name: ExpectHeartbeats
+    action: HttpResponse
+    parameters:
+      match_method: POST
+      match_path: /api/config      # * and ? wildcards
+      script: 'status_code == 200'      # Rhai, must return true
+      min_count: 3
+      timeout: 120s
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `script` | required | Rhai. Scope: `headers` (a map of lowercase names), `body` (when JSON), `path`, `method`, `query`; `HttpResponse` also has `status_code` and sees the response's headers and body, `HttpRequest` the request's |
+| `match_method`, `match_path` | any | Which exchanges are considered |
+| `min_count` | 1 (`any`), 0 (`all`) | How many must pass |
+| `mode` | `any` | `any` passes as soon as `min_count` exchanges pass and fails at the deadline. `all` fails on the first matching exchange the script rejects and otherwise passes when the window closes: it watches a period |
+| `timeout` | the phase timeout | Counted from when the phase becomes active. Exchanges since the run started are considered, so traffic that happened during an earlier phase counts |
+
+A result carries the capture sequence numbers it rests on (`#seq`), which index the run's `traffic/<agent>.jsonl`. An exchange the proxy itself failed (upstream down) never satisfies an `HttpResponse` expectation. A misconfigured expectation fails at once with a message instead of waiting for its timeout.
+`scenarios/traffic_expectations.yaml` is a complete example: it installs an application on pool machines, points it at the proxy, and asserts registration, heartbeats, log uploads and the absence of server errors. Adapt its endpoints, scripts and config file to your product.
+
+### Profiles: values chosen per run, not written in the scenario
+
+A scenario is a template. What changes between runs (the product version under test, the environment it reports to) lives in **profiles**, small YAML files in the server's profiles directory (`MOXIDIZE_PROFILES_DIR`, default `<data dir>/profiles`, `/etc/moxidize/profiles` when packaged). A new release is a new file there; no scenario changes.
+
+```yaml
+# profiles/release-1.3.0.yaml
+description: Release 1.3.0
+extends: [release-1.2.0]      # optional: profiles applied first
+variables:                    # same shape as a scenario's variables (also windows:/linux: buckets)
+  version: "1.3.0"            # quote versions: an unquoted 1.30 would lose its zero (such a file is refused)
+parameters: {}                # same shape as a scenario's parameters
+```
+
+The scenario refers to the values with `${version}` and says what it needs:
+
+```yaml
+required_variables: [version]     # a run without a value is refused at start, naming what is missing
+default_profiles: [staging]       # applied first on every run
+parameters:
+  windows:
+    $installer: "myapp-${version}-x86_64.msi"
+files:
+  - "myapp-${version}-x86_64.msi"  # expanded before the file check: a missing installer is reported up front
+```
+
+```
+moxidize-cli run --id "Versioned Install" --profile release-1.3.0             # one profile
+moxidize-cli run --id "Versioned Install" --profile release-1.3.0 --profile eu   # several: later ones win
+moxidize-cli run --id "Versioned Install" --profile release-1.3.0 --var version=1.3.1   # explicit values win over all
+moxidize-cli list-profiles                  # what the server offers, with values (credentials masked)
+moxidize-cli reload                         # re-reads scenarios and profiles; reports files it skipped
+```
+
+Precedence, lowest to highest: the scenario, its laboratory, the profiles in order (the scenario's `default_profiles` first), then `--param`/`--var`. A profile value really wins: it also replaces the same name in the scenario's `windows`/`linux` bucket and the laboratory's. Values from a version trigger (`trigger_version`...) come last; a trigger can name profiles too (`triggers: - software: myapp, profiles: [staging]`). `start-scenario --profile` works the same; `start-scenario-all-labs` takes no profile, use `run --lab a --lab b --profile ...`.
+
+What a run used is recorded: `history` shows the profiles and values (`staging+release-1.3.0 (version=1.3.0)`), and so do `summary.json`, `report.html` and `index.html`. Values of credential-like names (`api_key`, `password`, `token`, names containing `pass` or `cert`) are masked there. Put credentials in a profile rather than in a scenario, and keep the profiles directory readable only by the service account. `profiles/` in this repository has samples, and `scenarios/versioned_install.yaml` is a template that uses them.
+
+### Where the server keeps things
+
+Everything the server writes hangs off one data directory, `MOXIDIZE_DATA_DIR` (default: the current directory; the packaged service sets `/var/lib/moxidize`). Logs and scenarios have their own settings because they usually live elsewhere.
+
+```
+/etc/moxidize/moxidize.env            configuration (see moxidize.env.example), root:moxidize 640
+/etc/moxidize/scenarios/              SCENARIOS: scenario YAML files
+/etc/moxidize/profiles/               MOXIDIZE_PROFILES_DIR: profiles (see Profiles)
+/var/lib/moxidize/database/           live state (agents, runs, scenarios), JSON, owner-only
+/var/lib/moxidize/tokens.json         issued tokens, owner-only
+/var/lib/moxidize/workspace/files/    installers agents download: put them here yourself
+/var/lib/moxidize/workspace/uploads/<run_id>/   what agents upload during a run
+/var/lib/moxidize/archive/            evidence bundles of finished runs (see Run evidence)
+/var/lib/moxidize/backups/            output of `backup-db`
+/var/log/moxidize/                    MOXIDIZE_LOG_DIR: one log per agent
+```
+
+`database/` is the state of runs in progress; `archive/` is the permanent record of finished ones. The service unit asks systemd to create these directories with the right owner (`StateDirectory`, `LogsDirectory`, `ConfigurationDirectory`) and the package creates the `moxidize` account, so a fresh install needs no manual setup beyond `moxidize.env`. An agent cannot overwrite a file in `workspace/files/`; its uploads go to its run's folder and are copied into that run's evidence bundle (`uploads/`, files over 25 MiB are only listed). File names with a path separator or `..` are rejected for both upload and download.
+
+### Files a scenario needs
+
+Files named in `files:` and used by a parameter (`$installer: MyApp.msi`) must be in the server's file store (`<data dir>/workspace/files/`; the flat `workspace/` used before is still searched). A run is refused at start, with the missing file names in the error, when a file needed by the operating system of a connected agent is absent: a Windows-only pool is not asked for the `.deb`.
+
+### Run evidence
+
+When a run finishes, the server writes a bundle under `MOXIDIZE_RUNS_DIR` (default `<data dir>/archive`; a pre-existing `<data dir>/runs` with an index is still used when there is no `archive`) and keeps it after the in-memory run is pruned; bundles older than `MOXIDIZE_RUN_RETENTION_DAYS` (default 90, `0` keeps them) are removed at startup and every 6 hours.
+
+```
+archive/index.jsonl                one line per archived run (scenario, lab, trigger, duration, pass/fail counts, status per scene)
+archive/index.html                 overview of all runs, linking each report.html
+archive/<run_id>/run.json          the run, secrets redacted
+archive/<run_id>/report.md|json|html    results, expectations with their evidence, traffic table
+archive/<run_id>/junit.xml         one test case per task result and expectation
+archive/<run_id>/summary.json      the run's index line
+archive/<run_id>/logs/<file>.log   the run's share of each agent log (idle "waiting" lines dropped, last 4 MiB per file)
+archive/<run_id>/traffic/<agent>.jsonl   every proxied exchange, written live
+archive/<run_id>/traffic/stats.json      per endpoint: count, statuses, p50/p95/max latency
+archive/<run_id>/SHA256SUMS
+```
+
+```
+moxidize-cli archive                       # list bundles
+moxidize-cli export --run <id> -o out.tgz  # download one
+moxidize-cli history --scenario smoke --status fail --limit 10
+moxidize-cli compare <run-a> <run-b>       # scenes whose status differs
+moxidize-cli flaky --last 20               # scenes that both passed and failed
+```
+
+A run stopped by hand is archived with status `aborted`. A run started by a version trigger records the detected `software version` as its trigger, and the scenario receives it as the `trigger_software`, `trigger_version` and `trigger_environment` parameters. `index.html` and `report.html` are plain files: serve the runs directory with any static server.
 
 ## Building<a id="building"></a>
 The project uses a custom cargo command: [Xtask](https://github.com/matklad/cargo-xtask) to build all the components.

@@ -25,6 +25,11 @@ rustls-pemfile = { workspace = true }
 async-trait = "0.1"
 bcrypt = "0.15"
 rand = "0.8"
+flate2 = "1"
+sha2 = "0.10"
+futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tar = "0.4"
 
 [dev-dependencies]
 httpmock = "0.7"
@@ -39,6 +44,7 @@ extended-description = "Moxidize orchestration server: loads scenarios, assigns 
 depends = "$auto"
 assets = [
     ["target/release/moxidize-server", "/opt/moxidize-server/moxidize-server", "755"],
+    ["moxidize.env.example", "/etc/moxidize/moxidize.env.example", "640"],
 ]
 maintainer-scripts = "debian"
 systemd-units = { unit-name = "moxidize-server", enable = true, start = true }
@@ -51,7 +57,12 @@ auto-req = "no"
 assets = [
     { source = "target/release/moxidize-server", dest = "/opt/moxidize-server/moxidize-server", mode = "755" },
     { source = "rpm/moxidize-server.service", dest = "/usr/lib/systemd/system/moxidize-server.service", mode = "644" },
+    { source = "moxidize.env.example", dest = "/etc/moxidize/moxidize.env.example", mode = "640" },
 ]
+pre_install_script = """
+getent group moxidize >/dev/null || groupadd --system moxidize
+getent passwd moxidize >/dev/null || useradd --system --gid moxidize --home-dir /var/lib/moxidize --no-create-home --shell /sbin/nologin moxidize
+"""
 post_install_script = """
 systemctl daemon-reload || :
 systemctl enable --now moxidize-server.service || :

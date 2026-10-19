@@ -3,6 +3,7 @@ use actix_web_actors::ws;
 use moxidize_core::api::user_actions::{
     CreateScenario, QuickRunConfig, StartScenario, UserAction, UserActionResponse,
 };
+use moxidize_core::err::MoxidizeError;
 
 use crate::{
     domains::connection::{
@@ -148,13 +149,18 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             }
             UserAction::Report(run_id) => generate_report(run_id, &self.state),
             UserAction::BackupDB(v) => backup_db(v, &self.state),
-            UserAction::StartScenario(v) => start_scenario(v, &self.state),
-            UserAction::StartScenarioAllLabs(v) => start_scenario_all_labs(v, &self.state),
-            UserAction::QuickRun(cfg) => quick_run(cfg, &self.state),
-            UserAction::StopScenario => stop_scenario(&self.state),
-            UserAction::StopRun(run_id) => stop_run(run_id, &self.state),
+            UserAction::StartScenario(v) => start_scenario(v, &self.state, &self.id),
+            UserAction::StartScenarioAllLabs(v) => {
+                start_scenario_all_labs(v, &self.state, &self.id)
+            }
+            UserAction::QuickRun(cfg) => quick_run(cfg, &self.state, &self.id),
+            UserAction::StopScenario => stop_scenario(&self.state, &self.id),
+            UserAction::StopRun(run_id) => stop_run(run_id, &self.state, &self.id),
             UserAction::ListRuns => list_runs(&self.state),
             UserAction::EnumerateScenarios => list_scenarios(&self.state),
+            UserAction::EnumerateProfiles => Some(UserActionResponse::EnumerateProfiles(
+                self.state.services.list_profiles(),
+            )),
             UserAction::EnumerateTestingScenarios => list_testing_scenarios(&self.state),
             UserAction::EnumerateAgents => list_agents(&self.state),
             UserAction::RemoveAgent(agent_id) => remove_agent(agent_id, &self.state),
@@ -183,30 +189,75 @@ fn create_scenario(create: CreateScenario, state: &ServerState) -> Option<UserAc
     Some(UserActionResponse::CreateScenario(res))
 }
 
-fn stop_run(run_id: String, state: &ServerState) -> Option<UserActionResponse> {
-    let res = state.services.stop_run(&run_id);
+fn not_allowed_to_stop() -> MoxidizeError {
+    MoxidizeError::Unauthorized(
+        "only the user who started the run or an admin can stop it".to_string(),
+    )
+}
+
+fn stop_run(run_id: String, state: &ServerState, user: &str) -> Option<UserActionResponse> {
+    let res = if state.may_stop_run(&run_id, user, state.is_admin_user(user)) {
+        state.services.stop_run(&run_id)
+    } else {
+        log::warn!("{user} tried to stop run {run_id} started by someone else");
+        Err(not_allowed_to_stop())
+    };
     Some(UserActionResponse::StopRun(res))
 }
 fn list_runs(state: &ServerState) -> Option<UserActionResponse> {
     let runs = state.services.list_run_summaries();
     Some(UserActionResponse::ListRuns(runs))
 }
-fn stop_scenario(state: &ServerState) -> Option<UserActionResponse> {
-    let res = state.services.stop_testing_scenario();
+fn stop_scenario(state: &ServerState, user: &str) -> Option<UserActionResponse> {
+    let res = if state.may_stop_all_runs(user, state.is_admin_user(user)) {
+        state.services.stop_testing_scenario()
+    } else {
+        log::warn!("{user} tried to stop runs started by someone else");
+        Err(not_allowed_to_stop())
+    };
     Some(UserActionResponse::StopScenario(res))
 }
-fn start_scenario(scenario: StartScenario, state: &ServerState) -> Option<UserActionResponse> {
-    let res = state
-        .services
-        .start_scenario_with_lab(scenario.id, scenario.lab);
+fn start_scenario(
+    scenario: StartScenario,
+    state: &ServerState,
+    user: &str,
+) -> Option<UserActionResponse> {
+    let res = if scenario.profiles.is_empty() {
+        state
+            .services
+            .start_scenario_with_lab(scenario.id, scenario.lab)
+    } else {
+        state
+            .services
+            .start_scenario_with_profiles(scenario.id, scenario.lab, scenario.profiles)
+    };
+    if let Ok(run_id) = &res {
+        state.services.set_run_owner(run_id, user);
+    }
     Some(UserActionResponse::StartScenario(res))
 }
-fn start_scenario_all_labs(scenario: String, state: &ServerState) -> Option<UserActionResponse> {
+fn start_scenario_all_labs(
+    scenario: String,
+    state: &ServerState,
+    user: &str,
+) -> Option<UserActionResponse> {
     let res = state.services.start_scenario_all_labs(scenario);
+    if let Ok(run_ids) = &res {
+        for run_id in run_ids {
+            state.services.set_run_owner(run_id, user);
+        }
+    }
     Some(UserActionResponse::StartScenarioAllLabs(res))
 }
-fn quick_run(config: QuickRunConfig, state: &ServerState) -> Option<UserActionResponse> {
+fn quick_run(
+    config: QuickRunConfig,
+    state: &ServerState,
+    user: &str,
+) -> Option<UserActionResponse> {
     let res = state.services.quick_run(config);
+    if let Ok(run_id) = &res {
+        state.services.set_run_owner(run_id, user);
+    }
     Some(UserActionResponse::QuickRunStarted(res))
 }
 fn list_scenarios(state: &ServerState) -> Option<UserActionResponse> {
@@ -229,14 +280,7 @@ fn resync_testing_scenario(id: String, state: &ServerState) -> Option<UserAction
 
 fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {
     match state.services.reload_file_scenarios() {
-        Ok(count) => Some(UserActionResponse::EnumerateScenarios(
-            state
-                .services
-                .list_scenarios()
-                .into_iter()
-                .take(count)
-                .collect(),
-        )),
+        Ok(outcome) => Some(UserActionResponse::ReloadScenarios(outcome)),
         Err(e) => {
             log::warn!("reload_scenarios failed: {}", e);
             None

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use moxidize_core::{
     action::TestActionType,
-    api::agent::AgentRole,
+    api::agent::{AgentRole, Os},
     err::{MoxidizeError, MoxidizeResult},
-    parameters::{ScenarioParameters, TestParameters, REMOTE_SERVER},
+    parameters::{ScenarioParameters, TestParameter, TestParameters, REMOTE_SERVER},
     scenario::{
         LaboratoryConfig, SceneExecutionStrategy, ScenePreparationActions, TestPhase, TestScenario,
         TestScene,
@@ -89,6 +89,157 @@ fn required_params_for(action: &TestActionType) -> &'static [&'static str] {
         TestActionType::SetRegistryKey => &["key_path", "value_name"],
         _ => &[],
     }
+}
+
+/// Parameters whose value names a file in the store even when `files:` does not list it.
+const FILE_PARAMETERS: &[&str] = &["$installer"];
+
+/// The variables an agent of one OS sees: global, then that OS's bucket on top.
+fn variables_for(
+    variables: &moxidize_core::variables::ScenarioVariables,
+    os: Option<&Os>,
+) -> moxidize_core::variables::TestVariables {
+    let mut map = variables.global.0.clone();
+    match os {
+        Some(Os::Windows) => map.extend(variables.windows.0.clone()),
+        Some(Os::Linux) => map.extend(variables.linux.0.clone()),
+        _ => {}
+    }
+    moxidize_core::variables::TestVariables(map)
+}
+
+fn expand(text: &str, vars: &moxidize_core::variables::TestVariables) -> String {
+    let mut out = text.to_string();
+    moxidize_core::parameters::interpolate_text(&mut out, vars);
+    out
+}
+
+/// Files the scenario needs that are not in the server's file store, as one message
+/// per file. A parameter value counts as a needed file when it names one of the
+/// scenario's `files:` or is an installer (`$installer`); `${variable}` references are
+/// expanded first, with the values the run will use, so `myapp-${version}.msi` is
+/// checked as `myapp-8.14.1.msi`. Only the buckets of connected agents' operating
+/// systems are looked at, so a Windows-only pool is not asked for the `.deb`. A value
+/// that still has a `${...}` after expansion cannot be judged and is skipped.
+/// `exists` answers for a file name in the store.
+pub fn missing_files(
+    scenario: &TestScenario,
+    params: &ScenarioParameters,
+    variables: &moxidize_core::variables::ScenarioVariables,
+    lab_files: &std::collections::BTreeMap<String, String>,
+    agent_oses: &[Os],
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut targets: Vec<(
+        &str,
+        Option<&Os>,
+        &moxidize_core::parameters::TestParameters,
+    )> = vec![("any machine", None, &params.global)];
+    if agent_oses.contains(&Os::Windows) {
+        targets.push(("Windows", Some(&Os::Windows), &params.windows));
+    }
+    if agent_oses.contains(&Os::Linux) {
+        targets.push(("Linux", Some(&Os::Linux), &params.linux));
+    }
+    // A build uploads its output during the run: it cannot be required beforehand.
+    let built: std::collections::BTreeSet<&str> = scenario
+        .builds
+        .iter()
+        .map(|b| b.output_artifact.as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (label, os, bucket) in targets {
+        let vars = variables_for(variables, os);
+        let known: std::collections::BTreeSet<String> = scenario
+            .files
+            .iter()
+            .map(String::as_str)
+            .chain(lab_files.values().map(String::as_str))
+            .map(|f| expand(f, &vars))
+            .collect();
+        for (key, value) in bucket.0.iter() {
+            let TestParameter::Text(raw) = value else {
+                continue;
+            };
+            let name = expand(raw, &vars);
+            if name.contains("${") {
+                continue;
+            }
+            let is_file = known.contains(&name) || FILE_PARAMETERS.contains(&key.as_str());
+            if is_file
+                && !built.contains(name.as_str())
+                && !exists(&name)
+                && seen.insert(name.clone())
+            {
+                out.push(format!(
+                    "'{name}' (parameter '{key}', used on {label}) is not in the server file store"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// `${name}` references in parameter values that no variable defines, one message each.
+/// The agent leaves such a reference literal, so the run would fail far from the cause.
+/// `arch`, `os` and `hostname` are filled in by each agent and are not reported.
+pub fn unresolved_references(
+    scenario: &TestScenario,
+    variables: &moxidize_core::variables::ScenarioVariables,
+) -> Vec<String> {
+    let params = &scenario.parameters;
+    let mut out = Vec::new();
+    for (label, os, bucket) in [
+        ("any machine", None, &params.global),
+        ("Windows", Some(&Os::Windows), &params.windows),
+        ("Linux", Some(&Os::Linux), &params.linux),
+    ] {
+        let vars = variables_for(variables, os);
+        for (key, value) in bucket.0.iter() {
+            let TestParameter::Text(raw) = value else {
+                continue;
+            };
+            let text = expand(raw, &vars);
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${") {
+                let after = &rest[start + 2..];
+                let Some(end) = after.find('}') else { break };
+                let name = &after[..end];
+                let builtin =
+                    ["arch", "os", "hostname"].contains(&name) || name.starts_with("lab:");
+                if !builtin {
+                    let msg = format!(
+                        "parameter '{key}' ({label}) uses ${{{name}}} but no variable defines it"
+                    );
+                    if !out.contains(&msg) {
+                        out.push(msg);
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    out
+}
+
+/// Replaces the value of every variable whose name looks like a credential.
+pub fn mask_secret_values(
+    values: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    values
+        .into_iter()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let secret = crate::services::capture::redact::DEFAULT_REDACT_JSON_KEYS
+                .iter()
+                .any(|s| lower.contains(s))
+                || lower.contains("pass")
+                || lower.ends_with("_key")
+                || lower.contains("cert");
+            (k, if secret { "***".to_string() } else { v })
+        })
+        .collect()
 }
 
 /// Validates that required parameters for all built-in actions in a scenario are present
@@ -223,6 +374,25 @@ impl From<&TestScenario> for CalculatedScenario {
     }
 }
 
+/// An `HttpRequest`/`HttpResponse` action, written directly or as a `Custom` alias,
+/// with the parameters it was declared with. These tasks are evaluated by the server
+/// against proxied traffic, so their parameters (the Rhai `script`, matchers, timeout)
+/// must travel with the task: no agent ever resolves them.
+fn resolve_server_action(
+    scenario: &TestScenario,
+    action: &TestActionType,
+) -> Option<(TestActionType, TestParameters)> {
+    let resolved = match action {
+        TestActionType::Custom(name) => scenario.actions.iter().find(|a| &a.name == name)?,
+        _ => return None,
+    };
+    matches!(
+        resolved.action,
+        TestActionType::HttpRequest | TestActionType::HttpResponse
+    )
+    .then(|| (resolved.action.clone(), resolved.parameters.global.clone()))
+}
+
 fn scene_to_tasks(
     scene: &TestScene,
     scene_i: u32,
@@ -316,12 +486,14 @@ fn phase_to_tasks(
         .as_ref()
         .and_then(|targets| targets.common_required_os())
         .or_else(|| scene.execution.os.clone());
+    let (action, parameters) = resolve_server_action(_scenario, phase.action())
+        .unwrap_or_else(|| (phase.action().clone(), TestParameters::new()));
     tasks.push(AgentTask {
         scene_id,
         phase_index,
         run_id: String::new(),
         trace_id: String::new(),
-        action: phase.action().clone(),
+        action,
         agent: String::new(),
         id: tasks.len() as u32,
         preparation: false,
@@ -334,7 +506,7 @@ fn phase_to_tasks(
         requires_fresh_machine: scene.execution.requires_fresh_machine,
         critical: phase.is_critical(),
         limit: scene.phase_timeout.as_millis() as i64,
-        parameters: TestParameters::new(),
+        parameters,
         scenario_context: None,
         state: TaskState::Pending,
     });
@@ -362,12 +534,14 @@ fn scene_preparation(
         .and_then(|targets| targets.common_required_os())
         .or_else(|| scene.execution.os.clone());
     for action in &preps.actions {
+        let (action, parameters) = resolve_server_action(_scenario, action)
+            .unwrap_or_else(|| (action.clone(), TestParameters::new()));
         tasks.push(AgentTask {
             scene_id,
             phase_index,
             run_id: String::new(),
             trace_id: String::new(),
-            action: action.clone(),
+            action,
             agent: String::new(),
             id: tasks.len() as u32,
             preparation: true,
@@ -380,7 +554,7 @@ fn scene_preparation(
             requires_fresh_machine: false,
             critical: false,
             limit: scene.phase_timeout.as_millis() as i64,
-            parameters: TestParameters::new(),
+            parameters,
             scenario_context: None,
             state: TaskState::Pending,
         })
@@ -594,5 +768,78 @@ mod tests {
                 NO_PHASE_INDEX,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod missing_files_tests {
+    use super::*;
+
+    fn scenario() -> (TestScenario, ScenarioParameters) {
+        let scenario: TestScenario = serde_yaml::from_str(
+            r#"
+name: f
+description: t
+variables: {}
+parameters:
+  windows:
+    $installer: MyApp.msi
+  linux:
+    $installer: myapp.deb
+files: [MyApp.msi, myapp.deb]
+actions: []
+scene_preparation: {}
+scenes: []
+"#,
+        )
+        .unwrap();
+        let params = scenario.parameters.clone();
+        (scenario, params)
+    }
+
+    #[test]
+    fn a_file_produced_by_the_scenario_own_build_is_not_required_beforehand() {
+        let (mut s, p) = scenario();
+        s.builds.push(moxidize_core::scenario::BuildConfig {
+            name: "b".into(),
+            output_artifact: "MyApp.msi".into(),
+            ..Default::default()
+        });
+        let msgs = missing_files(
+            &s,
+            &p,
+            &s.variables,
+            &Default::default(),
+            &[Os::Windows],
+            |_| false,
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn only_the_files_of_connected_operating_systems_are_required() {
+        let (s, p) = scenario();
+        let none = Default::default();
+        let msgs = missing_files(&s, &p, &s.variables, &none, &[Os::Windows], |_| false);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("MyApp.msi") && msgs[0].contains("Windows"));
+        assert_eq!(
+            missing_files(
+                &s,
+                &p,
+                &s.variables,
+                &none,
+                &[Os::Windows, Os::Linux],
+                |_| false
+            )
+            .len(),
+            2
+        );
+        assert!(
+            missing_files(&s, &p, &s.variables, &none, &[Os::Windows], |n| n
+                == "MyApp.msi")
+            .is_empty()
+        );
+        assert!(missing_files(&s, &p, &s.variables, &none, &[], |_| false).is_empty());
     }
 }

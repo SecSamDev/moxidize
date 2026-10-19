@@ -52,6 +52,47 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
 
+        if let crate::cli::Commands::Archive = command {
+            if let Err(e) = crate::cli::run_archive_command(cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::History {
+            scenario,
+            status,
+            limit,
+        } = command
+        {
+            if let Err(e) = crate::cli::run_history_command(scenario, status, limit, cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::Compare { a, b } = command {
+            if let Err(e) = crate::cli::run_compare_command(a, b) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::Flaky { scenario, last } = command {
+            if let Err(e) = crate::cli::run_flaky_command(scenario, last, cli.json) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let crate::cli::Commands::Export { run, output } = command {
+            if let Err(e) = crate::cli::run_export_command(run, output) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+
         let mut client = match transport::connect_client(Duration::from_secs_f32(0.05)) {
             Ok(v) => v,
             Err(e) => {

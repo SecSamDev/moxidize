@@ -273,3 +273,65 @@ pub fn send_action(client: &mut WsClient, action: &UserAction) -> bool {
 fn user_action_to_message(action: &UserAction) -> tungstenite::Message {
     tungstenite::Message::Binary(serde_json::to_vec(action).unwrap())
 }
+
+fn rest_client() -> Result<Client, String> {
+    let cert = Certificate::from_pem(SERVER_CERTIFICATE)
+        .map_err(|e| format!("invalid CA certificate: {e}"))?;
+    Client::builder()
+        .https_only(true)
+        .use_rustls_tls()
+        .add_root_certificate(cert)
+        .build()
+        .map_err(|e| format!("failed to build client: {e}"))
+}
+
+/// Archived runs (evidence bundles), as the server lists them.
+pub fn list_archive(session_token: &str) -> Result<Vec<serde_json::Value>, String> {
+    let route = format!("https://{}:{}/_user/archive", SERVER_ADDRESS, SERVER_PORT);
+    let response = rest_client()?
+        .get(route)
+        .bearer_auth(session_token)
+        .send()
+        .map_err(|e| format!("archive request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("archive request failed: {e}"))?;
+    response
+        .json()
+        .map_err(|e| format!("failed to parse archive listing: {e}"))
+}
+
+/// The run's evidence bundle as a gzipped tar.
+pub fn export_run(session_token: &str, run_id: &str) -> Result<Vec<u8>, String> {
+    let route = format!(
+        "https://{}:{}/_user/runs/{}/export",
+        SERVER_ADDRESS,
+        SERVER_PORT,
+        // The id is a path segment: encode anything that is not unreserved.
+        run_id
+            .bytes()
+            .map(
+                |b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            )
+            .collect::<String>()
+    );
+    let response = rest_client()?
+        .get(route)
+        .bearer_auth(session_token)
+        .send()
+        .map_err(|e| format!("export request failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "run '{run_id}' has no evidence bundle (it may still be running, or the id is wrong; see `archive`)"
+        ));
+    }
+    response
+        .error_for_status()
+        .map_err(|e| format!("export request failed: {e}"))?
+        .bytes()
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("export download failed: {e}"))
+}

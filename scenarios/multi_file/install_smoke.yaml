@@ -1,0 +1,13 @@
+# Inherits everything from main.yaml; only the name and the scenes are written here.
+name: Multi-file smoke
+description: Install, confirm the service is running, uninstall
+
+scenes:
+  - name: Install, verify, uninstall
+    execution:
+      targets: smoke_once
+      requires_fresh_machine: true
+    phases:
+      - Install
+      - ServiceIsRunning
+      - Uninstall

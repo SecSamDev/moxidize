@@ -79,12 +79,38 @@ pub struct ActiveRun {
     /// scenario-level `remote_server` field and the `REMOTE_SERVER` env var.
     #[serde(default)]
     pub remote_server_url: Option<String>,
+    /// The scenario a quick run was copied from; its own name is a transient one.
+    #[serde(default)]
+    pub source_scenario: Option<String>,
+    /// Profiles applied to the run (the scenario's defaults, then the ones the run named).
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// Variable values the run got from its profiles and `--var`; credential-like names masked.
+    #[serde(default)]
+    pub profile_values: BTreeMap<String, String>,
+    /// User who started the run; `None` when a version trigger did.
+    #[serde(default)]
+    pub started_by: Option<String>,
+    /// Size of every log file when the run started: the run's share of a log is what
+    /// was appended after that.
+    #[serde(default)]
+    pub log_start: BTreeMap<String, u64>,
     /// O(1) active-scene/phase lookup: all tasks that have not yet received a result,
     /// keyed as `(scene_id, phase_index, task_id)`. The minimum element gives the
     /// currently-active scene and phase without scanning `scenario.tasks`.
     /// Populated at run creation; entries are removed in `Database::set_task`.
     #[serde(default)]
     pub pending_queue: BTreeSet<(u32, u32, u32)>,
+    /// When each server-evaluated task (`HttpRequest`/`HttpResponse` expectation) became
+    /// active, i.e. when its timeout started counting. Keyed by task id.
+    #[serde(default)]
+    pub server_task_started: BTreeMap<u32, i64>,
+    /// How each expectation concluded, with the capture sequence numbers it rests on.
+    #[serde(default)]
+    pub expectation_outcomes: BTreeMap<u32, crate::services::expectations::Outcome>,
+    /// The run's evidence bundle has been written.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 impl ActiveRun {
@@ -226,8 +252,6 @@ pub struct PendingSpawnRequest {
     pub created_at: i64,
 }
 
-const DATABASE_DIR: &str = "./database";
-const LEGACY_DATABASE_FILE: &str = "./database.db";
 const AGENTS_DOC: &str = "agents.json";
 const REGISTERED_AGENTS_DOC: &str = "registered_agents.json";
 const SCENARIOS_DOC: &str = "scenarios.json";
@@ -305,7 +329,8 @@ fn write_json_document<T: Serialize>(path: &Path, value: &T) {
         Err(_) => return,
     };
     let tmp_path = path.with_extension("tmp");
-    if std::fs::write(&tmp_path, &serialized).is_err() {
+    // The database holds run parameters and agent data: owner-only.
+    if crate::paths::write_private(&tmp_path, &serialized).is_err() {
         return;
     }
     if path.exists() {
@@ -318,7 +343,7 @@ fn write_json_document<T: Serialize>(path: &Path, value: &T) {
 
 impl Database {
     pub fn load() -> Database {
-        let split_dir = Path::new(DATABASE_DIR);
+        let split_dir = crate::paths::get().database_dir.as_path();
 
         // Prefer the atomic snapshot when it exists — it was written last after all
         // split files, so it always reflects a fully-consistent save.
@@ -360,7 +385,8 @@ impl Database {
                 ..Default::default()
             }
         } else {
-            let content = std::fs::read_to_string(LEGACY_DATABASE_FILE).unwrap_or_default();
+            let content = std::fs::read_to_string(&crate::paths::get().legacy_database_file)
+                .unwrap_or_default();
             serde_json::from_str(&content).unwrap_or_default()
         };
         if database.registered_agents.is_empty() {
@@ -375,7 +401,7 @@ impl Database {
     }
 
     pub fn save(&self) {
-        let split_dir = Path::new(DATABASE_DIR);
+        let split_dir = crate::paths::get().database_dir.as_path();
         let _ = std::fs::create_dir_all(split_dir);
 
         let agents_doc = AgentsDocument {
@@ -414,10 +440,16 @@ impl Database {
         write_json_document(&split_dir.join(SNAPSHOT_DOC), self);
     }
 
-    pub fn save_as(&self, name: &str) {
-        let database = serde_json::to_vec_pretty(&self).unwrap_or_default();
-        let pth = format!("./{}.json", name.replace('.', ""));
-        std::fs::write(pth, database.as_slice()).unwrap_or_default();
+    /// Writes a copy of the database to `<data dir>/backups/<name>.json` and returns its
+    /// path. `name` is reduced to file-name-safe characters.
+    pub fn save_as(&self, name: &str) -> std::io::Result<std::path::PathBuf> {
+        let dir = &crate::paths::get().backups_dir;
+        std::fs::create_dir_all(dir)?;
+        let safe = crate::services::evidence::safe_component(&name.replace('.', ""));
+        let path = dir.join(format!("{safe}.json"));
+        let database = serde_json::to_vec_pretty(&self)?;
+        crate::paths::write_private(&path, &database)?;
+        Ok(path)
     }
 
     pub fn set_task(&mut self, task: AgentTaskResult) {

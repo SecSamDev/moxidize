@@ -1,0 +1,75 @@
+# Base for every other file in this directory (a "scenario group").
+#
+# main.yaml holds what the scenarios share. Each sibling .yaml/.yml file is a scenario of
+# its own that inherits it: it only writes its `name`, its `scenes` and whatever it
+# changes. This file is not a scenario itself unless it has a `name` and `scenes`.
+#
+# Inherited and how they combine (see README, "Multi-file scenarios"):
+#   parameters, variables   merged key by key, nested maps included (lists replace)
+#   files                   union
+#   actions                 by name, a sibling's action replaces the one here
+#   machine_profiles        by key
+#   scene_preparation       a sibling's bucket (before, cleanup, ...) replaces the one here
+#   laboratories            by id
+# Never inherited: name, description, scenes, triggers, builds.
+description: Shared base for the multi-file samples
+
+parameters:
+  windows:
+    $installer: MyApp.msi
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+      MODE: normal
+    application_folders:
+      - C:\Program Files\myapp
+  linux:
+    $installer: myapp.deb
+    $service: myapp
+    install_parameters:
+      SERVER: 10.0.0.1:443
+      MODE: normal
+    application_folders:
+      - /opt/myapp
+      - /etc/myapp
+
+variables:
+  windows:
+    app_folder: C:\Program Files\myapp
+  linux:
+    app_folder: /opt/myapp
+
+files:
+  - MyApp.msi
+  - myapp.deb
+
+actions:
+  - name: CleanFolders
+    action: CleanAppFolder
+    parameters: {}
+
+machine_profiles:
+  smoke_once:
+    strategy: singleton
+    execution_once: true
+    environments:
+      - {}
+
+scene_preparation:
+  phase_timeout: 30s
+  before:
+    actions:
+      - CleanFolders
+      - CleanTmpFolder
+  cleanup:
+    actions:
+      - Uninstall
+      - CleanFolders
+      - CleanTmpFolder
+
+laboratories:
+  - id: default
+    description: Any connected executor
+    agents:
+      - role: RunExecutor
+        required: true

@@ -7,17 +7,34 @@ Wants=network-online.target
 Type=simple
 User=moxidize
 Group=moxidize
-WorkingDirectory=/opt/moxidize-server/data
-EnvironmentFile=/opt/moxidize-server/moxidize.env
+# Where things live. systemd creates the three directories below, owned by the service
+# user, so a fresh install needs no manual steps:
+#   /etc/moxidize     moxidize.env, scenarios/, profiles/   (ConfigurationDirectory)
+#   /var/lib/moxidize database/, tokens.json, workspace/, archive/, backups/   (StateDirectory)
+#   /var/log/moxidize per-agent logs                  (LogsDirectory)
+Environment=MOXIDIZE_DATA_DIR=/var/lib/moxidize
+Environment=MOXIDIZE_LOG_DIR=/var/log/moxidize
+Environment=SCENARIOS=/etc/moxidize/scenarios
+Environment=MOXIDIZE_PROFILES_DIR=/etc/moxidize/profiles
+# Values in the file override the Environment= lines above. A missing file is not an
+# error: the server starts but rejects every login until ADMIN_USER/ADMIN_PASSWORD are set.
+EnvironmentFile=-/etc/moxidize/moxidize.env
+WorkingDirectory=/var/lib/moxidize
 ExecStart=/opt/moxidize-server/moxidize-server
+StateDirectory=moxidize
+StateDirectoryMode=0750
+LogsDirectory=moxidize
+LogsDirectoryMode=0750
+ConfigurationDirectory=moxidize
+ConfigurationDirectoryMode=0750
 Restart=on-failure
 RestartSec=3
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/moxidize-server/data /opt/moxidize-server/logs
 PrivateTmp=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

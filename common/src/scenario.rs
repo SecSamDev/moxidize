@@ -347,6 +347,13 @@ pub struct TestScenario {
     /// Build jobs that must complete before Download/Install tasks are unblocked.
     #[serde(default)]
     pub builds: Vec<BuildConfig>,
+    /// Variables the run must have a value for (from a profile, `--var`, or the scenario).
+    /// A run that lacks one is refused at start instead of failing on the agent.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub required_variables: Vec<String>,
+    /// Profiles applied before any the run names.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub default_profiles: Vec<String>,
 }
 
 /// Divergence status of a testing scenario relative to the file scenario it was created from.
@@ -441,6 +448,9 @@ pub struct VersionTrigger {
         serialize_with = "serialize_duration"
     )]
     pub cooldown: Duration,
+    /// Profiles applied to the runs this trigger starts, after the scenario's defaults.
+    #[serde(default)]
+    pub profiles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -608,26 +618,17 @@ mod tst {
 
     #[test]
     pub fn should_parse_all_scenario_templates() {
-        // Verify every .yaml file in the top-level scenarios/ directory parses without error.
-        let scenarios_dir = std::path::Path::new("../scenarios");
-        let entries = std::fs::read_dir(scenarios_dir).expect(
-            "scenarios/ directory not found — run tests from the workspace root or common/ crate",
-        );
-        let mut parsed = 0;
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
-                continue;
-            }
-            let content = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("Could not read {}: {}", path.display(), e));
-            serde_yaml::from_str::<TestScenario>(&content)
-                .unwrap_or_else(|e| panic!("Parse error in {}: {}", path.display(), e));
-            parsed += 1;
-        }
+        // Every scenario file under scenarios/ (including multi-file groups) must load.
+        let report = crate::scenario_loader::load_scenarios(std::path::Path::new("../scenarios"));
         assert!(
-            parsed > 0,
-            "No .yaml files found in scenarios/ — check the path"
+            report.errors.is_empty(),
+            "scenario files failed to load: {:?}",
+            report.errors
+        );
+        assert!(
+            report.scenarios.len() >= 11,
+            "expected the shipped samples, found {}",
+            report.scenarios.len()
         );
     }
 

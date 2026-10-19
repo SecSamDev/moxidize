@@ -5,6 +5,15 @@ use tokio::sync::RwLock;
 
 use moxidize_core::api::auth::{AuthError, PrincipalRole, Token, TokenMetadata, TokenType};
 
+/// 256 bits from the thread CSPRNG, hex encoded. Token secrets must not be derived
+/// from the clock: a timestamp can be enumerated.
+pub fn random_secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 /// TokenStore trait for managing authentication tokens
 #[async_trait::async_trait]
 pub trait TokenStore: Send + Sync {
@@ -221,7 +230,7 @@ impl TokenStore for InMemoryTokenStore {
             .collect();
         match serde_json::to_string(&snapshot) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
+                if let Err(e) = crate::paths::write_private(path, json.as_bytes()) {
                     log::error!("Cannot save token store to {}: {}", path.display(), e);
                 } else {
                     log::info!("Saved {} token(s) to {}", snapshot.len(), path.display());
@@ -335,5 +344,19 @@ mod tests {
 
         assert!(PrincipalRole::VmSpawner.satisfies(PrincipalRole::VmSpawner));
         assert!(!PrincipalRole::VmSpawner.satisfies(PrincipalRole::Tester));
+    }
+}
+
+#[cfg(test)]
+mod random_secret_tests {
+    use super::random_secret;
+
+    #[test]
+    fn secrets_are_long_hex_and_distinct() {
+        let a = random_secret();
+        let b = random_secret();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }
