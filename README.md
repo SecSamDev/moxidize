@@ -421,6 +421,8 @@ This only builds the agent, not the installer. To use as a standalon executable 
 For production (windows service):
 `cargo xtask build-agent --target-dir "~\BuildDir\Moxidize\Agent"`
 
+On Windows the x64/x86 agent is built for Windows 7 compatibility: xtask installs a pinned nightly toolchain with `rust-src` and builds the `x86_64-win7-windows-msvc` / `i686-win7-windows-msvc` targets with `-Z build-std` (stable's std needs Windows 8+). ARM64, server and CLI use stable. When bumping `windows*`, `ring`, `getrandom` or the nightly date, check the agent's import table (`dumpbin /imports`) for Windows 8+ imports such as `api-ms-win-core-synch-l1-2-0.dll`, `ProcessPrng` or `GetSystemTimePreciseAsFileTime`.
+
 ### Build Agent installer
 
 For the installer its needed [WixV3](https://wixtoolset.org/docs/wix3/) and [cargo-wix](https://github.com/volks73/cargo-wix)

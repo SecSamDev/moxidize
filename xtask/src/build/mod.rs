@@ -60,16 +60,41 @@ pub fn cargo_target(params: &BuildParameters) -> &'static str {
     }
 }
 
-pub fn rust_toolchain(params: &BuildParameters) -> &'static str {
+pub fn rust_toolchain(params: &BuildParameters) -> String {
     match params.target_os {
         crate::params::TargetOs::Windows => rust_toolchain_win(params),
-        crate::params::TargetOs::Linux => rust_toolchain_linux(params),
-        crate::params::TargetOs::MacOS => rust_toolchain_macos(params),
+        crate::params::TargetOs::Linux => rust_toolchain_linux(params).to_string(),
+        crate::params::TargetOs::MacOS => rust_toolchain_macos(params).to_string(),
     }
 }
 
+// The Windows agent targets the Tier-3 *-win7-windows-msvc targets through a pinned nightly
+// toolchain and `-Z build-std`, instead of the official *-pc-windows-msvc targets. Since rustc
+// 1.78 the official targets' std imports WaitOnAddress/WakeByAddress* from
+// api-ms-win-core-synch-l1-2-0.dll, which only exists on Windows 8+, so a stable build does not
+// load on Windows 7. The Tier-3 targets keep the Vista-era synchronization primitives. Tier-3
+// has no prebuilt std via rustup, so std is compiled from source (needs `rust-src`). Bump the
+// date deliberately and re-validate on a real Windows 7 machine (it is the date validated for
+// the same setup in claudia-endpoint). Windows 7 never shipped on ARM64, so ARM64 stays stable.
+pub(crate) const WIN7_NIGHTLY_DATE: &str = "2026-08-19";
+
+/// rustup name of the pinned nightly toolchain for a host triple.
+pub(crate) fn win7_nightly_toolchain_name(host_triple: &str) -> String {
+    format!("nightly-{WIN7_NIGHTLY_DATE}-{host_triple}")
+}
+
+/// True when the build must target Windows 7 (pinned nightly + `*-win7-windows-msvc` + build-std).
+pub fn win7_agent_build(params: &BuildParameters) -> bool {
+    params.legacy_windows
+        && params.target_os == crate::params::TargetOs::Windows
+        && params.architecture != crate::params::Architecture::ARM64
+}
+
 pub fn cargo_target_win(params: &BuildParameters) -> &'static str {
+    let win7 = win7_agent_build(params);
     match params.architecture {
+        crate::params::Architecture::X64 if win7 => "x86_64-win7-windows-msvc",
+        crate::params::Architecture::X86 if win7 => "i686-win7-windows-msvc",
         crate::params::Architecture::X64 => "x86_64-pc-windows-msvc",
         crate::params::Architecture::X86 => "i686-pc-windows-msvc",
         crate::params::Architecture::ARM64 => "aarch64-pc-windows-msvc",
@@ -92,12 +117,18 @@ pub fn rust_toolchain_linux(params: &BuildParameters) -> &'static str {
     }
 }
 
-pub fn rust_toolchain_win(params: &BuildParameters) -> &'static str {
+pub fn rust_toolchain_win(params: &BuildParameters) -> String {
+    if win7_agent_build(params) {
+        // Host toolchain is x64 for both architectures: the output architecture comes from the
+        // target triple, so the x86 agent is a plain cross-compile.
+        return win7_nightly_toolchain_name("x86_64-pc-windows-msvc");
+    }
     match params.architecture {
         crate::params::Architecture::X64 => "stable-x86_64-pc-windows-msvc",
         crate::params::Architecture::X86 => "stable-i686-pc-windows-msvc",
         crate::params::Architecture::ARM64 => "stable-aarch64-pc-windows-msvc",
     }
+    .to_string()
 }
 
 pub fn cargo_target_macos(params: &BuildParameters) -> &'static str {
@@ -173,4 +204,43 @@ pub fn executable_path(exec: &str, params: &BuildParameters) -> PathBuf {
 }
 pub fn executable_path_release(exec: &str, params: &BuildParameters) -> PathBuf {
     PathBuf::from(target_dir(params)).join("release").join(exec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{Architecture, TargetOs};
+
+    fn params(arch: Architecture, legacy: bool) -> BuildParameters {
+        BuildParameters {
+            architecture: arch,
+            target_os: TargetOs::Windows,
+            legacy_windows: legacy,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_x64_and_x86_use_win7_nightly() {
+        let x64 = params(Architecture::X64, true);
+        assert_eq!(cargo_target(&x64), "x86_64-win7-windows-msvc");
+        assert_eq!(
+            rust_toolchain(&x64),
+            "nightly-2026-08-19-x86_64-pc-windows-msvc"
+        );
+        let x86 = params(Architecture::X86, true);
+        assert_eq!(cargo_target(&x86), "i686-win7-windows-msvc");
+        assert_eq!(rust_toolchain(&x86), rust_toolchain(&x64));
+    }
+
+    #[test]
+    fn arm64_and_non_legacy_stay_stable() {
+        let arm = params(Architecture::ARM64, true);
+        assert!(!win7_agent_build(&arm));
+        assert_eq!(cargo_target(&arm), "aarch64-pc-windows-msvc");
+        assert_eq!(rust_toolchain(&arm), "stable-aarch64-pc-windows-msvc");
+        let server = params(Architecture::X64, false);
+        assert_eq!(cargo_target(&server), "x86_64-pc-windows-msvc");
+        assert_eq!(rust_toolchain(&server), "stable-x86_64-pc-windows-msvc");
+    }
 }

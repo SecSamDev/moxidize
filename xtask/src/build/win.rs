@@ -76,7 +76,8 @@ pub fn build_server(params: BuildParameters) {
     }
 }
 
-pub fn build_installer(params: BuildParameters) {
+pub fn build_installer(mut params: BuildParameters) {
+    params.legacy_windows = true;
     let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
@@ -107,6 +108,8 @@ pub fn build_installer(params: BuildParameters) {
     }
 
     let args = agent_installer_args(&params);
+    // cargo-wix has no --locked equivalent and the nightly cargo would rewrite Cargo.lock.
+    let _lock_guard = CargoLockGuard::snapshot();
     let cargo_build = super::cargo_command(&params, &project_dir, &args);
     assert!(cargo_build.success());
     if !params.sign {
@@ -125,7 +128,9 @@ pub fn build_installer(params: BuildParameters) {
     }
 }
 
-pub fn build_agent(params: BuildParameters) {
+pub fn build_agent(mut params: BuildParameters) {
+    params.legacy_windows = true;
+    ensure_win7_nightly_toolchain(&params);
     let target_dir = std::path::PathBuf::from(super::target_dir(&params));
     super::valid_directory(&target_dir);
     // Build in two phases: Compiling each individual exe sign them and wix them
@@ -209,6 +214,15 @@ fn agent_args(params: &BuildParameters) -> Vec<String> {
         .map(|v| v.to_string())
         .collect();
     res.push(features.join(","));
+    if super::win7_agent_build(params) {
+        // Tier-3 *-win7-windows-msvc has no prebuilt std: the pinned nightly compiles it.
+        // --locked: a nightly cargo would otherwise rewrite Cargo.lock.
+        res.extend(
+            ["-Z", "build-std=std,panic_abort,core,alloc", "--locked"]
+                .into_iter()
+                .map(|v| v.to_string()),
+        );
+    }
     res
 }
 
@@ -221,11 +235,60 @@ fn user_args(params: &BuildParameters) -> Vec<String> {
 }
 
 fn agent_installer_args(params: &BuildParameters) -> Vec<String> {
-    let mut res: Vec<String> = ["wix", "--package", "moxidize-agent", "--nocapture"]
-        .into_iter()
-        .map(|v| v.to_string())
-        .collect();
+    // --no-build: the exe is already built (a rebuild would lack -Z build-std). -t: without it
+    // cargo-wix names the MSI after the host toolchain, labelling the x86 MSI as x86_64.
+    let mut res: Vec<String> = [
+        "wix",
+        "--no-build",
+        "--package",
+        "moxidize-agent",
+        "--nocapture",
+        "-t",
+        super::cargo_target(params),
+    ]
+    .into_iter()
+    .map(|v| v.to_string())
+    .collect();
     res
+}
+
+/// Provisions the pinned nightly host toolchain plus `rust-src` (needed by `-Z build-std`).
+fn ensure_win7_nightly_toolchain(params: &BuildParameters) {
+    if !super::win7_agent_build(params) {
+        return;
+    }
+    let toolchain = super::rust_toolchain(params);
+    let status = std::process::Command::new("rustup")
+        .args(["toolchain", "install", &toolchain])
+        .status()
+        .expect("Failed to run rustup");
+    assert!(status.success(), "Cannot install toolchain {toolchain}");
+    let status = std::process::Command::new("rustup")
+        .args(["component", "add", "rust-src", "--toolchain", &toolchain])
+        .status()
+        .expect("Failed to run rustup");
+    assert!(status.success(), "Cannot add rust-src to {toolchain}");
+}
+
+/// Restores `Cargo.lock` on drop.
+struct CargoLockGuard {
+    original: Option<Vec<u8>>,
+}
+
+impl CargoLockGuard {
+    fn snapshot() -> Self {
+        Self {
+            original: std::fs::read("Cargo.lock").ok(),
+        }
+    }
+}
+
+impl Drop for CargoLockGuard {
+    fn drop(&mut self) {
+        if let Some(original) = &self.original {
+            let _ = std::fs::write("Cargo.lock", original);
+        }
+    }
 }
 
 fn server_args(params: &BuildParameters) -> Vec<String> {

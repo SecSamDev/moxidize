@@ -104,6 +104,9 @@ pub struct BuildParameters {
     pub target_dir: Option<String>,
     #[clap(default_value = "es", long)]
     pub language: String,
+    /// Set by the agent build entry points (not a CLI flag): target Windows 7
+    #[clap(skip)]
+    pub legacy_windows: bool,
     /// No windows service
     #[clap(default_value = "false", long)]
     pub no_service: bool,

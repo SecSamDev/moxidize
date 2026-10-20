@@ -45,6 +45,7 @@ From repo root:
 - Keep changes scoped and avoid touching generated `target/` outputs.
 - Update `Cargo.toml` and dependent imports together when crate names change.
 - For Windows installer changes, keep WiX product/service/file names aligned with produced binaries.
+- The Windows x64/x86 agent targets Windows 7 (pinned nightly + `*-win7-windows-msvc` + `-Z build-std`, see `CLAUDE.md`). After bumping `windows*`, `ring`, `getrandom` or the nightly date, diff the exe import table for Windows 8+ imports.
 - For Linux packaging changes, keep `.deb`/`.rpm` package/systemd unit names aligned with produced binaries. Building `.deb` packages requires `cargo-deb` on the build host (`cargo install cargo-deb`); building `.rpm` packages requires `cargo-generate-rpm` (`cargo install cargo-generate-rpm`).
 - Preserve existing architecture patterns:
   - server: actor + controller + service separation
