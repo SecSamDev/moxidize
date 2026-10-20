@@ -40,7 +40,7 @@ pub fn close_user_session(
     let username = get_username(parameters)?;
     let session_id = find_session_id_for_user(&username)?;
     unsafe {
-        WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), session_id, false).map_err(|e| {
+        WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, session_id, false).map_err(|e| {
             MoxidizeError::Other(format!(
                 "WTSLogoffSession failed for session {session_id}: {e}"
             ))
@@ -71,7 +71,7 @@ fn find_session_id_for_user(username: &str) -> MoxidizeResult<u32> {
         let mut session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
         WTSEnumerateSessionsW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SERVER_HANDLE,
             0,
             1,
             &mut session_info,
@@ -105,7 +105,7 @@ unsafe fn query_session_username(session_id: u32) -> Option<String> {
     let mut buffer: PWSTR = PWSTR::null();
     let mut bytes_returned: u32 = 0;
     WTSQuerySessionInformationW(
-        Some(WTS_CURRENT_SERVER_HANDLE),
+        WTS_CURRENT_SERVER_HANDLE,
         session_id,
         WTSUserName,
         &mut buffer,
@@ -171,9 +171,9 @@ fn launch_process_in_session(session_id: u32, command_line: &str) -> MoxidizeRes
         let mut process_info = PROCESS_INFORMATION::default();
 
         let create_result = CreateProcessAsUserW(
-            Some(primary_token),
+            primary_token,
             None,
-            Some(windows::core::PWSTR(cmd_wide.as_mut_ptr())),
+            windows::core::PWSTR(cmd_wide.as_mut_ptr()),
             None,
             None,
             false,
