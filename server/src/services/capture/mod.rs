@@ -330,6 +330,11 @@ mod tests {
 
     #[test]
     fn open_fails_when_the_path_is_unusable() {
-        assert!(JsonlCaptureSink::open(Path::new("/proc/definitely/not/writable.jsonl")).is_err());
+        let blocker =
+            std::env::temp_dir().join(format!("mox-capture-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, "x").unwrap();
+        let result = JsonlCaptureSink::open(&blocker.join("capture.jsonl"));
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(result.is_err());
     }
 }

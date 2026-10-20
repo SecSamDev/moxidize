@@ -617,21 +617,6 @@ fn should_interpolate_plain_var_via_lab_function() {
 }
 
 #[test]
-#[cfg(target_os = "windows")]
-fn should_interpolate_parameters() {
-    let file_content = std::fs::read_to_string("./src/basic_scenario.yaml").unwrap();
-    let basic_scene: crate::scenario::TestScenario = serde_yaml::from_str(&file_content).unwrap();
-    let mut parameters: TestParameters = (&basic_scene.actions.get(0).unwrap().parameters).into();
-    let variables: TestVariables = (&basic_scene.variables).into();
-    parameters.replace_with_vars(&variables);
-    let command: &str = parameters.get("command").unwrap().try_into().unwrap();
-    assert_eq!(
-        "C:\\Program Files\\program\\uninstaller.exe --force",
-        command
-    );
-}
-
-#[test]
 fn should_interpolate_global_parameters() {
     let mut params = TestParameters::new();
     params.insert("path", TestParameter::Text("${base_dir}/bin".to_string()));

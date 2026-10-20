@@ -458,23 +458,24 @@ mod tests {
 
     #[test]
     fn one_data_dir_decides_where_everything_defaults_to() {
-        let c = ServerConfig::from_lookup(&lookup(&[("MOXIDIZE_DATA_DIR", "/var/lib/moxidize")]))
-            .unwrap();
-        assert_eq!(c.data_dir, PathBuf::from("/var/lib/moxidize"));
-        assert_eq!(c.runs_dir, PathBuf::from("/var/lib/moxidize/archive"));
-        assert_eq!(c.log_dir, PathBuf::from("/var/lib/moxidize/logs"));
-        assert_eq!(
-            c.scenarios_dir,
-            PathBuf::from("/var/lib/moxidize/scenarios")
-        );
+        let root = std::env::temp_dir().join("mox-data-dir-defaults");
+        let data = root.join("lib");
+        let logs = root.join("log");
+        let scenarios = root.join("etc");
+        let path = |p: &PathBuf| p.to_string_lossy().into_owned();
+        let c = ServerConfig::from_lookup(&lookup(&[("MOXIDIZE_DATA_DIR", &path(&data))])).unwrap();
+        assert_eq!(c.data_dir, data);
+        assert_eq!(c.runs_dir, data.join("archive"));
+        assert_eq!(c.log_dir, data.join("logs"));
+        assert_eq!(c.scenarios_dir, data.join("scenarios"));
         let o = ServerConfig::from_lookup(&lookup(&[
-            ("MOXIDIZE_DATA_DIR", "/var/lib/moxidize"),
-            ("MOXIDIZE_LOG_DIR", "/var/log/moxidize"),
-            ("SCENARIOS", "/etc/moxidize/scenarios"),
+            ("MOXIDIZE_DATA_DIR", &path(&data)),
+            ("MOXIDIZE_LOG_DIR", &path(&logs)),
+            ("SCENARIOS", &path(&scenarios)),
         ]))
         .unwrap();
-        assert_eq!(o.log_dir, PathBuf::from("/var/log/moxidize"));
-        assert_eq!(o.scenarios_dir, PathBuf::from("/etc/moxidize/scenarios"));
+        assert_eq!(o.log_dir, logs);
+        assert_eq!(o.scenarios_dir, scenarios);
         let relative =
             ServerConfig::from_lookup(&lookup(&[("MOXIDIZE_DATA_DIR", "state")])).unwrap();
         assert!(relative.data_dir.is_absolute());
