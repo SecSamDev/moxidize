@@ -19,6 +19,9 @@ Environment=MOXIDIZE_PROFILES_DIR=/etc/moxidize/profiles
 # Values in the file override the Environment= lines above. A missing file is not an
 # error: the server starts but rejects every login until ADMIN_USER/ADMIN_PASSWORD are set.
 EnvironmentFile=-/etc/moxidize/moxidize.env
+# Optional VM pool credentials (MOXIDIZE_PROXMOX_*), kept apart from moxidize.env so the
+# token can have its own owner and mode. A missing file leaves the pool off.
+EnvironmentFile=-/etc/moxidize/proxmox.env
 WorkingDirectory=/var/lib/moxidize
 ExecStart=/opt/moxidize-server/moxidize-server
 StateDirectory=moxidize

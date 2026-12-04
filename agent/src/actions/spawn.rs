@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, process::Command};
+use std::{collections::BTreeMap, process::Command, sync::mpsc::SyncSender};
 
 use moxidize_core::{
     err::{MoxidizeError, MoxidizeResult},
@@ -7,7 +7,7 @@ use moxidize_core::{
 
 use crate::{
     actions::process::{self, DEFAULT_PROCESS_TIMEOUT},
-    common::CancellationToken,
+    common::{CancellationToken, StateEffect},
     state::AgentState,
 };
 
@@ -15,15 +15,23 @@ const SPAWN_COMMANDS_ENV: &str = "AGENT_VM_SPAWN_COMMANDS";
 
 pub fn spawn_vm(parameters: &TestParameters, state: &mut AgentState) -> MoxidizeResult<()> {
     let configured = load_spawn_commands(state);
-    spawn_vm_with_commands(parameters, configured, &CancellationToken::new())
+    spawn_vm_with_commands(
+        parameters,
+        configured,
+        &CancellationToken::new(),
+        &state.state_effects_tx,
+    )
 }
 
 /// Spawn a VM using pre-loaded spawn commands (suitable for running on a background thread
-/// where `AgentState` is not accessible).
+/// where `AgentState` is not accessible). A VM provisioned through the hypervisor is
+/// reported on `effects` so the task result can carry its id; the shell-command fallback
+/// cannot know it and reports nothing.
 pub fn spawn_vm_with_commands(
     parameters: &TestParameters,
     configured_commands: BTreeMap<String, String>,
     token: &CancellationToken,
+    effects: &SyncSender<StateEffect>,
 ) -> MoxidizeResult<()> {
     let template_id = get_string_parameter(parameters, "template_id")?;
     let requested_os = get_string_parameter(parameters, "requested_os").unwrap_or_default();
@@ -32,8 +40,9 @@ pub fn spawn_vm_with_commands(
     match crate::hypervisor::detect_hypervisor() {
         Ok(hv) => {
             log::info!("Using hypervisor to provision template='{}'", template_id);
-            let vm = hv.provision(&template_id)?;
+            let vm = hv.provision(&template_id, token)?;
             log::info!("Provisioned VM id='{}' status={:?}", vm.id, vm.status);
+            let _ = effects.send(StateEffect::RecordSpawnedVm(vm.id));
             return Ok(());
         }
         Err(e) => {
@@ -161,6 +170,33 @@ mod tst {
             commands.get("ubuntu").map(|v| v.as_str()),
             Some("echo {requested_os}")
         );
+    }
+
+    /// Run: `cargo test -p moxidize-agent -- --ignored real_windows_without_hyperv`
+    #[test]
+    #[ignore = "needs a Windows host without the Hyper-V role"]
+    #[cfg(target_os = "windows")]
+    fn real_windows_without_hyperv_should_use_the_spawn_command_fallback() {
+        let marker = std::env::temp_dir().join(format!("moxidize-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut parameters = TestParameters::new();
+        parameters.insert("template_id", "tpl".to_string().into());
+        let commands = BTreeMap::from([(
+            "tpl".to_string(),
+            format!("echo {{template_id}}> {}", marker.display()),
+        )]);
+        let (effects, received) = std::sync::mpsc::sync_channel(4);
+
+        let detected = crate::hypervisor::detect_hypervisor();
+        let spawned =
+            spawn_vm_with_commands(&parameters, commands, &CancellationToken::new(), &effects);
+
+        let ran = std::fs::read_to_string(&marker);
+        let _ = std::fs::remove_file(&marker);
+        assert!(detected.is_err(), "the host reports a hypervisor");
+        assert!(spawned.is_ok(), "the fallback failed: {spawned:?}");
+        assert_eq!(ran.unwrap().trim(), "tpl");
+        assert!(received.try_recv().is_err(), "no VM id is reported by the fallback");
     }
 
     #[test]

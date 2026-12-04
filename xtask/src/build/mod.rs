@@ -41,6 +41,16 @@ pub fn build_user(params: BuildParameters) {
     build_user_os(params);
 }
 
+pub fn build_agent_installer(params: BuildParameters) {
+    #[cfg(target_os = "linux")]
+    linux::build_agent_installer(params);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = params;
+        panic!("build-agent-installer is only supported on Linux; use build-installer");
+    }
+}
+
 pub fn valid_directory(dir: &PathBuf) -> bool {
     dir.has_root() && dir.is_dir()
 }
@@ -75,7 +85,7 @@ pub fn rust_toolchain(params: &BuildParameters) -> String {
 // load on Windows 7. The Tier-3 targets keep the Vista-era synchronization primitives. Tier-3
 // has no prebuilt std via rustup, so std is compiled from source (needs `rust-src`). Bump the
 // date deliberately and re-validate on a real Windows 7 machine (it is the date validated for
-// the same setup in claudia-endpoint). Windows 7 never shipped on ARM64, so ARM64 stays stable.
+// the same setup in another project). Windows 7 never shipped on ARM64, so ARM64 stays stable.
 pub(crate) const WIN7_NIGHTLY_DATE: &str = "2026-08-19";
 
 /// rustup name of the pinned nightly toolchain for a host triple.
@@ -102,6 +112,14 @@ pub fn cargo_target_win(params: &BuildParameters) -> &'static str {
 }
 
 pub fn cargo_target_linux(params: &BuildParameters) -> &'static str {
+    // The toolchain stays the gnu host one (see `rust_toolchain_linux`): musl is only a target.
+    if params.musl {
+        return match params.architecture {
+            crate::params::Architecture::X64 => "x86_64-unknown-linux-musl",
+            crate::params::Architecture::X86 => "i686-unknown-linux-musl",
+            crate::params::Architecture::ARM64 => "aarch64-unknown-linux-musl",
+        };
+    }
     match params.architecture {
         crate::params::Architecture::X64 => "x86_64-unknown-linux-gnu",
         crate::params::Architecture::X86 => "i686-unknown-linux-gnu",
@@ -231,6 +249,22 @@ mod tests {
         let x86 = params(Architecture::X86, true);
         assert_eq!(cargo_target(&x86), "i686-win7-windows-msvc");
         assert_eq!(rust_toolchain(&x86), rust_toolchain(&x64));
+    }
+
+    #[test]
+    fn musl_switches_only_the_linux_target() {
+        let p = BuildParameters {
+            target_os: TargetOs::Linux,
+            musl: true,
+            ..Default::default()
+        };
+        assert_eq!(cargo_target(&p), "x86_64-unknown-linux-musl");
+        assert_eq!(rust_toolchain(&p), "stable-x86_64-unknown-linux-gnu");
+        let gnu = BuildParameters {
+            target_os: TargetOs::Linux,
+            ..Default::default()
+        };
+        assert_eq!(cargo_target(&gnu), "x86_64-unknown-linux-gnu");
     }
 
     #[test]

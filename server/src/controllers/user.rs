@@ -29,6 +29,7 @@ pub fn user_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_user/profiles").route(web::get().to(list_profiles)));
     cfg.service(web::resource("/_user/archive").route(web::get().to(list_archive)));
     cfg.service(web::resource("/_user/runs/{run_id}/export").route(web::get().to(export_run)));
+    cfg.service(web::resource("/_user/runs/{run_id}/junit").route(web::get().to(run_junit)));
     cfg.service(web::resource("/_user/agents").route(web::get().to(list_agents)));
 }
 
@@ -54,7 +55,7 @@ async fn connect_user(
     stream: web::Payload,
     state: Data<ServerState>,
 ) -> impl Responder {
-    let user_id = match validate_user_session(&req, state.as_ref()).await {
+    let (user_id, role) = match validate_user_session(&req, state.as_ref()).await {
         Ok(v) => v,
         Err(e) => {
             log::warn!("User websocket auth failed: {}", e);
@@ -64,7 +65,12 @@ async fn connect_user(
 
     log::info!("User websocket connected user_id={}", user_id);
     ws::start(
-        UserConnection::new(user_id, state.as_ref().clone(), state.log_server.clone()),
+        UserConnection::new(
+            user_id,
+            role,
+            state.as_ref().clone(),
+            state.log_server.clone(),
+        ),
         &req,
         stream,
     )
@@ -73,14 +79,22 @@ async fn connect_user(
 
 #[tracing::instrument(skip_all, fields(username = %req.username))]
 async fn authenticate_user(req: Json<LoginRequest>, state: Data<ServerState>) -> impl Responder {
-    let credentials = state.credentials.read().unwrap_or_else(|p| p.into_inner());
-    if let Err(e) = credentials.verify_credentials(&req.username, &req.password) {
+    let verify = state
+        .credentials
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .verifier(&req.username, &req.password);
+    // bcrypt takes a few hundred milliseconds; keep it off the async worker.
+    let verified = match web::block(verify).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = verified {
         log::warn!("Failed login attempt for user {}: {}", req.username, e);
         return HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "invalid credentials"
         }));
     }
-    drop(credentials);
 
     let token_string = format!("Session::{}", crate::services::auth::random_secret());
     let token = Token::Session(token_string.clone());
@@ -251,6 +265,34 @@ async fn list_runs(
     }))
 }
 
+/// The run's `junit.xml` from its evidence bundle; 404 until the run is archived.
+async fn run_junit(
+    req: HttpRequest,
+    run_id: web::Path<String>,
+    state: Data<ServerState>,
+) -> impl Responder {
+    if let Err(e) = validate_user_token(&req, state.as_ref()).await {
+        log::warn!("run_junit auth failed: {}", e);
+        return HttpResponse::Forbidden().finish();
+    }
+    let Some(store) = state.evidence.clone() else {
+        return HttpResponse::NotFound()
+            .json(serde_json::json!({"error": "evidence archive is disabled"}));
+    };
+    let id = run_id.into_inner();
+    match web::block(move || store.read_bundle_file(&id, "junit.xml")).await {
+        Ok(Some(bytes)) => HttpResponse::Ok()
+            .content_type("application/xml")
+            .body(bytes),
+        Ok(None) => {
+            HttpResponse::NotFound().json(serde_json::json!({"error": "run is not archived (yet)"}))
+        }
+        Err(e) => {
+            log::error!("junit read failed: {e}");
+            HttpResponse::InternalServerError().finish()
+        }
+    }
+}
 async fn get_run(
     req: HttpRequest,
     run_id: web::Path<String>,
@@ -355,12 +397,9 @@ async fn create_api_key(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let role = match body.role.as_deref() {
-        Some("admin") => PrincipalRole::Admin,
-        Some("builder") => PrincipalRole::Builder,
-        Some("vm_spawner") => PrincipalRole::VmSpawner,
-        Some("version_detector") => PrincipalRole::VersionDetector,
-        _ => PrincipalRole::Tester,
+    let role = match parse_role(body.role.as_deref()) {
+        Ok(role) => role,
+        Err(response) => return response,
     };
 
     let key_str = format!(
@@ -421,12 +460,9 @@ async fn create_agent_token(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let role = match body.role.as_deref() {
-        Some("admin") => PrincipalRole::Admin,
-        Some("builder") => PrincipalRole::Builder,
-        Some("vm_spawner") => PrincipalRole::VmSpawner,
-        Some("version_detector") => PrincipalRole::VersionDetector,
-        _ => PrincipalRole::Tester,
+    let role = match parse_role(body.role.as_deref()) {
+        Ok(role) => role,
+        Err(response) => return response,
     };
 
     let key_str = format!(
@@ -486,15 +522,15 @@ async fn create_enrollment_token(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let role = match body.role.as_deref() {
-        Some("admin") => PrincipalRole::Admin,
-        Some("builder") => PrincipalRole::Builder,
-        Some("vm_spawner") => PrincipalRole::VmSpawner,
-        Some("version_detector") => PrincipalRole::VersionDetector,
-        _ => PrincipalRole::Tester,
+    let role = match parse_role(body.role.as_deref()) {
+        Ok(role) => role,
+        Err(response) => return response,
     };
 
-    let expires_at = body.expires_in_secs.map(|secs| now + secs);
+    let expires_at = match expiry_after(now, body.expires_in_secs) {
+        Ok(at) => at,
+        Err(response) => return response,
+    };
 
     let key_str = format!("Enroll::{}", crate::services::auth::random_secret());
     let token = Token::Enrollment(key_str.clone());
@@ -522,6 +558,35 @@ async fn create_enrollment_token(
         "max_uses": body.max_uses,
         "expires_at": expires_at,
     }))
+}
+
+/// The role a token request asks for; `tester` when none is given. An unknown name is
+/// a 400 rather than a quiet downgrade to `tester`.
+fn parse_role(name: Option<&str>) -> Result<PrincipalRole, HttpResponse> {
+    match name {
+        None | Some("tester") => Ok(PrincipalRole::Tester),
+        Some("admin") => Ok(PrincipalRole::Admin),
+        Some("builder") => Ok(PrincipalRole::Builder),
+        Some("vm_spawner") => Ok(PrincipalRole::VmSpawner),
+        Some("version_detector") => Ok(PrincipalRole::VersionDetector),
+        Some(other) => Err(HttpResponse::BadRequest().json(serde_json::json!({
+            "error": format!(
+                "unknown role '{other}': use tester, admin, builder, vm_spawner or version_detector"
+            )
+        }))),
+    }
+}
+
+/// When a token that lives `secs` seconds from `now` expires; never when no lifetime is
+/// given. A lifetime that is not positive or does not fit in a timestamp is a 400.
+fn expiry_after(now: i64, secs: Option<i64>) -> Result<Option<i64>, HttpResponse> {
+    let Some(secs) = secs else { return Ok(None) };
+    match now.checked_add(secs).filter(|_| secs > 0) {
+        Some(at) => Ok(Some(at)),
+        None => Err(HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "expires_in_secs must be a positive number of seconds"
+        }))),
+    }
 }
 
 /// Validate token and require the principal to satisfy `required_role`.
@@ -556,17 +621,29 @@ async fn validate_user_token_role(
 async fn validate_user_session(
     req: &HttpRequest,
     state: &ServerState,
-) -> Result<String, AuthError> {
+) -> Result<(String, PrincipalRole), AuthError> {
     let token_str = extract_bearer_token(req)?;
     let metadata = state.token_store.validate_token(token_str).await?;
-    if metadata.token_type != TokenType::Session {
-        return Err(AuthError::PermissionDenied {
-            reason: "token is not a session token".to_string(),
-        });
+    user_principal(metadata)
+}
+
+/// Who a validated token speaks for on the user websocket: a login session (interactive
+/// users) or an API key (CI/CD, its label is the user). Agent and enrollment tokens are
+/// not user credentials. What the principal may then do is decided per action by its role
+/// (`actors::user::required_role`).
+fn user_principal(metadata: TokenMetadata) -> Result<(String, PrincipalRole), AuthError> {
+    match metadata.token_type {
+        TokenType::Session | TokenType::ApiKey => {}
+        _ => {
+            return Err(AuthError::PermissionDenied {
+                reason: "expected Session or ApiKey token".to_string(),
+            })
+        }
     }
-    metadata.user_id.ok_or(AuthError::PermissionDenied {
-        reason: "session token missing user_id".to_string(),
-    })
+    let user = metadata.user_id.ok_or(AuthError::PermissionDenied {
+        reason: "token missing user_id".to_string(),
+    })?;
+    Ok((user, metadata.role))
 }
 
 /// Accepts both Session tokens (interactive users) and ApiKey tokens (CI/CD).
@@ -592,4 +669,66 @@ fn extract_bearer_token(req: &HttpRequest) -> Result<&str, AuthError> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(AuthError::TokenNotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(token_type: TokenType, user: Option<&str>, role: PrincipalRole) -> TokenMetadata {
+        TokenMetadata {
+            token_type,
+            agent_id: None,
+            user_id: user.map(String::from),
+            role,
+            created_at: 0,
+            expires_at: None,
+            remaining_uses: None,
+        }
+    }
+
+    #[test]
+    fn should_let_a_session_and_an_api_key_connect_as_a_user() {
+        let session = meta(TokenType::Session, Some("ana"), PrincipalRole::Admin);
+        assert_eq!(
+            user_principal(session).unwrap(),
+            ("ana".to_string(), PrincipalRole::Admin)
+        );
+        let key = meta(TokenType::ApiKey, Some("ci"), PrincipalRole::Tester);
+        assert_eq!(
+            user_principal(key).unwrap(),
+            ("ci".to_string(), PrincipalRole::Tester)
+        );
+    }
+
+    #[test]
+    fn should_not_let_agent_or_enrollment_tokens_connect_as_a_user() {
+        for t in [TokenType::Agent, TokenType::Enrollment] {
+            let refused = user_principal(meta(t, Some("x"), PrincipalRole::Tester));
+            assert!(refused.is_err());
+        }
+    }
+
+    #[test]
+    fn should_refuse_a_token_without_a_user() {
+        assert!(user_principal(meta(TokenType::ApiKey, None, PrincipalRole::Tester)).is_err());
+    }
+
+    #[test]
+    fn should_refuse_an_unknown_role_instead_of_downgrading_it() {
+        assert_eq!(parse_role(None).unwrap(), PrincipalRole::Tester);
+        assert_eq!(parse_role(Some("builder")).unwrap(), PrincipalRole::Builder);
+        let refused = parse_role(Some("adm1n")).unwrap_err();
+        assert_eq!(refused.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn should_refuse_a_lifetime_that_overflows_or_is_not_positive() {
+        assert_eq!(expiry_after(100, None).unwrap(), None);
+        assert_eq!(expiry_after(100, Some(60)).unwrap(), Some(160));
+        for secs in [i64::MAX, 0, -5] {
+            let refused = expiry_after(100, Some(secs)).unwrap_err();
+            assert_eq!(refused.status().as_u16(), 400, "{secs}");
+        }
+    }
 }

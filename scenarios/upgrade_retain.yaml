@@ -1,0 +1,101 @@
+name: Upgrade Retain
+description: >
+  Installs the previous release, upgrades it in place to the release under test, and checks
+  the upgraded application. The previous install is kept between scenes (`retain_installs`),
+  so the upgrade really replaces it instead of starting from a clean machine.
+  The versions come from profiles or --var, never from this file.
+  Run it with:
+    moxidize-cli run --id "Upgrade Retain" --var previous_version=1.2.0 --var version=1.3.0 --wait --junit upgrade.xml
+  Offline check:  moxidize-cli validate scenarios --profiles profiles
+
+# A run is refused at start, naming what is missing, unless each of these has a value.
+required_variables: [version, previous_version]
+
+# Install once, run several scenes on the same machine; everything is uninstalled when the run ends.
+retain_installs: true
+
+parameters:
+  windows:
+    $service: myapp
+    install_parameters:
+      SERVER: "${server}"
+  linux:
+    $service: myapp
+    install_parameters:
+      SERVER: "${server}"
+
+variables:
+  server: staging.example.com:443
+
+files:
+  - "myapp-${previous_version}-x86_64.msi"
+  - "myapp-${version}-x86_64.msi"
+  - "myapp-${previous_version}-amd64.deb"
+  - "myapp-${version}-amd64.deb"
+
+actions:
+  - name: InstallPrevious
+    action: Install
+    parameters:
+      windows:
+        $installer: "myapp-${previous_version}-x86_64.msi"
+      linux:
+        $installer: "myapp-${previous_version}-amd64.deb"
+
+  # `$upgrade: true` lets the installer replace the version that is already there.
+  - name: UpgradeToCurrent
+    action: Install
+    parameters:
+      windows:
+        $installer: "myapp-${version}-x86_64.msi"
+        $upgrade: true
+        $timeout: 300s
+      linux:
+        $installer: "myapp-${version}-amd64.deb"
+        $upgrade: true
+        $timeout: 300s
+
+  # Keeps what the application reports; it lands in the run bundle's uploads/ as installed_version.txt.
+  - name: CollectInstalledVersion
+    action: RunScript
+    parameters:
+      linux:
+        shell: sh
+        script: myapp --version
+        timeout: 60s
+        capture_output: true
+        stdout_contains: "${version}"
+        save_output: installed_version.txt
+      windows:
+        shell: cmd
+        script: myapp.exe --version
+        timeout: 60s
+        capture_output: true
+        stdout_contains: "${version}"
+        save_output: installed_version.txt
+
+  # The upgraded application must announce the new version on its heartbeat.
+  - name: ExpectUpgradedVersionReported
+    action: HttpRequest
+    parameters:
+      match_path: /api/heartbeat
+      script: 'body.version == "${version}"'
+      min_count: 1
+      timeout: 120s
+
+scene_preparation:
+  phase_timeout: 60s
+
+scenes:
+  - name: Install previous release
+    phases:
+      - InstallPrevious
+      - ServiceIsRunning
+
+  - name: Upgrade to the release under test
+    phase_timeout: 5m
+    phases:
+      - UpgradeToCurrent
+      - ServiceIsRunning
+      - CollectInstalledVersion
+      - ExpectUpgradedVersionReported

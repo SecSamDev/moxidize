@@ -139,6 +139,11 @@ pub struct SceneMachineEnvironment {
     pub exclude_hostname: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_vec_or_single")]
     pub tags: Vec<String>,
+    /// Variables only the machines this environment matches get (text values), laid over the
+    /// run's variables when their copy of a task runs: the first matching environment wins.
+    /// How one scene gives each machine its own installer.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub variables: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,6 +236,17 @@ pub enum TestPhase {
         action: TestActionType,
         #[serde(default)]
         critical: bool,
+        /// A failure is noted but does not fail the run (best-effort cleanup).
+        #[serde(default)]
+        ignore_failure: bool,
+        /// Time limit of this phase, instead of the scene's `phase_timeout`.
+        #[serde(
+            default,
+            deserialize_with = "crate::common::deserialize_opt_duration",
+            serialize_with = "crate::common::serialize_opt_duration",
+            skip_serializing_if = "Option::is_none"
+        )]
+        timeout: Option<Duration>,
     },
 }
 
@@ -239,6 +255,23 @@ impl TestPhase {
         match self {
             Self::Simple(a) => a,
             Self::Extended { action, .. } => action,
+        }
+    }
+
+    pub fn ignore_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Extended {
+                ignore_failure: true,
+                ..
+            }
+        )
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Simple(_) => None,
+            Self::Extended { timeout, .. } => *timeout,
         }
     }
 
@@ -298,6 +331,20 @@ pub struct SceneExecutionRequirements {
     /// When set, the server requests a VM from a VmSpawner before dispatching tasks
     #[serde(default)]
     pub vm_requirements: Option<VmRequirements>,
+    /// Keep this scene's tracked installs after the scene ends (until the run
+    /// ends or another run starts on the machine). Wins over the scenario value.
+    #[serde(default)]
+    pub retain_installs: Option<bool>,
+    /// A fresh broadcast scene on a VM pool runs each machine on its own: its VM is leased when
+    /// that machine can start and released when it is done, and the machine goes on to the next
+    /// scene without waiting for the others. Default: true. `false` keeps every machine in
+    /// lock-step (all VMs leased together, each phase waits for the slowest machine).
+    #[serde(default)]
+    pub per_machine: Option<bool>,
+    /// With `per_machine`: at most this many of the scene's machines run at once (the rest wait
+    /// for a VM to be released). Default: no limit beyond the server's `MOXIDIZE_PROXMOX_MAX_VMS`.
+    #[serde(default)]
+    pub max_parallel: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -354,6 +401,21 @@ pub struct TestScenario {
     /// Profiles applied before any the run names.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub default_profiles: Vec<String>,
+    /// Keep tracked installs across scene changes; they are uninstalled when the
+    /// run ends or a different run reaches the machine. A scene's
+    /// `execution.retain_installs` overrides this.
+    #[serde(default)]
+    pub retain_installs: bool,
+}
+
+impl TestScenario {
+    /// Whether the scene keeps its tracked installs once it ends.
+    pub fn scene_retains_installs(&self, scene: &TestScene) -> bool {
+        scene
+            .execution
+            .retain_installs
+            .unwrap_or(self.retain_installs)
+    }
 }
 
 /// Divergence status of a testing scenario relative to the file scenario it was created from.
@@ -410,6 +472,10 @@ pub struct LaboratoryAgentSlot {
     pub os: Option<Os>,
     #[serde(default)]
     pub arch: Option<Arch>,
+    /// Hostname patterns (`*`/`?` globs, case-insensitive): only these machines fit the slot.
+    /// Empty: any hostname. Picks the machines of one flavor when agents carry no tags.
+    #[serde(default, deserialize_with = "deserialize_vec_or_single")]
+    pub hostname: Vec<String>,
     #[serde(default)]
     pub required: bool,
 }
@@ -584,6 +650,22 @@ impl TestScenario {
 #[cfg(test)]
 mod tst {
     use super::*;
+
+    #[test]
+    fn a_phase_can_ignore_its_failure_and_set_its_own_timeout() {
+        let phases: Vec<TestPhase> = serde_yaml::from_str(
+            "- Install\n- { action: Cleanup, ignore_failure: true, timeout: 10m }\n- { action: Wait, critical: true }",
+        )
+        .unwrap();
+        assert!(!phases[0].ignore_failure() && phases[0].timeout().is_none());
+        assert!(phases[1].ignore_failure());
+        assert_eq!(phases[1].timeout(), Some(Duration::from_secs(600)));
+        assert!(phases[2].is_critical() && !phases[2].ignore_failure());
+        let back: Vec<TestPhase> =
+            serde_yaml::from_str(&serde_yaml::to_string(&phases).unwrap()).unwrap();
+        assert_eq!(back[1].timeout(), Some(Duration::from_secs(600)));
+        assert!(serde_yaml::from_str::<TestPhase>("{ action: Wait, timeout: soon }").is_err());
+    }
 
     #[test]
     pub fn should_round_trip_percentage_execution_strategy_through_yaml() {

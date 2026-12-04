@@ -335,3 +335,68 @@ pub fn export_run(session_token: &str, run_id: &str) -> Result<Vec<u8>, String> 
         .map(|b| b.to_vec())
         .map_err(|e| format!("export download failed: {e}"))
 }
+
+fn path_segment(id: &str) -> String {
+    id.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The live summary of a run; `None` when the server no longer (or not yet) has it.
+pub fn get_run_summary(
+    session_token: &str,
+    run_id: &str,
+) -> Result<Option<moxidize_core::api::run::RunSummary>, String> {
+    let route = format!(
+        "https://{}:{}/_user/runs/{}",
+        SERVER_ADDRESS,
+        SERVER_PORT,
+        path_segment(run_id)
+    );
+    let response = rest_client()?
+        .get(route)
+        .bearer_auth(session_token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(|e| format!("run request failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    response
+        .error_for_status()
+        .map_err(|e| format!("run request failed: {e}"))?
+        .json()
+        .map(Some)
+        .map_err(|e| format!("failed to parse run summary: {e}"))
+}
+
+/// The run's `junit.xml`; `None` while the run is not archived yet.
+pub fn get_run_junit(session_token: &str, run_id: &str) -> Result<Option<String>, String> {
+    let route = format!(
+        "https://{}:{}/_user/runs/{}/junit",
+        SERVER_ADDRESS,
+        SERVER_PORT,
+        path_segment(run_id)
+    );
+    let response = rest_client()?
+        .get(route)
+        .bearer_auth(session_token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .map_err(|e| format!("junit request failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    response
+        .error_for_status()
+        .map_err(|e| format!("junit request failed: {e}"))?
+        .text()
+        .map(Some)
+        .map_err(|e| format!("junit download failed: {e}"))
+}

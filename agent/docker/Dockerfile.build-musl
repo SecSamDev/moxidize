@@ -1,0 +1,16 @@
+# Builder for the static (musl) Linux agent and its .deb/.rpm packages.
+# The toolchain host stays gnu (what `cargo xtask` expects); musl is only the target.
+FROM rust:1-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential musl-tools pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# xtask selects `stable-<host triple>`, which rustup treats as a different toolchain from the
+# image's pinned one, so the musl targets must be installed on `stable` itself.
+RUN rustup toolchain install stable --profile minimal \
+        -t x86_64-unknown-linux-musl -t aarch64-unknown-linux-musl \
+    && rustup default stable \
+    && cargo install --locked cargo-deb cargo-generate-rpm
+
+WORKDIR /work

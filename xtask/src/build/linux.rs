@@ -40,6 +40,13 @@ pub fn build_agent(params: BuildParameters) {
     assert!(cargo_build.success());
 }
 
+/// Agent only (no server/user): what the musl packaging container needs.
+pub fn build_agent_installer(params: BuildParameters) {
+    build_agent(params.clone());
+    build_deb(&params, &super::agent_dir());
+    build_rpm(&params, &super::agent_dir());
+}
+
 pub fn build_server(params: BuildParameters) {
     let project_dir = super::server_dir();
     let cargo_build = super::cargo_command(
@@ -90,6 +97,9 @@ fn build_rpm(params: &BuildParameters, project_dir: &PathBuf) {
         "generate-rpm".to_string(),
         "--target".to_string(),
         cargo_target.to_string(),
+        // EL7's rpm (4.11) cannot read the zstd payload used by default.
+        "--payload-compress".to_string(),
+        "gzip".to_string(),
     ];
     if let Some(version) = &params.version {
         args.push("-s".to_string());

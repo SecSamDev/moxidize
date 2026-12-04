@@ -14,20 +14,31 @@ use crate::repository::memory::ActiveRun;
 const AGENT_ROLE_PATTERNS_ENV: &str = "AGENT_ROLE_PATTERNS";
 const ROLE_DEFAULT_CONFIGS_ENV: &str = "ROLE_DEFAULT_CONFIGS";
 
-pub(super) fn is_server_action(action: &TestActionType) -> bool {
+pub(crate) fn is_server_action(action: &TestActionType) -> bool {
+    matches!(
+        action,
+        TestActionType::HttpRequest
+            | TestActionType::HttpResponse
+            | TestActionType::HttpMock
+            | TestActionType::HttpMockClear
+    )
+}
+
+/// Server actions that watch traffic, as opposed to the ones that change how it is answered.
+pub(super) fn is_expectation(action: &TestActionType) -> bool {
     matches!(
         action,
         TestActionType::HttpRequest | TestActionType::HttpResponse
     )
 }
 
-pub(super) fn has_task_result(run: &ActiveRun, task_id: u32) -> bool {
+pub(crate) fn has_task_result(run: &ActiveRun, task_id: u32) -> bool {
     run.state
         .values()
         .any(|state| state.results.contains_key(&task_id))
 }
 
-pub(super) fn matches_task_requirements(
+pub(crate) fn matches_task_requirements(
     agent: &ConnectAgent,
     task: &AgentTask,
     lab_agent_slots: &[LaboratoryAgentSlot],
@@ -75,6 +86,14 @@ pub(super) fn matches_agent_slot(agent: &ConnectAgent, slot: &LaboratoryAgentSlo
         return false;
     }
     if slot.arch.as_ref().is_some_and(|arch| arch != &agent.arch) {
+        return false;
+    }
+    if !slot.hostname.is_empty()
+        && !slot
+            .hostname
+            .iter()
+            .any(|pattern| hostname_matches_pattern(&agent.hostname, pattern))
+    {
         return false;
     }
     slot.tags.iter().all(|tag| {
@@ -268,30 +287,76 @@ fn collect_matching_agents<'a>(
 fn push_agent_bound_tasks(
     task: &AgentTask,
     matching_agents: Vec<&ConnectAgent>,
+    lanes: bool,
     expanded: &mut Vec<AgentTask>,
 ) {
+    // On a VM pool, each machine's copy of a fresh broadcast (or percentage) scene is a lane
+    // of its own, unless the scene asks for lock-step (`per_machine: false`).
+    let lane = lanes
+        && task.per_machine
+        && task.requires_fresh_machine
+        && matches!(
+            task.execution_strategy,
+            SceneExecutionStrategy::Broadcast | SceneExecutionStrategy::Percentage(_)
+        );
     for agent in matching_agents {
         let mut clone = task.clone();
         clone.required_agent_id = Some(agent.id.clone());
         clone.binding_key = format!("scene:{}:agent:{}", task.scene_id, agent.id);
+        clone.machine_variables = machine_variables_for(agent, &task.target_environments);
+        clone.lane = lane;
         expanded.push(clone);
     }
 }
 
+/// The variables of the first environment `agent` matches (none when there is no match or
+/// the environment has none): what this machine's copy of a task adds to the run's variables.
+pub(super) fn machine_variables_for(
+    agent: &ConnectAgent,
+    environments: &[SceneMachineEnvironment],
+) -> std::collections::BTreeMap<String, String> {
+    environments
+        .iter()
+        .find(|environment| matches_machine_environment(agent, environment))
+        .map(|environment| environment.variables.clone())
+        .unwrap_or_default()
+}
+
+/// Expands `Broadcast`/`Iterate`/`Percentage` tasks into one copy per matching agent.
+/// With a VM pool (its config and the pool VMs' registered agents, running or not),
+/// the copies of a fresh scene go to the pool VMs, one lease each, and the copies of
+/// any other scene to the agents whose hostname is not a pool VM's.
 pub(super) fn expand_agent_targeted_tasks(
     calculated: &mut crate::domains::scenario::CalculatedScenario,
     agents: &BTreeMap<String, ConnectAgent>,
+    pool: Option<(
+        &BTreeMap<String, ConnectAgent>,
+        &crate::services::vm_pool::PoolConfig,
+    )>,
     rng: &mut impl rand::Rng,
 ) {
-    let lab_agent_slots: Vec<LaboratoryAgentSlot> = calculated
-        .lab
-        .as_ref()
-        .map(|l| l.agents.clone())
-        .unwrap_or_default();
+    let regular: BTreeMap<String, ConnectAgent>;
+    let (fresh_agents, other_agents) = match pool {
+        Some((pool_agents, cfg)) => {
+            regular = agents
+                .iter()
+                .filter(|(_, a)| !cfg.is_pool_hostname(&a.hostname))
+                .map(|(id, a)| (id.clone(), a.clone()))
+                .collect();
+            (pool_agents, &regular)
+        }
+        None => (agents, agents),
+    };
+    let lab_agent_slots: Vec<LaboratoryAgentSlot> = calculated.lab_slots();
     let original_tasks = std::mem::take(&mut calculated.tasks);
     let mut expanded = Vec::with_capacity(original_tasks.len());
 
     for task in original_tasks {
+        let agents = if task.requires_fresh_machine {
+            fresh_agents
+        } else {
+            other_agents
+        };
         match task.execution_strategy {
             SceneExecutionStrategy::Broadcast | SceneExecutionStrategy::Iterate
                 if !task.target_environments.is_empty() && task.required_role.is_executor() =>
@@ -303,7 +368,7 @@ pub(super) fn expand_agent_targeted_tasks(
                 }
                 matching_agents.sort_by(|left, right| left.id.cmp(&right.id));
 
-                push_agent_bound_tasks(&task, matching_agents, &mut expanded);
+                push_agent_bound_tasks(&task, matching_agents, pool.is_some(), &mut expanded);
             }
             SceneExecutionStrategy::Percentage(pct)
                 if !task.target_environments.is_empty() && task.required_role.is_executor() =>
@@ -323,7 +388,7 @@ pub(super) fn expand_agent_targeted_tasks(
                 matching_agents.truncate(select_count);
                 matching_agents.sort_by(|left, right| left.id.cmp(&right.id));
 
-                push_agent_bound_tasks(&task, matching_agents, &mut expanded);
+                push_agent_bound_tasks(&task, matching_agents, pool.is_some(), &mut expanded);
             }
             _ => expanded.push(task),
         }
@@ -337,12 +402,27 @@ pub(super) fn expand_agent_targeted_tasks(
 
 pub(super) fn build_calculated_scenario(
     scenario: &TestScenario,
-    agents: &BTreeMap<String, ConnectAgent>,
+    db: &crate::repository::memory::Database,
     lab_id: Option<&str>,
+    pool: Option<&crate::services::vm_pool::PoolConfig>,
 ) -> crate::domains::scenario::CalculatedScenario {
     let lab = lab_id.and_then(|id| scenario.get_laboratory(id));
     let mut calculated = crate::domains::scenario::CalculatedScenario::from_scenario(scenario, lab);
-    expand_agent_targeted_tasks(&mut calculated, agents, &mut rand::thread_rng());
+    if pool.is_none() {
+        // Preparation and cleanup follow a fresh scene onto its machine only with a VM
+        // pool. On the VmSpawner path the spawned VM takes them through the `scene:N`
+        // binding as non-fresh tasks, and a fresh one would never be given to it.
+        for task in calculated.tasks.iter_mut().filter(|t| t.preparation) {
+            task.requires_fresh_machine = false;
+        }
+    }
+    let pool_agents = pool.map(|cfg| crate::services::vm_pool::pool_agents(db, cfg));
+    expand_agent_targeted_tasks(
+        &mut calculated,
+        &db.agents,
+        pool_agents.as_ref().zip(pool),
+        &mut rand::thread_rng(),
+    );
     calculated
 }
 
@@ -367,6 +447,30 @@ mod tst {
     }
 
     // ── hostname_matches_pattern ──────────────────────────────────────────────
+
+    #[test]
+    fn a_lab_slot_can_pick_machines_by_hostname() {
+        let slot = LaboratoryAgentSlot {
+            role: AgentRole::RunExecutor,
+            hostname: vec!["TestCentos7".into(), "testoracle*7".into()],
+            ..Default::default()
+        };
+        assert!(matches_agent_slot(&make_agent("1", "testcentos7"), &slot));
+        assert!(matches_agent_slot(
+            &make_agent("2", "TestOracleLinux7"),
+            &slot
+        ));
+        assert!(!matches_agent_slot(&make_agent("3", "TestCentos8"), &slot));
+        assert!(!matches_agent_slot(
+            &make_agent("4", "TestOracleLinux8"),
+            &slot
+        ));
+        let any = LaboratoryAgentSlot {
+            role: AgentRole::RunExecutor,
+            ..Default::default()
+        };
+        assert!(matches_agent_slot(&make_agent("5", "whatever"), &any));
+    }
 
     #[test]
     fn exact_match() {
@@ -477,7 +581,7 @@ mod tst {
         };
         let mut rng = StdRng::seed_from_u64(42);
 
-        expand_agent_targeted_tasks(&mut calculated, &agents, &mut rng);
+        expand_agent_targeted_tasks(&mut calculated, &agents, None, &mut rng);
 
         assert_eq!(calculated.tasks.len(), 3);
         let ids: std::collections::BTreeSet<_> = calculated
@@ -507,7 +611,7 @@ mod tst {
         };
         let mut rng = StdRng::seed_from_u64(1);
 
-        expand_agent_targeted_tasks(&mut calculated, &agents, &mut rng);
+        expand_agent_targeted_tasks(&mut calculated, &agents, None, &mut rng);
 
         assert_eq!(calculated.tasks.len(), 1);
     }

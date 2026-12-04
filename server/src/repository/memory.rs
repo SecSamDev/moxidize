@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex, RwLock},
@@ -57,6 +58,9 @@ pub struct ActiveRun {
     pub reserved_tasks: BTreeMap<u32, String>,
     #[serde(default)]
     pub pending_spawns: BTreeMap<u32, PendingSpawnRequest>,
+    /// VMs provisioned for this run, released when the run ends.
+    #[serde(default)]
+    pub spawned_vms: Vec<SpawnedVm>,
     /// Set when this run was triggered by a version event.
     #[serde(default)]
     pub active_trigger_run: Option<QueuedTriggeredRun>,
@@ -88,6 +92,9 @@ pub struct ActiveRun {
     /// Variable values the run got from its profiles and `--var`; credential-like names masked.
     #[serde(default)]
     pub profile_values: BTreeMap<String, String>,
+    /// The run started with `requires_fresh_machine` cleared on every scene.
+    #[serde(default)]
+    pub ignore_fresh: bool,
     /// User who started the run; `None` when a version trigger did.
     #[serde(default)]
     pub started_by: Option<String>,
@@ -111,9 +118,37 @@ pub struct ActiveRun {
     /// The run's evidence bundle has been written.
     #[serde(default)]
     pub archived: bool,
+    /// The bundle is being written right now (not persisted: a restart starts over).
+    #[serde(skip)]
+    pub archiving: bool,
+    /// Checks already made for each open expectation, by task id (not persisted).
+    #[serde(skip)]
+    pub check_caches: BTreeMap<u32, crate::services::expectations::CheckCache>,
+    /// Mock rules activated by `HttpMock` phases, with their counters.
+    #[serde(default)]
+    pub mocks: crate::services::mock::RunMocks,
+    /// Session digest (see `services::attribution`) to the agent it was first seen from.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, String>,
+    /// Values tasks saved during the run (`HttpCall` `capture`), by name.
+    #[serde(default)]
+    pub variables: BTreeMap<String, crate::services::run_variables::CapturedVar>,
+    /// The same values by the agent that saved them. A task dispatched to an agent sees that
+    /// agent's own values over the run-wide ones, so a scene broadcast to several machines
+    /// does not mix up their ids.
+    #[serde(default)]
+    pub agent_variables: BTreeMap<
+        String,
+        BTreeMap<String, crate::services::run_variables::CapturedVar>,
+    >,
 }
 
 impl ActiveRun {
+    /// The agent slots of the run's laboratory (see `CalculatedScenario::lab_slots`).
+    pub fn lab_slots(&self) -> Vec<moxidize_core::scenario::LaboratoryAgentSlot> {
+        self.scenario.lab_slots()
+    }
+
     /// Transition the run to a new state, enforcing valid state machine edges.
     ///
     /// Valid: `Running → Completed | Failed | Aborted`.
@@ -199,6 +234,16 @@ pub struct Database {
     /// VMs queued for snapshot restore: maps spawner_id → list of restore requests
     #[serde(default)]
     pub pending_restores: BTreeMap<String, VecDeque<moxidize_core::api::agent::VmRestoreRequest>>,
+    /// Agents that took part in a run that has since ended and still have to be told
+    /// (`CleanTask`) so they can drop what the run kept on the machine.
+    #[serde(default)]
+    pub pending_run_cleanup: BTreeSet<String>,
+    /// VMs of the snapshot VM pool leased to a run's binding, keyed by VM id.
+    #[serde(default)]
+    pub vm_leases: BTreeMap<u32, crate::services::vm_pool::VmLease>,
+    /// Background saver notified by `save()`; never persisted.
+    #[serde(skip)]
+    saver: Option<super::saver::SaveSignal>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -242,6 +287,14 @@ pub struct AgentSceneState {
     pub results: BTreeMap<u32, AgentTaskResult>,
 }
 
+/// A VM a spawner reported provisioning for a run (the `vm_id` of its `SpawnVm` result).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SpawnedVm {
+    pub spawner_id: String,
+    pub vm_id: String,
+    pub template_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct PendingSpawnRequest {
     pub task_id: u32,
@@ -262,94 +315,148 @@ const VERSIONS_DOC: &str = "versions_triggers.json";
 /// the split-file writes.
 const SNAPSHOT_DOC: &str = "snapshot.json";
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct AgentsDocument {
+/// The split files borrow the database when written, so a save serializes without
+/// cloning it, and own their data when read back.
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct AgentsDocument<'a> {
     #[serde(default)]
-    agents: BTreeMap<String, ConnectAgent>,
+    agents: Cow<'a, BTreeMap<String, ConnectAgent>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct RegisteredAgentsDocument {
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct RegisteredAgentsDocument<'a> {
     #[serde(default)]
-    registered_agents: BTreeMap<String, ConnectAgent>,
+    registered_agents: Cow<'a, BTreeMap<String, ConnectAgent>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct ScenariosDocument {
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct ScenariosDocument<'a> {
     #[serde(default)]
-    scenarios: BTreeMap<String, TestScenario>,
+    scenarios: Cow<'a, BTreeMap<String, TestScenario>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct RunsDocument {
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct RunsDocument<'a> {
     #[serde(default)]
-    runs: BTreeMap<String, ActiveRun>,
+    runs: Cow<'a, BTreeMap<String, ActiveRun>>,
     #[serde(default)]
-    agent_runs: BTreeMap<String, BTreeSet<String>>,
+    agent_runs: Cow<'a, BTreeMap<String, BTreeSet<String>>>,
     #[serde(default)]
-    pending_trigger_runs: Vec<QueuedTriggeredRun>,
+    pending_trigger_runs: Cow<'a, [QueuedTriggeredRun]>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct VersionsDocument {
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct VersionsDocument<'a> {
     #[serde(default)]
-    software_versions: BTreeMap<String, BTreeMap<String, SoftwareVersion>>,
+    software_versions: Cow<'a, BTreeMap<String, BTreeMap<String, SoftwareVersion>>>,
     #[serde(default)]
-    last_version_report: BTreeMap<String, u64>,
+    last_version_report: Cow<'a, BTreeMap<String, u64>>,
     #[serde(default)]
-    triggered_scenarios: Vec<TriggeredScenarioExecution>,
+    triggered_scenarios: Cow<'a, [TriggeredScenarioExecution]>,
 }
 
-fn read_json_document<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let content = match std::fs::read_to_string(path) {
-        Ok(v) => v,
-        Err(_) => return T::default(),
-    };
+/// `None` when the file is missing or cannot be parsed. A file that cannot be parsed
+/// is copied aside first, under a name of its own so an earlier copy is never replaced.
+fn try_read_json_document<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let content = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&content) {
-        Ok(v) => v,
+        Ok(v) => Some(v),
         Err(e) => {
+            let mut backup_name = path.file_name().unwrap_or_default().to_os_string();
+            backup_name.push(format!(".corrupt-{}", crate::utils::now_milliseconds()));
+            let backup = path.with_file_name(backup_name);
             log::error!(
-                "Failed to parse '{}': {}. Backing up corrupt file and starting fresh.",
+                "Failed to parse '{}': {}. Keeping a copy at '{}'.",
                 path.display(),
-                e
+                e,
+                backup.display()
             );
-            let backup = path.with_extension("corrupt");
-            let _ = std::fs::copy(path, &backup);
-            T::default()
+            if let Err(copy_error) = std::fs::copy(path, &backup) {
+                log::error!("Could not copy '{}': {}", path.display(), copy_error);
+            }
+            None
         }
     }
 }
 
-fn write_json_document<T: Serialize>(path: &Path, value: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn read_json_document<T: DeserializeOwned + Default>(path: &Path) -> T {
+    try_read_json_document(path).unwrap_or_default()
+}
+
+/// Pretty-printed bytes of `value`. A failure is logged: a save has no caller to
+/// report it to.
+fn serialize_document<T: Serialize>(name: &str, value: &T) -> Option<Vec<u8>> {
+    match serde_json::to_vec_pretty(value) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            log::error!("Could not serialize '{}': {}", name, e);
+            None
+        }
     }
-    let serialized = match serde_json::to_vec_pretty(value) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let tmp_path = path.with_extension("tmp");
-    // The database holds run parameters and agent data: owner-only.
-    if crate::paths::write_private(&tmp_path, &serialized).is_err() {
-        return;
-    }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    if std::fs::rename(&tmp_path, path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// The database serialized under its lock, written afterwards without it.
+pub struct SaveSet {
+    /// Human-readable split files, also the fallback when the snapshot is damaged.
+    documents: Vec<(&'static str, Vec<u8>)>,
+    snapshot: Option<Vec<u8>>,
+}
+
+impl SaveSet {
+    /// Writes into `split_dir` with the owner-only writers in `paths` (the database
+    /// holds run parameters and agent data). Failures are logged.
+    pub fn write(&self, split_dir: &Path) {
+        if let Err(e) = std::fs::create_dir_all(split_dir) {
+            log::error!("Could not create '{}': {}", split_dir.display(), e);
+        }
+        // Each split file is replaced whole, without a sync: the snapshot below is the
+        // one that must survive a power cut.
+        for (name, bytes) in &self.documents {
+            let path = split_dir.join(name);
+            if let Err(e) = crate::paths::write_private_replace(&path, bytes) {
+                log::error!("Could not write '{}': {}", path.display(), e);
+            }
+        }
+        // Written LAST. On next startup this file takes priority, guaranteeing a
+        // consistent view even if the process crashed mid-way through the writes above.
+        if let Some(bytes) = &self.snapshot {
+            let path = split_dir.join(SNAPSHOT_DOC);
+            if let Err(e) = crate::paths::write_private_atomic(&path, bytes) {
+                log::error!("Could not write '{}': {}", path.display(), e);
+            }
+        }
     }
 }
 
 impl Database {
-    pub fn load() -> Database {
-        let split_dir = crate::paths::get().database_dir.as_path();
+    /// Queues a `CleanTask` for every agent that took part in `run_id`: the agents
+    /// holding results plus the ones the scenes are bound to (never `"server"`).
+    /// Call it wherever a run ends, before the run is dropped.
+    pub fn queue_run_cleanup(&mut self, run_id: &str) {
+        let Some(run) = self.runs.get(run_id) else {
+            return;
+        };
+        let agents: Vec<String> = run
+            .state
+            .keys()
+            .chain(run.scene_agents.values())
+            .filter(|agent| agent.as_str() != "server")
+            .cloned()
+            .collect();
+        self.pending_run_cleanup.extend(agents);
+    }
 
-        // Prefer the atomic snapshot when it exists — it was written last after all
-        // split files, so it always reflects a fully-consistent save.
-        let snapshot_path = split_dir.join(SNAPSHOT_DOC);
-        if snapshot_path.exists() {
-            let db: Database = read_json_document(&snapshot_path);
+    pub fn load() -> Database {
+        let paths = crate::paths::get();
+        Self::load_from(&paths.database_dir, &paths.legacy_database_file)
+    }
+
+    /// Loads from `split_dir`, or from `legacy_file` when it holds no database yet.
+    fn load_from(split_dir: &Path, legacy_file: &Path) -> Database {
+        // Prefer the atomic snapshot when it parses — it was written last after all
+        // split files, so it always reflects a fully-consistent save. A snapshot that
+        // does not parse is set aside and the split files below are used instead.
+        if let Some(db) = try_read_json_document::<Database>(&split_dir.join(SNAPSHOT_DOC)) {
             log::info!(
                 "Loaded database from snapshot with scenarios={} and active_runs={}",
                 db.scenarios.len(),
@@ -365,28 +472,29 @@ impl Database {
             || split_dir.join(VERSIONS_DOC).exists();
 
         let mut database = if has_split_docs {
-            let agents_doc: AgentsDocument = read_json_document(&split_dir.join(AGENTS_DOC));
-            let registered_agents_doc: RegisteredAgentsDocument =
+            let agents_doc: AgentsDocument<'static> =
+                read_json_document(&split_dir.join(AGENTS_DOC));
+            let registered_agents_doc: RegisteredAgentsDocument<'static> =
                 read_json_document(&split_dir.join(REGISTERED_AGENTS_DOC));
-            let scenarios_doc: ScenariosDocument =
+            let scenarios_doc: ScenariosDocument<'static> =
                 read_json_document(&split_dir.join(SCENARIOS_DOC));
-            let runs_doc: RunsDocument = read_json_document(&split_dir.join(RUNS_DOC));
-            let versions_doc: VersionsDocument = read_json_document(&split_dir.join(VERSIONS_DOC));
+            let runs_doc: RunsDocument<'static> = read_json_document(&split_dir.join(RUNS_DOC));
+            let versions_doc: VersionsDocument<'static> =
+                read_json_document(&split_dir.join(VERSIONS_DOC));
             Database {
-                agents: agents_doc.agents,
-                registered_agents: registered_agents_doc.registered_agents,
-                agent_runs: runs_doc.agent_runs,
-                runs: runs_doc.runs,
-                scenarios: scenarios_doc.scenarios,
-                software_versions: versions_doc.software_versions,
-                last_version_report: versions_doc.last_version_report,
-                triggered_scenarios: versions_doc.triggered_scenarios,
-                pending_trigger_runs: runs_doc.pending_trigger_runs,
+                agents: agents_doc.agents.into_owned(),
+                registered_agents: registered_agents_doc.registered_agents.into_owned(),
+                agent_runs: runs_doc.agent_runs.into_owned(),
+                runs: runs_doc.runs.into_owned(),
+                scenarios: scenarios_doc.scenarios.into_owned(),
+                software_versions: versions_doc.software_versions.into_owned(),
+                last_version_report: versions_doc.last_version_report.into_owned(),
+                triggered_scenarios: versions_doc.triggered_scenarios.into_owned(),
+                pending_trigger_runs: runs_doc.pending_trigger_runs.into_owned(),
                 ..Default::default()
             }
         } else {
-            let content = std::fs::read_to_string(&crate::paths::get().legacy_database_file)
-                .unwrap_or_default();
+            let content = std::fs::read_to_string(legacy_file).unwrap_or_default();
             serde_json::from_str(&content).unwrap_or_default()
         };
         if database.registered_agents.is_empty() {
@@ -400,44 +508,85 @@ impl Database {
         database
     }
 
+    /// Hooks up the background saver: from then on `save()` only asks it to write.
+    pub fn attach_saver(&mut self, signal: super::saver::SaveSignal) {
+        self.saver = Some(signal);
+    }
+
+    /// Asks for the database to be persisted. With a saver attached this is a cheap
+    /// request, coalesced with the others made in the same window; without one (tools
+    /// and tests) it writes before returning.
     pub fn save(&self) {
-        let split_dir = crate::paths::get().database_dir.as_path();
-        let _ = std::fs::create_dir_all(split_dir);
+        match &self.saver {
+            Some(saver) => saver.request(),
+            None => self.save_to(&crate::paths::get().database_dir),
+        }
+    }
 
-        let agents_doc = AgentsDocument {
-            agents: self.agents.clone(),
-        };
-        let registered_agents_doc = RegisteredAgentsDocument {
-            registered_agents: self.registered_agents.clone(),
-        };
-        let scenarios_doc = ScenariosDocument {
-            scenarios: self.scenarios.clone(),
-        };
-        let runs_doc = RunsDocument {
-            runs: self.runs.clone(),
-            agent_runs: self.agent_runs.clone(),
-            pending_trigger_runs: self.pending_trigger_runs.clone(),
-        };
-        let versions_doc = VersionsDocument {
-            software_versions: self.software_versions.clone(),
-            last_version_report: self.last_version_report.clone(),
-            triggered_scenarios: self.triggered_scenarios.clone(),
-        };
+    fn save_to(&self, split_dir: &Path) {
+        self.capture().write(split_dir);
+    }
 
-        // Write human-readable split files for debugging convenience.
-        write_json_document(&split_dir.join(AGENTS_DOC), &agents_doc);
-        write_json_document(
-            &split_dir.join(REGISTERED_AGENTS_DOC),
-            &registered_agents_doc,
-        );
-        write_json_document(&split_dir.join(SCENARIOS_DOC), &scenarios_doc);
-        write_json_document(&split_dir.join(RUNS_DOC), &runs_doc);
-        write_json_document(&split_dir.join(VERSIONS_DOC), &versions_doc);
-
-        // Write atomic single-file snapshot LAST. On next startup this file takes
-        // priority, guaranteeing a consistent view even if the process crashed
-        // mid-way through the split writes above.
-        write_json_document(&split_dir.join(SNAPSHOT_DOC), self);
+    /// Serializes every document from borrows of `self`: no clone of the database.
+    pub fn capture(&self) -> SaveSet {
+        let documents = [
+            (
+                AGENTS_DOC,
+                serialize_document(
+                    AGENTS_DOC,
+                    &AgentsDocument {
+                        agents: Cow::Borrowed(&self.agents),
+                    },
+                ),
+            ),
+            (
+                REGISTERED_AGENTS_DOC,
+                serialize_document(
+                    REGISTERED_AGENTS_DOC,
+                    &RegisteredAgentsDocument {
+                        registered_agents: Cow::Borrowed(&self.registered_agents),
+                    },
+                ),
+            ),
+            (
+                SCENARIOS_DOC,
+                serialize_document(
+                    SCENARIOS_DOC,
+                    &ScenariosDocument {
+                        scenarios: Cow::Borrowed(&self.scenarios),
+                    },
+                ),
+            ),
+            (
+                RUNS_DOC,
+                serialize_document(
+                    RUNS_DOC,
+                    &RunsDocument {
+                        runs: Cow::Borrowed(&self.runs),
+                        agent_runs: Cow::Borrowed(&self.agent_runs),
+                        pending_trigger_runs: Cow::Borrowed(self.pending_trigger_runs.as_slice()),
+                    },
+                ),
+            ),
+            (
+                VERSIONS_DOC,
+                serialize_document(
+                    VERSIONS_DOC,
+                    &VersionsDocument {
+                        software_versions: Cow::Borrowed(&self.software_versions),
+                        last_version_report: Cow::Borrowed(&self.last_version_report),
+                        triggered_scenarios: Cow::Borrowed(self.triggered_scenarios.as_slice()),
+                    },
+                ),
+            ),
+        ];
+        SaveSet {
+            documents: documents
+                .into_iter()
+                .filter_map(|(name, bytes)| Some((name, bytes?)))
+                .collect(),
+            snapshot: serialize_document(SNAPSHOT_DOC, self),
+        }
     }
 
     /// Writes a copy of the database to `<data dir>/backups/<name>.json` and returns its
@@ -448,7 +597,7 @@ impl Database {
         let safe = crate::services::evidence::safe_component(&name.replace('.', ""));
         let path = dir.join(format!("{safe}.json"));
         let database = serde_json::to_vec_pretty(&self)?;
-        crate::paths::write_private(&path, &database)?;
+        crate::paths::write_private_atomic(&path, &database)?;
         Ok(path)
     }
 
@@ -516,6 +665,7 @@ mod tests {
 
     fn make_result(task_id: u32, agent: &str) -> AgentTaskResult {
         AgentTaskResult {
+            outputs: Default::default(),
             id: task_id,
             run_id: RUN.into(),
             scene_id: 0,
@@ -591,6 +741,42 @@ mod tests {
         let mut run = make_run();
         assert!(run.transition_state(RunState::Running).is_err());
         assert_eq!(run.run_state, RunState::Running);
+    }
+
+    // ── persistence tests ─────────────────────────────────────────────────────
+
+    fn temp_database_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mox-db-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn should_fall_back_to_split_files_when_snapshot_is_corrupt() {
+        let dir = temp_database_dir("corrupt-snapshot");
+        let legacy = dir.join("legacy.json");
+        let mut db = Database::default();
+        db.scenarios.insert(
+            "kept".into(),
+            moxidize_core::scenario::TestScenario::default(),
+        );
+        db.save_to(&dir);
+        std::fs::write(dir.join(SNAPSHOT_DOC), b"{ not json").unwrap();
+
+        let loaded = Database::load_from(&dir, &legacy);
+        assert!(loaded.scenarios.contains_key("kept"));
+
+        // The next save must not replace the good data with an empty database.
+        loaded.save_to(&dir);
+        assert!(Database::load_from(&dir, &legacy)
+            .scenarios
+            .contains_key("kept"));
+        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("snapshot.json.corrupt")));
     }
 
     // ── set_task guard tests ──────────────────────────────────────────────────

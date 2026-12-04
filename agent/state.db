@@ -1,1 +1,0 @@
-{"current_task":null,"phase_execution":null,"parameters":{"windows":{},"linux":{}},"commands":[],"g_variables":{"windows":{},"linux":{}},"variables":{},"role_config":{"role":"RunExecutor","vm_spawn_templates":[],"build_commands":[]},"registration":{"role":null,"tags":[]},"current_run_id":"","managed_env_vars":[]}

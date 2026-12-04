@@ -1,13 +1,15 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
 };
 
 use windows::Win32::{
     Foundation::{CloseHandle, FILETIME},
     System::{
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-        SystemInformation::GetSystemTimeAsFileTime,
         Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION},
     },
 };
@@ -18,7 +20,7 @@ use moxidize_core::{
     parameters::TestParameters,
 };
 
-use super::{run_metrics_loop, MetricsReader, SampleResult};
+use super::{run_metrics_loop, CpuBaseline, MetricsReader, SampleResult};
 use crate::{
     actions::service::get_service_process_id, common::MetricCalculator, state::AgentState,
 };
@@ -60,9 +62,8 @@ pub fn start_metric_for_service(
         parameters.sampling_frequency,
         WindowsServiceReader {
             service_name,
-            last_wall: unsafe { GetSystemTimeAsFileTime() },
-            last_kernel: FILETIME::default(),
-            last_user: FILETIME::default(),
+            cpu: CpuBaseline::default(),
+            prev_instant: Instant::now(),
         },
     );
     Ok(())
@@ -74,6 +75,13 @@ pub fn start_metric_for_process(
 ) -> MoxidizeResult<()> {
     let params: StartMetricsForProcess = parameters.try_into()?;
     let pid = params.pid;
+    if pid == 0 {
+        // PID 0 is the idle pseudo-process: it cannot be opened, so it would only ever
+        // produce empty samples.
+        return Err(moxidize_core::err::MoxidizeError::InvalidInput(
+            "StartMetricsForProcess: pid 0 cannot be monitored".into(),
+        ));
+    }
     let stopper = Arc::new(AtomicBool::new(true));
     let calc = Arc::new(Mutex::new(MetricCalculator::new()));
 
@@ -105,9 +113,8 @@ pub fn start_metric_for_process(
         params.sampling_frequency,
         WindowsProcessReader {
             pid,
-            last_wall: unsafe { GetSystemTimeAsFileTime() },
-            last_kernel: FILETIME::default(),
-            last_user: FILETIME::default(),
+            cpu: CpuBaseline::default(),
+            prev_instant: Instant::now(),
         },
     );
     Ok(())
@@ -115,9 +122,8 @@ pub fn start_metric_for_process(
 
 struct WindowsServiceReader {
     service_name: String,
-    last_wall: FILETIME,
-    last_kernel: FILETIME,
-    last_user: FILETIME,
+    cpu: CpuBaseline,
+    prev_instant: Instant,
 }
 
 impl MetricsReader for WindowsServiceReader {
@@ -126,30 +132,44 @@ impl MetricsReader for WindowsServiceReader {
             Some(p) => p,
             None => return SampleResult::Stop,
         };
-        let (ram, cpu, lw, lk, lu) =
-            get_cpu_and_memory_usage(pid, self.last_wall, self.last_kernel, self.last_user);
-        self.last_wall = lw;
-        self.last_kernel = lk;
-        self.last_user = lu;
-        SampleResult::Ok(ram, cpu)
+        match sample(pid, &mut self.cpu, &mut self.prev_instant) {
+            // The service may be between two processes (a restart): wait for the next one.
+            SampleResult::Stop => SampleResult::Skip,
+            other => other,
+        }
     }
 }
 
 struct WindowsProcessReader {
     pid: u32,
-    last_wall: FILETIME,
-    last_kernel: FILETIME,
-    last_user: FILETIME,
+    cpu: CpuBaseline,
+    prev_instant: Instant,
 }
 
 impl MetricsReader for WindowsProcessReader {
     fn read(&mut self) -> SampleResult {
-        let (ram, cpu, lw, lk, lu) =
-            get_cpu_and_memory_usage(self.pid, self.last_wall, self.last_kernel, self.last_user);
-        self.last_wall = lw;
-        self.last_kernel = lk;
-        self.last_user = lu;
-        SampleResult::Ok(ram, cpu)
+        sample(self.pid, &mut self.cpu, &mut self.prev_instant)
+    }
+}
+
+/// CPU time is counted in 100-ns units.
+const CPU_UNITS_PER_SECOND: f32 = 10_000_000.0;
+
+fn sample(pid: u32, cpu: &mut CpuBaseline, prev_instant: &mut Instant) -> SampleResult {
+    let now = Instant::now();
+    let elapsed = now.duration_since(*prev_instant).as_secs_f32();
+    *prev_instant = now;
+    match read_process(pid) {
+        // The process is gone: nothing more to measure, and no zero sample to skew the
+        // averages (the Linux reader stops the same way).
+        Reading::Gone => SampleResult::Stop,
+        Reading::Unreadable => SampleResult::Skip,
+        Reading::Usage { ram, cpu_time } => {
+            match cpu.fraction(pid, cpu_time, elapsed, CPU_UNITS_PER_SECOND) {
+                Some(fraction) => SampleResult::Ok(ram, fraction),
+                None => SampleResult::Skip,
+            }
+        }
     }
 }
 
@@ -157,44 +177,37 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
 
-/// Returns (ram_bytes, cpu_fraction_per_core, wall_time, kernel_time, user_time).
-/// cpu_fraction is delta process time / delta wall time in [0.0, 1.0+] per core.
-/// Times are passed back so the caller can use them as the baseline for the next sample.
-fn get_cpu_and_memory_usage(
-    pid: u32,
-    last_wall: FILETIME,
-    last_kernel: FILETIME,
-    last_user: FILETIME,
-) -> (u64, f32, FILETIME, FILETIME, FILETIME) {
+enum Reading {
+    /// The process cannot be opened any more.
+    Gone,
+    /// The process is there but its counters could not be read this time.
+    Unreadable,
+    /// Working set in bytes and kernel + user time in 100-ns units.
+    Usage { ram: u64, cpu_time: u64 },
+}
+
+fn read_process(pid: u32) -> Reading {
     let process = match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) } {
         Ok(h) => h,
-        Err(_) => return (0, 0.0, last_wall, last_kernel, last_user),
+        Err(_) => return Reading::Gone,
     };
 
-    // RAM: working set size of the process.
     let mut process_memory = PROCESS_MEMORY_COUNTERS_EX::default();
     let pmp = std::ptr::addr_of_mut!(process_memory);
-    let ram_used = if unsafe {
+    let memory_read = unsafe {
         GetProcessMemoryInfo(
             process,
             pmp as _,
             std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         )
     }
-    .is_ok()
-    {
-        process_memory.WorkingSetSize as u64
-    } else {
-        0
-    };
+    .is_ok();
 
-    // CPU: (delta kernel + delta user) / delta wall time, all in 100-ns units.
-    let wall_time = unsafe { GetSystemTimeAsFileTime() };
     let mut creation_time = FILETIME::default();
     let mut exit_time = FILETIME::default();
     let mut kernel_time = FILETIME::default();
     let mut user_time = FILETIME::default();
-    let cpu = if unsafe {
+    let times_read = unsafe {
         GetProcessTimes(
             process,
             &mut creation_time,
@@ -203,24 +216,17 @@ fn get_cpu_and_memory_usage(
             &mut user_time,
         )
     }
-    .is_ok()
-    {
-        let delta_wall = filetime_to_u64(wall_time).saturating_sub(filetime_to_u64(last_wall));
-        let delta_process = filetime_to_u64(kernel_time)
-            .saturating_sub(filetime_to_u64(last_kernel))
-            + filetime_to_u64(user_time).saturating_sub(filetime_to_u64(last_user));
-        if delta_wall > 0 {
-            delta_process as f32 / delta_wall as f32
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
+    .is_ok();
 
     unsafe {
         let _ = CloseHandle(process);
     }
 
-    (ram_used, cpu, wall_time, kernel_time, user_time)
+    if !memory_read || !times_read {
+        return Reading::Unreadable;
+    }
+    Reading::Usage {
+        ram: process_memory.WorkingSetSize as u64,
+        cpu_time: filetime_to_u64(kernel_time) + filetime_to_u64(user_time),
+    }
 }

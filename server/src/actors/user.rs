@@ -3,7 +3,8 @@ use actix_web_actors::ws;
 use moxidize_core::api::user_actions::{
     CreateScenario, QuickRunConfig, StartScenario, UserAction, UserActionResponse,
 };
-use moxidize_core::err::MoxidizeError;
+use moxidize_core::api::{auth::PrincipalRole, ReloadOutcome, TestingReport};
+use moxidize_core::err::{MoxidizeError, MoxidizeResult};
 
 use crate::{
     domains::connection::{
@@ -18,11 +19,57 @@ pub struct UserConnection {
     pub(crate) addr: Addr<LogServer>,
     pub(crate) state: ServerState,
     pub(crate) id: String,
+    /// What the session token the user connected with is allowed to do.
+    pub(crate) role: PrincipalRole,
 }
 
 impl UserConnection {
-    pub fn new(id: String, state: ServerState, addr: Addr<LogServer>) -> Self {
-        Self { id, addr, state }
+    pub fn new(id: String, role: PrincipalRole, state: ServerState, addr: Addr<LogServer>) -> Self {
+        Self {
+            id,
+            addr,
+            state,
+            role,
+        }
+    }
+}
+
+/// The role an action needs, matching what the REST endpoint for the same thing asks.
+fn required_role(action: &UserAction) -> PrincipalRole {
+    match action {
+        UserAction::ReloadScenarios | UserAction::BackupDB(_) | UserAction::RemoveAgent(_) => {
+            PrincipalRole::Admin
+        }
+        _ => PrincipalRole::Tester,
+    }
+}
+
+/// The action's name without its payload, which can hold parameters and credentials.
+fn action_name(action: &UserAction) -> String {
+    let text = format!("{action:?}");
+    text.split(['(', ' ', '{'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn report_response(res: MoxidizeResult<TestingReport>) -> UserActionResponse {
+    match res {
+        Ok(report) => UserActionResponse::Report(report),
+        Err(e) => {
+            log::warn!("generating the report failed: {e}");
+            UserActionResponse::Error(format!("report failed: {e}"))
+        }
+    }
+}
+
+fn reload_response(res: MoxidizeResult<ReloadOutcome>) -> UserActionResponse {
+    match res {
+        Ok(outcome) => UserActionResponse::ReloadScenarios(outcome),
+        Err(e) => {
+            log::warn!("reload_scenarios failed: {e}");
+            UserActionResponse::Error(format!("reload failed: {e}"))
+        }
     }
 }
 
@@ -76,6 +123,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
         let data = match &msg {
             Ok(ws::Message::Text(text)) => process_user_message(text.as_bytes()),
             Ok(ws::Message::Binary(bin)) => process_user_message(bin),
+            Ok(ws::Message::Ping(payload)) => {
+                ctx.pong(payload);
+                return;
+            }
+            Ok(ws::Message::Pong(_) | ws::Message::Nop | ws::Message::Continuation(_)) => return,
             _ => {
                 ctx.close(None);
                 return;
@@ -85,7 +137,18 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             Some(v) => v,
             None => return,
         };
-        log::info!("Received action: {:?}", data);
+        log::info!("Received action {} from {}", action_name(&data), self.id);
+        let needed = required_role(&data);
+        if !self.role.satisfies(needed) {
+            log::warn!("{} may not run {}", self.id, action_name(&data));
+            match serde_json::to_vec(&UserActionResponse::Error(format!(
+                "this action needs the {needed:?} role"
+            ))) {
+                Ok(bin) => ctx.binary(bin),
+                Err(e) => log::warn!("Failed to serialize user action response: {e}"),
+            }
+            return;
+        }
 
         let res = match data {
             UserAction::AgentLogsAll => {
@@ -156,6 +219,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserConnection {
             UserAction::QuickRun(cfg) => quick_run(cfg, &self.state, &self.id),
             UserAction::StopScenario => stop_scenario(&self.state, &self.id),
             UserAction::StopRun(run_id) => stop_run(run_id, &self.state, &self.id),
+            UserAction::StopStaleRuns(secs) => stop_stale_runs(secs, &self.state, &self.id),
             UserAction::ListRuns => list_runs(&self.state),
             UserAction::EnumerateScenarios => list_scenarios(&self.state),
             UserAction::EnumerateProfiles => Some(UserActionResponse::EnumerateProfiles(
@@ -204,6 +268,29 @@ fn stop_run(run_id: String, state: &ServerState, user: &str) -> Option<UserActio
     };
     Some(UserActionResponse::StopRun(res))
 }
+fn stop_stale_runs(
+    older_than_secs: u64,
+    state: &ServerState,
+    user: &str,
+) -> Option<UserActionResponse> {
+    let now = crate::utils::now_milliseconds();
+    let admin = state.is_admin_user(user);
+    let mut stopped = Vec::new();
+    let mut res = Ok(());
+    for run in state.services.list_run_summaries() {
+        let stale = run.state == moxidize_core::api::run::RunState::Running
+            && run.started_at > 0
+            && now - run.started_at >= (older_than_secs as i64).saturating_mul(1_000);
+        if !stale || !state.may_stop_run(&run.run_id, user, admin) {
+            continue;
+        }
+        match state.services.stop_run(&run.run_id) {
+            Ok(()) => stopped.push(run.run_id),
+            Err(e) => res = Err(e),
+        }
+    }
+    Some(UserActionResponse::StopStaleRuns(res.map(|()| stopped)))
+}
 fn list_runs(state: &ServerState) -> Option<UserActionResponse> {
     let runs = state.services.list_run_summaries();
     Some(UserActionResponse::ListRuns(runs))
@@ -222,7 +309,11 @@ fn start_scenario(
     state: &ServerState,
     user: &str,
 ) -> Option<UserActionResponse> {
-    let res = if scenario.profiles.is_empty() {
+    let res = if scenario.ignore_fresh {
+        state
+            .services
+            .start_scenario_ignoring_fresh(scenario.id, scenario.lab, scenario.profiles)
+    } else if scenario.profiles.is_empty() {
         state
             .services
             .start_scenario_with_lab(scenario.id, scenario.lab)
@@ -269,8 +360,9 @@ fn list_testing_scenarios(state: &ServerState) -> Option<UserActionResponse> {
     Some(UserActionResponse::EnumerateTestingScenarios(scenarios))
 }
 fn generate_report(run_id: Option<String>, state: &ServerState) -> Option<UserActionResponse> {
-    let rprt = state.services.generate_report(run_id.as_deref()).ok()?;
-    Some(UserActionResponse::Report(rprt))
+    Some(report_response(
+        state.services.generate_report(run_id.as_deref()),
+    ))
 }
 
 fn resync_testing_scenario(id: String, state: &ServerState) -> Option<UserActionResponse> {
@@ -279,13 +371,7 @@ fn resync_testing_scenario(id: String, state: &ServerState) -> Option<UserAction
 }
 
 fn reload_scenarios(state: &ServerState) -> Option<UserActionResponse> {
-    match state.services.reload_file_scenarios() {
-        Ok(outcome) => Some(UserActionResponse::ReloadScenarios(outcome)),
-        Err(e) => {
-            log::warn!("reload_scenarios failed: {}", e);
-            None
-        }
-    }
+    Some(reload_response(state.services.reload_file_scenarios()))
 }
 
 fn process_user_message(msg: &[u8]) -> Option<UserAction> {
@@ -303,4 +389,59 @@ fn list_agents(state: &ServerState) -> Option<UserActionResponse> {
 fn remove_agent(agent_id: String, state: &ServerState) -> Option<UserActionResponse> {
     let result = state.services.remove_agent(&agent_id);
     Some(UserActionResponse::RemoveAgent(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_require_admin_for_the_actions_that_rest_reserves_for_admins() {
+        for action in [
+            UserAction::ReloadScenarios,
+            UserAction::BackupDB("/tmp/x".into()),
+            UserAction::RemoveAgent("a".into()),
+        ] {
+            assert_eq!(required_role(&action), PrincipalRole::Admin, "{action:?}");
+        }
+        assert_eq!(required_role(&UserAction::ListRuns), PrincipalRole::Tester);
+        assert!(PrincipalRole::Admin.satisfies(PrincipalRole::Tester));
+        assert!(!PrincipalRole::Tester.satisfies(PrincipalRole::Admin));
+    }
+
+    #[test]
+    fn should_keep_a_non_tester_api_key_from_doing_anything_as_a_user() {
+        // Such keys can now open the user websocket; every action still refuses them.
+        for role in [
+            PrincipalRole::Builder,
+            PrincipalRole::VmSpawner,
+            PrincipalRole::VersionDetector,
+        ] {
+            assert!(
+                !role.satisfies(required_role(&UserAction::ListRuns)),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_name_an_action_without_its_payload() {
+        let action = UserAction::BackupDB("secret-location".into());
+        assert_eq!(action_name(&action), "BackupDB");
+        assert_eq!(action_name(&UserAction::ListRuns), "ListRuns");
+    }
+
+    #[test]
+    fn should_answer_a_failed_report_or_reload_with_an_error() {
+        let failed = MoxidizeError::Other("boom".into());
+        assert!(matches!(
+            report_response(Err(failed)),
+            UserActionResponse::Error(m) if m.contains("boom")
+        ));
+        let failed = MoxidizeError::Other("bad yaml".into());
+        assert!(matches!(
+            reload_response(Err(failed)),
+            UserActionResponse::Error(m) if m.contains("bad yaml")
+        ));
+    }
 }

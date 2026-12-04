@@ -8,7 +8,7 @@
 //! and records the verdict.
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -26,6 +26,9 @@ use serde_json::Value;
 pub struct ObservedExchange {
     /// Sequence number in the capture file; 0 when capture is off.
     pub seq: u64,
+    /// Identity within the server's traffic buffer (set by it, never 0 there), so a
+    /// check made on this exchange can be remembered.
+    pub uid: u64,
     pub ts_ms: i64,
     pub method: String,
     pub path: String,
@@ -51,15 +54,19 @@ pub struct ExpectationResult {
 
 // ── Rhai ──────────────────────────────────────────────────────────────────────
 
+/// Longest string a script may build or hold, `body` of a captured exchange included. A response
+/// body above it makes any script that touches `body` fail with "Length of string too large".
+const MAX_SCRIPT_STRING_BYTES: usize = 2 * 1024 * 1024;
+
 /// Shared engine created once; immutable after construction.
 /// `rhai::Engine` is `Send + Sync` in Rhai ≥ 1.x.
-fn rhai_engine() -> &'static rhai::Engine {
+pub(crate) fn rhai_engine() -> &'static rhai::Engine {
     static ENGINE: OnceLock<rhai::Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let mut engine = rhai::Engine::new();
         engine.set_max_operations(10_000);
         engine.set_max_call_levels(32);
-        engine.set_max_string_size(64 * 1024);
+        engine.set_max_string_size(MAX_SCRIPT_STRING_BYTES);
         engine.set_max_array_size(1_024);
         engine.set_max_map_size(1_024);
         engine
@@ -67,26 +74,26 @@ fn rhai_engine() -> &'static rhai::Engine {
 }
 
 /// AST cache keyed by script source. Compiles each unique script once.
-fn compiled_ast(script: &str) -> Result<rhai::AST, rhai::ParseError> {
-    static CACHE: OnceLock<Mutex<HashMap<String, rhai::AST>>> = OnceLock::new();
+pub(crate) fn compiled_ast(script: &str) -> Result<Arc<rhai::AST>, rhai::ParseError> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<rhai::AST>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(ast) = guard.get(script) {
         return Ok(ast.clone());
     }
-    let ast = rhai_engine().compile(script)?;
+    let ast = Arc::new(rhai_engine().compile(script)?);
     guard.insert(script.to_string(), ast.clone());
     Ok(ast)
 }
 
-fn headers_to_rhai_map(headers: BTreeMap<String, String>) -> rhai::Map {
+pub(crate) fn headers_to_rhai_map(headers: BTreeMap<String, String>) -> rhai::Map {
     headers
         .into_iter()
         .map(|(k, v)| (k.into(), rhai::Dynamic::from(v)))
         .collect()
 }
 
-fn json_to_rhai(value: Value) -> rhai::Dynamic {
+pub(crate) fn json_to_rhai(value: Value) -> rhai::Dynamic {
     match value {
         Value::Bool(b) => rhai::Dynamic::from(b),
         Value::Number(n) => {
@@ -153,9 +160,11 @@ pub struct Expectation {
     pub min_count: u32,
     pub mode: Mode,
     pub timeout: Duration,
+    /// The run's text variables, exposed to the script as the map `vars`.
+    pub vars: BTreeMap<String, String>,
 }
 
-fn text_param(task: &AgentTask, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn text_param(task: &AgentTask, name: &str) -> Result<Option<String>, String> {
     match task.parameters.get(name) {
         None | Some(TestParameter::Null) => Ok(None),
         Some(p) => String::try_from(p)
@@ -218,7 +227,18 @@ impl Expectation {
             min_count,
             mode,
             timeout,
+            vars: BTreeMap::new(),
         })
+    }
+
+    /// Makes the run's variables available to the script as `vars.<name>`.
+    pub fn with_variables(mut self, vars: &moxidize_core::variables::TestVariables) -> Self {
+        self.vars = vars
+            .0
+            .iter()
+            .filter_map(|(k, v)| String::try_from(v).ok().map(|t| (k.clone(), t)))
+            .collect();
+        self
     }
 
     fn matches(&self, ex: &ObservedExchange) -> bool {
@@ -254,6 +274,12 @@ impl Expectation {
         if self.kind == ExpectKind::Response {
             scope.set_value("status_code", ex.status as i64);
         }
+        let vars: rhai::Map = self
+            .vars
+            .iter()
+            .map(|(k, v)| (k.as_str().into(), rhai::Dynamic::from(v.clone())))
+            .collect();
+        scope.set_value("vars", vars);
         scope.set_value("path", ex.path.clone());
         scope.set_value("method", ex.method.clone());
         scope.set_value("query", ex.query.clone().unwrap_or_default());
@@ -293,13 +319,54 @@ pub fn evaluate(
     started_at: i64,
     now: i64,
 ) -> Verdict {
+    evaluate_cached(exp, exchanges, started_at, now, &mut CheckCache::default())
+}
+
+/// What `Expectation::check` concluded for exchanges already seen, by `uid`: a check
+/// depends on the exchange alone, so evaluating again after one more arrives does not
+/// run every script again. One cache belongs to one expectation.
+#[derive(Debug, Clone, Default)]
+pub struct CheckCache {
+    results: HashMap<u64, Result<(), String>>,
+    runs: usize,
+}
+
+impl CheckCache {
+    /// How many checks actually ran (not served from memory).
+    pub fn runs(&self) -> usize {
+        self.runs
+    }
+
+    fn check(&mut self, exp: &Expectation, ex: &ObservedExchange) -> Result<(), String> {
+        if ex.uid != 0 {
+            if let Some(known) = self.results.get(&ex.uid) {
+                return known.clone();
+            }
+        }
+        self.runs += 1;
+        let result = exp.check(ex).map_err(|e| e.to_string());
+        if ex.uid != 0 {
+            self.results.insert(ex.uid, result.clone());
+        }
+        result
+    }
+}
+
+/// `evaluate`, remembering each exchange's check in `cache`.
+pub fn evaluate_cached(
+    exp: &Expectation,
+    exchanges: &[&ObservedExchange],
+    started_at: i64,
+    now: i64,
+    cache: &mut CheckCache,
+) -> Verdict {
     let deadline = started_at.saturating_add(exp.timeout.as_millis() as i64);
     let expired = now >= deadline;
     let mut out = Outcome::default();
     let mut last_failure: Option<String> = None;
     for ex in exchanges.iter().filter(|e| exp.matches(e)) {
         out.matched += 1;
-        match exp.check(ex) {
+        match cache.check(exp, ex) {
             Ok(()) => {
                 out.passed += 1;
                 if out.passing_seqs.len() < MAX_EVIDENCE {
@@ -397,6 +464,31 @@ mod tests {
     use moxidize_core::parameters::{TestParameter, TestParameters};
     use serde_json::json;
 
+    #[test]
+    fn scripts_can_read_a_body_holding_a_string_beyond_64_kib() {
+        let mut scope = Scope::new();
+        scope.push(
+            "body",
+            json_to_rhai(json!({"agent": "a1", "blob": "x".repeat(1_500_000)})),
+        );
+        run_rhai_eval(
+            &mut scope,
+            r#"("agent" in body) && body.blob.len() == 1500000"#,
+        )
+        .expect("a 1.5 MB string field is within the script string limit");
+    }
+
+    #[test]
+    fn scripts_cannot_hold_strings_beyond_the_limit() {
+        let mut scope = Scope::new();
+        scope.push(
+            "body",
+            json_to_rhai(json!({"blob": "x".repeat(MAX_SCRIPT_STRING_BYTES + 1)})),
+        );
+        let err = run_rhai_eval(&mut scope, "body.blob.len() > 0").unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
     fn task(action: TestActionType, params: &[(&str, TestParameter)]) -> AgentTask {
         let mut p = TestParameters::new();
         for (k, v) in params {
@@ -493,6 +585,49 @@ mod tests {
             &[("script", text("true"))]
         ))
         .is_err());
+    }
+
+    #[test]
+    fn should_run_each_check_once_however_often_the_expectation_is_evaluated() {
+        let e = exp(&[
+            ("script", text("status_code == 200")),
+            ("mode", text("all")),
+            ("timeout", text("30s")),
+        ]);
+        let identified = |n: u64, status: u16| ObservedExchange {
+            uid: n,
+            ..ex(n, "GET", "/api/x", status)
+        };
+        let mut cache = CheckCache::default();
+        let mut seen = vec![identified(1, 200), identified(2, 200), identified(3, 200)];
+        assert_eq!(
+            evaluate_cached(&e, &refs(&seen), 0, 1_000, &mut cache),
+            Verdict::Pending
+        );
+        assert_eq!(cache.runs(), 3);
+
+        seen.push(identified(4, 200));
+        assert_eq!(
+            evaluate_cached(&e, &refs(&seen), 0, 1_000, &mut cache),
+            Verdict::Pending
+        );
+        assert_eq!(cache.runs(), 4, "the first three were remembered");
+
+        // Remembered failures still fail, with the same message as an uncached run.
+        seen.push(identified(5, 500));
+        let cached = evaluate_cached(&e, &refs(&seen), 0, 1_000, &mut cache);
+        assert_eq!(cached, evaluate(&e, &refs(&seen), 0, 1_000));
+        assert!(matches!(cached, Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn an_exchange_without_an_id_is_always_checked() {
+        let e = exp(&[("script", text("status_code == 200"))]);
+        let seen = vec![ex(1, "GET", "/api/x", 200)];
+        let mut cache = CheckCache::default();
+        evaluate_cached(&e, &refs(&seen), 0, 1_000, &mut cache);
+        evaluate_cached(&e, &refs(&seen), 0, 1_000, &mut cache);
+        assert_eq!(cache.runs(), 2);
     }
 
     #[test]
@@ -642,6 +777,15 @@ mod tests {
             evaluate(&resp, &refs(&seen), 0, 0),
             Verdict::Pass(_)
         ));
+    }
+
+    #[test]
+    fn scripts_can_read_the_run_variables_from_vars() {
+        let mut v = moxidize_core::variables::TestVariables::default();
+        v.0.insert("version".into(), text("1.2\"3"));
+        let e = exp(&[("script", text("vars.version == \"1.2\\\"3\""))]).with_variables(&v);
+        let x = ex(1, "GET", "/a", 200);
+        assert!(e.check(&x).is_ok());
     }
 
     #[test]

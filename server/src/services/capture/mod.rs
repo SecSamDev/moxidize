@@ -46,25 +46,39 @@ pub struct JsonlCaptureSink {
     started: String,
     path: PathBuf,
     seq: AtomicU64,
-    tx: Mutex<Option<mpsc::Sender<CaptureRecord>>>,
+    tx: Mutex<Option<mpsc::SyncSender<CaptureRecord>>>,
+    /// Records refused because the writer could not keep up.
+    dropped: AtomicU64,
     writer: Mutex<Option<JoinHandle<Stats>>>,
 }
 
 impl JsonlCaptureSink {
+    /// Records dropped so far because the queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     pub fn summary_path(capture: &Path) -> PathBuf {
         let mut name = capture.file_name().unwrap_or_default().to_os_string();
         name.push(".summary.json");
         capture.with_file_name(name)
     }
 
+    /// Records waiting for the writer before new ones are dropped.
+    const QUEUE_CAPACITY: usize = 4096;
+
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        Self::open_with_capacity(path, Self::QUEUE_CAPACITY)
+    }
+
+    pub fn open_with_capacity(path: &Path, capacity: usize) -> std::io::Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let (tx, rx) = mpsc::channel::<CaptureRecord>();
+        let (tx, rx) = mpsc::sync_channel::<CaptureRecord>(capacity);
         let writer = std::thread::Builder::new()
             .name("capture-writer".into())
             .spawn(move || {
@@ -103,6 +117,7 @@ impl JsonlCaptureSink {
             path: path.to_path_buf(),
             seq: AtomicU64::new(1),
             tx: Mutex::new(Some(tx)),
+            dropped: AtomicU64::new(0),
             writer: Mutex::new(Some(writer)),
         })
     }
@@ -129,8 +144,17 @@ impl CaptureSink for JsonlCaptureSink {
         let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
             Some(tx) => {
-                if tx.send(record).is_err() {
-                    log::error!("capture: writer is gone, record dropped");
+                // Never wait for the disk: a slow one must not stall proxied requests.
+                match tx.try_send(record) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                            log::error!("capture: writer cannot keep up, dropping records");
+                        }
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        log::error!("capture: writer is gone, record dropped")
+                    }
                 }
             }
             None => log::warn!("capture: record after shutdown dropped"),
@@ -150,6 +174,7 @@ impl CaptureSink for JsonlCaptureSink {
             total: stats.total,
             errors: stats.errors,
             write_errors: stats.write_errors,
+            dropped: self.dropped(),
             by_endpoint: stats.by_endpoint,
             by_status: stats.by_status,
         };
@@ -230,6 +255,9 @@ mod tests {
                 message: "x".into(),
             }),
             rhai: vec![],
+            mock: None,
+            patched: None,
+            attribution: None,
             redactions: vec![],
         }
     }
@@ -326,6 +354,28 @@ mod tests {
         seqs.sort_unstable();
         seqs.dedup();
         assert_eq!(seqs.len(), 2000, "seq numbers must be unique");
+    }
+
+    #[test]
+    fn should_count_records_dropped_when_the_queue_is_full() {
+        let path = temp_file("bounded");
+        let sink = JsonlCaptureSink::open_with_capacity(&path, 1).unwrap();
+        for _ in 0..2000 {
+            let seq = sink.next_seq();
+            sink.record(record(seq, "/api/telemetry", 200, false));
+        }
+        let dropped = sink.dropped();
+        sink.shutdown();
+        let written = std::fs::read_to_string(&path).unwrap().lines().count() as u64;
+        assert_eq!(
+            written + dropped,
+            2000,
+            "every record is written or counted"
+        );
+        let summary: CaptureSummary =
+            serde_json::from_slice(&std::fs::read(JsonlCaptureSink::summary_path(&path)).unwrap())
+                .unwrap();
+        assert_eq!(summary.dropped, dropped);
     }
 
     #[test]

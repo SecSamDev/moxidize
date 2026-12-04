@@ -1,32 +1,13 @@
-use std::{process::Command, thread};
+use std::process::Command;
 
 use moxidize_core::{
     action::network::{NetworkMode, NetworkParameters},
     err::{MoxidizeError, MoxidizeResult},
-    parameters::TestParameters,
 };
-
-pub fn disrupt_network_start(parameters: &TestParameters) -> MoxidizeResult<()> {
-    let params: NetworkParameters = parameters.try_into()?;
-    apply_disruption(&params)?;
-    if let Some(duration) = params.duration {
-        log::warn!("DisruptNetwork: duration mode active — iptables rules will not be cleaned up if the agent crashes before restoration");
-        thread::sleep(duration);
-        if let Err(e) = restore_connectivity(&params) {
-            log::warn!("DisruptNetwork: failed to restore connectivity after duration: {}. Manual cleanup may be required.", e);
-        }
-    }
-    Ok(())
-}
-
-pub fn disrupt_network_stop(parameters: &TestParameters) -> MoxidizeResult<()> {
-    let params: NetworkParameters = parameters.try_into()?;
-    restore_connectivity(&params)
-}
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
+pub(super) fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
     match params.mode {
         NetworkMode::Disable => {
             for iface in resolve_interfaces(&params.interface)? {
@@ -75,7 +56,7 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
     Ok(())
 }
 
-fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
+pub(super) fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
     match params.mode {
         NetworkMode::Disable => {
             for iface in resolve_interfaces(&params.interface)? {

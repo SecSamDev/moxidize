@@ -1,6 +1,15 @@
 use moxidize_core::err::{MoxidizeError, MoxidizeResult};
 use std::collections::HashMap;
 
+/// A hash nobody has the password for, at the default cost.
+fn dummy_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        bcrypt::hash("moxidize-unknown-user", bcrypt::DEFAULT_COST)
+            .expect("hashing a fixed password cannot fail")
+    })
+}
+
 /// User credential store. Stores usernames mapped to bcrypt password hashes.
 pub struct CredentialStore {
     users: HashMap<String, String>,
@@ -28,17 +37,31 @@ impl CredentialStore {
     }
 
     /// Verify credentials. Returns Ok(()) on success, Err on failure.
+    #[cfg(test)]
     pub fn verify_credentials(&self, username: &str, password: &str) -> MoxidizeResult<()> {
-        let stored_hash = self
-            .users
-            .get(username)
-            .ok_or_else(|| MoxidizeError::Other("Invalid credentials".to_string()))?;
-        let ok = bcrypt::verify(password, stored_hash)
-            .map_err(|e| MoxidizeError::Other(format!("bcrypt verify error: {}", e)))?;
-        if ok {
-            Ok(())
-        } else {
-            Err(MoxidizeError::Other("Invalid credentials".to_string()))
+        self.verifier(username, password)()
+    }
+
+    /// The check as an owned closure, to run on a blocking thread without holding the
+    /// store. An unknown user is checked against a dummy hash so that it costs the same
+    /// as a wrong password and the response time does not reveal which users exist.
+    pub fn verifier(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> impl FnOnce() -> MoxidizeResult<()> + Send + 'static {
+        let stored = self.users.get(username).cloned();
+        let password = password.to_string();
+        move || {
+            let known = stored.is_some();
+            let hash = stored.as_deref().unwrap_or_else(|| dummy_hash());
+            let ok = bcrypt::verify(password, hash)
+                .map_err(|e| MoxidizeError::Other(format!("bcrypt verify error: {}", e)))?;
+            if ok && known {
+                Ok(())
+            } else {
+                Err(MoxidizeError::Other("Invalid credentials".to_string()))
+            }
         }
     }
 
@@ -111,6 +134,22 @@ impl Default for CredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_check_an_unknown_user_against_a_real_hash() {
+        // A wrong password and an unknown user both end in a full bcrypt comparison.
+        assert!(bcrypt::verify("x", dummy_hash()).is_ok());
+        let store = CredentialStore::new();
+        assert!(store.verifier("nobody", "x")().is_err());
+    }
+
+    #[test]
+    fn should_not_accept_the_dummy_password_for_an_unknown_user() {
+        let store = CredentialStore::new();
+        assert!(store
+            .verify_credentials("nobody", "moxidize-unknown-user")
+            .is_err());
+    }
 
     #[test]
     fn test_add_and_verify_user() {

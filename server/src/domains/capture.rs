@@ -70,10 +70,36 @@ pub struct CaptureUpstream {
     pub source: String,
 }
 
+/// Set when moxidize answered the request from a mock rule instead of an upstream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureMock {
+    pub rule: String,
+    /// How many requests the rule had answered, this one included.
+    pub hit: u64,
+}
+
+/// Set when `patch` rules edited the upstream reply before the client got it: `response`
+/// is the edited reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturePatch {
+    /// The rules that ran, oldest first.
+    pub rules: Vec<String>,
+}
+
+/// How the request was matched to an agent and run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureAttribution {
+    /// `script`, `session` or `ip`.
+    pub method: String,
+    pub run_id: Option<String>,
+    pub agent: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureError {
     /// `upstream_connect`, `upstream_timeout`, `body_too_large`, `unknown_client`,
-    /// `ssrf_blocked` or `no_upstream`.
+    /// `ssrf_blocked`, `no_upstream`, `mock_no_match`, `mock_script_error` or
+    /// `ambiguous_attribution`.
     pub kind: String,
     pub message: String,
 }
@@ -108,6 +134,12 @@ pub struct CaptureRecord {
     pub response: Option<CaptureResponse>,
     pub error: Option<CaptureError>,
     pub rhai: Vec<RhaiOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock: Option<CaptureMock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patched: Option<CapturePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<CaptureAttribution>,
     /// Paths of values that were replaced, e.g. `request.headers.x-api-key`.
     pub redactions: Vec<String>,
 }
@@ -122,6 +154,9 @@ pub struct CaptureSummary {
     pub total: u64,
     pub errors: u64,
     pub write_errors: u64,
+    /// Records not written because the writer's queue was full.
+    #[serde(default)]
+    pub dropped: u64,
     /// `"METHOD /path"` to count.
     pub by_endpoint: BTreeMap<String, u64>,
     /// Status code to count.

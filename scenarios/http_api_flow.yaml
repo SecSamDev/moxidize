@@ -1,0 +1,88 @@
+name: HTTP API Flow
+description: >
+  Drives a backend's web API from the agent on the machine under test: log in, create a
+  resource, use its id in later requests, and remove it at the end even when a check failed.
+  Replace the host, paths and payloads with your product's. Credentials come from a profile
+  (`--profile`), never from this file.
+
+  Each `HttpCall` runs on the agent. What it saves with `capture` is available as `${name}` to
+  every later phase of the run, on any machine. `secret` keeps a saved value out of reports,
+  the archived run.json and agent logs.
+
+parameters: {}
+
+variables:
+  api_host: api.example.test
+  api_user: tester
+  api_password: CHANGE-ME
+
+required_variables: [api_password]
+
+files: []
+
+actions:
+  - name: ApiLogin
+    action: HttpCall
+    parameters:
+      method: POST
+      url: "https://${api_host}/auth/token"
+      form:
+        grant_type: password
+        username: "${api_user}"
+        password: "${api_password}"
+      expect_status: [200]
+      capture: { api_token: /access_token }
+      secret: [api_token]
+      # Skip the request while a previous login's token is still valid for a minute.
+      reuse_token: api_token
+
+  - name: CreateItem
+    action: HttpCall
+    parameters:
+      method: POST
+      url: "https://${api_host}/api/items"
+      headers: { Cookie: "auth=${api_token}" }
+      json: { name: "flow-test", enabled: true }
+      expect_status: [201]
+      capture: { item_id: /id }
+
+  - name: ReadItem
+    action: HttpCall
+    parameters:
+      url: "https://${api_host}/api/items/${item_id}"
+      headers: { Cookie: "auth=${api_token}" }
+      expect_json: { /enabled: true }
+
+  # Wait until the backend has processed the item (the list endpoint shows it as ready).
+  - name: WaitUntilReady
+    action: HttpCall
+    parameters:
+      url: "https://${api_host}/api/items?filter=flow-test"
+      headers: { Cookie: "auth=${api_token}" }
+      poll:
+        interval: 5s
+        timeout: 2m
+        items: /collection
+        match: { /id: "${item_id}", /state: [ready, active] }
+        fail_if: { /error: { exists: true } }
+        capture: { item_state: /state }
+
+  - name: DeleteItem
+    action: HttpCall
+    parameters:
+      method: DELETE
+      url: "https://${api_host}/api/items/${item_id}"
+      headers: { Cookie: "auth=${api_token}" }
+      expect_status: [200, 204, 404]
+
+scene_preparation: {}
+
+scenes:
+  - name: Create, read and remove an item
+    phase_timeout: 60s
+    phases:
+      - ApiLogin
+      - CreateItem
+      - ReadItem
+      - { action: WaitUntilReady, timeout: 3m }
+      - { action: DeleteItem, ignore_failure: true, timeout: 2m }

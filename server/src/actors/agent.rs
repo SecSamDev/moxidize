@@ -3,13 +3,13 @@ use std::{fs::File, io::Write};
 use actix::{Actor, ActorContext, Addr, AsyncContext, Handler, Message, StreamHandler};
 use actix_web_actors::ws;
 use moxidize_core::api::{
-    agent::{AgentRequest, AgentResponse},
+    agent::{AgentRequest, AgentResponse, ConnectAgent},
     Log,
 };
 
 use crate::{
     domains::connection::{AgentAppLog, AgentCompletionUpdate, AgentLog},
-    state::{ServerState, TryDispatchSender},
+    state::{AgentRegistry, ServerState, TryDispatchSender},
 };
 
 use super::logs::LogServer;
@@ -26,12 +26,34 @@ pub struct AgentConnection {
     pub(crate) id: String,
     pub(crate) state: ServerState,
     pub(crate) log: Option<File>,
+    /// Registered with the services when the connection starts, so a connection that
+    /// replaces an older one is registered after the older one let go.
+    info: Option<ConnectAgent>,
+    /// This connection's entry in the agent registry, set when it starts.
+    sender: Option<TryDispatchSender>,
+}
+
+/// Takes `id` out of the registry, but only while the entry is still this
+/// connection's. When an agent reconnects, the old connection stops after the new one
+/// has registered, and must not remove the new one.
+fn release_registry(registry: &AgentRegistry, id: &str, mine: &TryDispatchSender) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    match registry.get(id) {
+        Some(current) if current.same_connection(mine) => {
+            registry.remove(id);
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Actor for AgentConnection {
     type Context = ws::WebsocketContext<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
+        if let Some(info) = self.info.take() {
+            self.state.services.register_new_agent(info);
+        }
         self.state.services.record_agent_heartbeat(&self.id);
         if let Some(config) = self.state.services.get_agent_role_config(&self.id) {
             match serde_json::to_vec(&AgentResponse::RoleConfig(config)) {
@@ -48,7 +70,8 @@ impl Actor for AgentConnection {
             .agent_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.id.clone(), sender);
+            .insert(self.id.clone(), sender.clone());
+        self.sender = Some(sender);
         // M4: Send a WebSocket ping every 30 s so NAT/load-balancer idle timeouts don't
         // silently drop the connection during long-running tasks.
         ctx.run_interval(std::time::Duration::from_secs(30), |_act, ctx| {
@@ -57,12 +80,10 @@ impl Actor for AgentConnection {
     }
 
     fn stopped(&mut self, _ctx: &mut Self::Context) {
-        self.state.services.unregister_agent(&self.id);
-        self.state
-            .agent_registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        let Some(mine) = &self.sender else { return };
+        if release_registry(&self.state.agent_registry, &self.id, mine) {
+            self.state.services.unregister_agent(&self.id);
+        }
     }
 }
 
@@ -132,7 +153,8 @@ pub(crate) fn app_log_file_name(agent_id: &str, task: u32, app: &str) -> String 
 }
 
 impl AgentConnection {
-    pub fn new(id: String, state: ServerState) -> Self {
+    pub fn new(info: ConnectAgent, state: ServerState) -> Self {
+        let id = info.id.clone();
         let log_path = state.log_dir.join(agent_log_file_name(&id));
         let log = match std::fs::File::options()
             .append(true)
@@ -152,6 +174,8 @@ impl AgentConnection {
             id,
             state,
             log,
+            info: Some(info),
+            sender: None,
         }
     }
     fn write_log_to_file(&mut self, log: &str) {
@@ -322,10 +346,17 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for AgentConnection {
                             log::error!("Failed to serialize NextTask: {e} — task was dropped")
                         }
                     },
-                    None => match serde_json::to_vec(&AgentResponse::Wait) {
-                        Ok(bin) => ctx.binary(bin),
-                        Err(e) => log::warn!("Failed to serialize Wait: {e}"),
-                    },
+                    None => {
+                        let (response, name) = if self.state.services.take_run_cleanup(&self.id) {
+                            (AgentResponse::CleanTask, "CleanTask")
+                        } else {
+                            (AgentResponse::Wait, "Wait")
+                        };
+                        match serde_json::to_vec(&response) {
+                            Ok(bin) => ctx.binary(bin),
+                            Err(e) => log::warn!("Failed to serialize {name}: {e}"),
+                        }
+                    }
                 }
             }
         }
@@ -378,5 +409,26 @@ mod log_name_tests {
             agent_log_file_name("3f2a9c1e-0b4d-4e7a-9c11-aa22bb33cc44"),
             "agent-3f2a9c1e-0b4d-4e7a-9c11-aa22bb33cc44.log"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn should_not_release_a_registry_entry_that_a_newer_connection_replaced() {
+        let registry: AgentRegistry = Arc::new(Mutex::new(BTreeMap::new()));
+        let old = TryDispatchSender::new(|| {});
+        let new = TryDispatchSender::new(|| {});
+        registry.lock().unwrap().insert("a".into(), old.clone());
+        registry.lock().unwrap().insert("a".into(), new.clone());
+
+        assert!(!release_registry(&registry, "a", &old));
+        assert!(registry.lock().unwrap().contains_key("a"));
+        assert!(release_registry(&registry, "a", &new));
+        assert!(!registry.lock().unwrap().contains_key("a"));
     }
 }

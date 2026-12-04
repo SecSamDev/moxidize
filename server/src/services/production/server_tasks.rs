@@ -5,33 +5,96 @@
 //! observed: when an exchange arrives, and on the lifecycle tick for deadlines.
 use std::collections::BTreeSet;
 
-use moxidize_core::{err::MoxidizeError, tasks::AgentTask, tasks::AgentTaskResult};
+use moxidize_core::{
+    action::TestActionType, err::MoxidizeError, tasks::AgentTask, tasks::AgentTaskResult,
+};
 
 use super::{
-    matching::{has_task_result, is_server_action},
+    matching::{has_task_result, is_expectation, is_server_action},
     traffic::TrafficBuffer,
     ProductionService,
 };
 use crate::{
     repository::memory::{ActiveRun, Database, RunState},
     services::expectations::{
-        evaluate, Expectation, ExpectationResult, ObservedExchange, Outcome, Verdict,
+        evaluate_cached, text_param, CheckCache, Expectation, ExpectationResult, ObservedExchange,
+        Outcome, Verdict,
     },
+    services::mock::{clear_names, MockRule},
 };
 
-/// Server tasks of the run's active scene and phase that have no result yet.
-fn open_server_tasks(run: &ActiveRun) -> Vec<AgentTask> {
-    let Some(&(scene, phase, _)) = run.pending_queue.first() else {
-        return Vec::new();
+/// The machine whose copy `task` is (hostname when the agent is known, else its id); `None` for a
+/// task that is not pinned to one machine, whose rules then belong to the whole run.
+fn machine_of(
+    hostnames: &std::collections::BTreeMap<String, String>,
+    task: &AgentTask,
+) -> Option<String> {
+    let id = task.required_agent_id.as_ref()?;
+    Some(hostnames.get(id).cloned().unwrap_or_else(|| id.clone()))
+}
+
+/// Applies an `HttpMock` / `HttpMockClear` task to the run's rules. It resolves at once:
+/// the phase is only there to say when the backend's behaviour changes.
+fn apply_mock_task(db: &mut Database, run_id: &str, task: &AgentTask) -> Verdict {
+    let fail = |message: String| {
+        Verdict::Fail(Outcome {
+            message,
+            ..Default::default()
+        })
     };
+    // The machine a broadcast copy of the task belongs to, by hostname (an agent id changes when
+    // a VM re-enrols), looked up before the run is borrowed.
+    let db_agents: std::collections::BTreeMap<String, String> = db
+        .agents
+        .iter()
+        .chain(db.registered_agents.iter())
+        .map(|(id, a)| (id.clone(), a.hostname.clone()))
+        .collect();
+    let Some(run) = db.runs.get_mut(run_id) else {
+        return fail("the run is gone".into());
+    };
+    let name = text_param(task, "rule_name")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let message = match task.action {
+        TestActionType::HttpMock => match MockRule::from_task(task, &name) {
+            Ok(mut rule) => {
+                rule.agent = machine_of(&db_agents, task);
+                let message = format!("mock rule '{}' is active", rule.name);
+                run.mocks.install(rule);
+                message
+            }
+            Err(e) => return fail(format!("invalid mock rule '{name}': {e}")),
+        },
+        _ => match clear_names(task) {
+            Ok(names) => {
+                run.mocks
+                    .clear(&names, machine_of(&db_agents, task).as_deref());
+                if names.is_empty() {
+                    "all mock rules cleared".to_string()
+                } else {
+                    format!("mock rule(s) cleared: {}", names.join(", "))
+                }
+            }
+            Err(e) => return fail(format!("invalid HttpMockClear '{name}': {e}")),
+        },
+    };
+    Verdict::Pass(Outcome {
+        message,
+        ..Default::default()
+    })
+}
+
+/// Server tasks that may be resolved now and have no result yet: those of the run's active
+/// scene and phase, and a machine's own ones once its lane has reached them.
+fn open_server_tasks(run: &ActiveRun) -> Vec<AgentTask> {
+    let cursors = crate::services::progress::Cursors::of(run);
     run.scenario
         .tasks
         .iter()
         .filter(|t| {
-            t.scene_id == scene
-                && t.phase_index == phase
-                && is_server_action(&t.action)
-                && !has_task_result(run, t.id)
+            is_server_action(&t.action) && !has_task_result(run, t.id) && cursors.is_open(t)
         })
         .cloned()
         .collect()
@@ -96,19 +159,62 @@ pub(super) fn evaluate_open_expectations(
                         run.created_at,
                     )
                 };
-                let verdict = match Expectation::from_task(&task) {
-                    Ok(exp) => {
-                        let mut exchanges: Vec<&ObservedExchange> = agents
-                            .iter()
-                            .flat_map(|a| traffic.since(a, created_at))
-                            .collect();
-                        exchanges.sort_by_key(|e| (e.ts_ms, e.seq));
-                        evaluate(&exp, &exchanges, started, now)
+                let vars = db.runs.get(&run_id).map(|run| {
+                    let mut vars = crate::domains::scenario::variables_for(
+                        &run.scenario
+                            .scenario
+                            .merge_variables_with_lab(run.scenario.lab.as_ref()),
+                        task.required_os.as_ref(),
+                    );
+                    // What earlier tasks saved: `${name}` in a path or script resolves now,
+                    // when the phase becomes active, not when the run was built.
+                    // With one machine watched, its own values; with several, the run-wide ones.
+                    let only = (agents.len() == 1).then(|| agents[0].as_str());
+                    for (k, v) in crate::services::run_variables::text_values(run, only) {
+                        vars.0.insert(k, v.into());
                     }
-                    Err(e) => Verdict::Fail(Outcome {
-                        message: format!("invalid expectation: {e}"),
-                        ..Default::default()
-                    }),
+                    vars
+                });
+                let mut task = task;
+                if let Some(v) = &vars {
+                    task.parameters.replace_with_vars(v);
+                }
+                let verdict = if !is_expectation(&task.action) {
+                    apply_mock_task(db, &run_id, &task)
+                } else {
+                    match Expectation::from_task(&task) {
+                        Ok(exp) => {
+                            let exp = match &vars {
+                                Some(v) => exp.with_variables(v),
+                                None => exp,
+                            };
+                            // A machine's lane sees only the traffic since its VM was leased, so the
+                            // scene before it on the same VM cannot satisfy the expectation.
+                            let from = match task.lane {
+                                true => crate::services::vm_pool::lease_for(
+                                    db,
+                                    &run_id,
+                                    &task.binding_key,
+                                )
+                                .map_or(created_at, |l| l.acquired_at.max(created_at)),
+                                false => created_at,
+                            };
+                            let mut exchanges: Vec<&ObservedExchange> =
+                                agents.iter().flat_map(|a| traffic.since(a, from)).collect();
+                            exchanges.sort_by_key(|e| (e.ts_ms, e.seq));
+                            // The run was there a moment ago; a scratch cache covers it going.
+                            let mut scratch = CheckCache::default();
+                            let cache = match db.runs.get_mut(&run_id) {
+                                Some(run) => run.check_caches.entry(task.id).or_default(),
+                                None => &mut scratch,
+                            };
+                            evaluate_cached(&exp, &exchanges, started, now, cache)
+                        }
+                        Err(e) => Verdict::Fail(Outcome {
+                            message: format!("invalid expectation: {e}"),
+                            ..Default::default()
+                        }),
+                    }
                 };
                 let (ok, outcome) = match verdict {
                     Verdict::Pending => continue,
@@ -117,8 +223,12 @@ pub(super) fn evaluate_open_expectations(
                 };
                 if let Some(run) = db.runs.get_mut(&run_id) {
                     run.expectation_outcomes.insert(task.id, outcome.clone());
+                    run.check_caches.remove(&task.id);
                 }
-                let agent = agents.first().cloned().unwrap_or_else(|| "server".into());
+                let agent = match is_expectation(&task.action) {
+                    true => agents.first().cloned().unwrap_or_else(|| "server".into()),
+                    false => "server".into(),
+                };
                 let result = if ok {
                     Ok(())
                 } else {
@@ -133,6 +243,7 @@ pub(super) fn evaluate_open_expectations(
                 ProductionService::record_result(
                     db,
                     AgentTaskResult {
+                        outputs: Default::default(),
                         id: task.id,
                         run_id: run_id.clone(),
                         scene_id: task.scene_id,
@@ -304,6 +415,57 @@ scenes:
             2,
             "a phase must wait for its expectations"
         );
+    }
+
+    #[test]
+    fn an_expectation_path_uses_values_saved_earlier_in_the_run() {
+        let f = fixture(
+            r#"
+name: late
+description: t
+variables: {}
+parameters: {}
+actions:
+  - name: ExpectItem
+    action: HttpResponse
+    parameters:
+      script: 'status_code == 200'
+      match_path: /api/items/${item_id}
+      timeout: 30s
+files: []
+scene_preparation: {}
+scenes:
+  - name: s
+    phases: [ExpectItem]
+"#,
+        );
+        f.service.register_new_agent(agent("a1"));
+        {
+            let mut db = f.db.lock().unwrap();
+            let run = db.runs.get_mut(&f.run_id).unwrap();
+            crate::services::run_variables::store(
+                run,
+                [(
+                    "item_id".to_string(),
+                    moxidize_core::tasks::TaskOutput {
+                        value: "42".into(),
+                        secret: false,
+                    },
+                )]
+                .into(),
+                "a1",
+                0,
+            );
+        }
+        let other = f
+            .service
+            .observe_exchange("a1", exchange(1, "GET", "/api/items/7", 200, json!({})));
+        assert!(other.is_empty(), "another item's path must not match");
+        let hit = f
+            .service
+            .observe_exchange("a1", exchange(2, "GET", "/api/items/42", 200, json!({})));
+        assert_eq!(hit.len(), 1);
+        assert!(hit[0].ok);
     }
 
     #[test]

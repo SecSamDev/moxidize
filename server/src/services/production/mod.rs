@@ -15,10 +15,14 @@ use crate::{
 };
 
 use super::{
+    attribution,
     evidence::EvidenceStore,
     expectations::{ExpectationResult, ObservedExchange},
-    ServerServices,
+    mock,
+    vm_pool::{self as pool, PoolConfig},
+    Attribution, ServerServices,
 };
+use crate::repository::memory::{RunState, SpawnedVm};
 
 pub use archive::archive_all_finished;
 use moxidize_core::{
@@ -54,9 +58,77 @@ fn scenario_content_hash(scenario: &TestScenario) -> u64 {
 mod archive;
 mod lifecycle;
 mod matching;
+mod report;
+mod runs;
 mod server_tasks;
 mod traffic;
 mod triggers;
+
+#[cfg(test)]
+mod pool_tests;
+
+pub(crate) use matching::{has_task_result, is_server_action, matches_task_requirements};
+
+/// Fails, as the server, every task of `binding_key` in `run_id` that has no result
+/// yet, and settles the run as any result does (a critical task aborts it, the last
+/// result ends it). Returns how many tasks were failed.
+///
+/// A real result the agent sends later for one of these tasks is still recorded,
+/// under the agent's id next to the server's failure (`Database::set_task` dedups per
+/// agent): the report then shows both, and the run's outcome stays the one already
+/// settled. It is kept on purpose, as evidence of what the machine did.
+pub(crate) fn fail_binding_tasks(
+    db: &mut crate::repository::memory::Database,
+    run_id: &str,
+    binding_key: &str,
+    message: &str,
+) -> usize {
+    let mut failed = 0;
+    loop {
+        let Some(task) = db.runs.get(run_id).and_then(|run| {
+            run.scenario
+                .tasks
+                .iter()
+                .find(|t| t.binding_key == binding_key && !matching::has_task_result(run, t.id))
+                .cloned()
+        }) else {
+            return failed;
+        };
+        if let Some(run) = db.runs.get_mut(run_id) {
+            run.reserved_tasks.remove(&task.id);
+        }
+        let now = now_milliseconds();
+        ProductionService::record_result(
+            db,
+            AgentTaskResult {
+                outputs: Default::default(),
+                id: task.id,
+                run_id: run_id.to_string(),
+                scene_id: task.scene_id,
+                phase_index: task.phase_index,
+                agent: "server".to_string(),
+                start: now,
+                end: now,
+                limit: task.limit,
+                action: task.action,
+                parameters: task.parameters,
+                result: Err(MoxidizeError::Other(message.to_string())),
+            },
+        );
+        let recorded = db
+            .runs
+            .get(run_id)
+            .map_or(true, |run| matching::has_task_result(run, task.id));
+        if !recorded {
+            log::error!(
+                "Run {run_id}: could not record the failure of task {}",
+                task.id
+            );
+            return failed;
+        }
+        failed += 1;
+    }
+}
 
 const SPAWN_TASK_OFFSET: u32 = 1_000_000_000;
 const MAX_VERSIONS_PER_REPORT: usize = 1024;
@@ -76,8 +148,15 @@ pub struct ProductionService {
     /// The workspace agents download from (`files/`, then the old flat layout); when set,
     /// a run whose files are not there is refused at start.
     workspace_dir: Option<std::path::PathBuf>,
+    mock_files: mock::MockFiles,
     /// Profiles offered to runs (see `moxidize_core::profile`); replaced on reload.
     profiles: Arc<std::sync::RwLock<moxidize_core::profile::ProfileSet>>,
+    /// How long a run may stay `Running` before the reaper aborts it, in milliseconds
+    /// (0 = never). Shared with the reaper task.
+    run_timeout_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// The snapshot VM pool for `requires_fresh_machine` scenes, when configured.
+    /// Shared with the lifecycle tick.
+    vm_pool: Arc<std::sync::RwLock<Option<Arc<PoolConfig>>>>,
 }
 impl ProductionService {
     pub fn new(repo: impl Repository + 'static) -> Self {
@@ -89,6 +168,37 @@ impl ProductionService {
         evidence: Option<Arc<EvidenceStore>>,
     ) -> Self {
         Self::new_with_evidence_and_logs(repo, evidence, None)
+    }
+
+    /// Abort runs still `Running` after `secs` seconds (0 disables it).
+    pub fn with_run_timeout_secs(self, secs: u64) -> Self {
+        self.run_timeout_ms.store(
+            (secs as i64).saturating_mul(1_000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self
+    }
+
+    /// Serve `requires_fresh_machine` scenes from this VM pool instead of a `VmSpawner`.
+    /// Start its driver with [`Self::spawn_vm_pool_driver`].
+    pub fn with_vm_pool(self, cfg: Arc<PoolConfig>) -> Self {
+        *self.vm_pool.write().unwrap_or_else(|p| p.into_inner()) = Some(cfg);
+        self
+    }
+
+    /// The VM pool, when one is configured.
+    pub fn vm_pool(&self) -> Option<Arc<PoolConfig>> {
+        self.vm_pool
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Starts the pool driver (needs a Tokio runtime). A no-op without a pool.
+    pub fn spawn_vm_pool_driver(&self, backend: Arc<dyn crate::services::vm_pool::VmBackend>) {
+        if let Some(cfg) = self.vm_pool() {
+            crate::services::vm_pool::PoolDriver::new(cfg, backend, self.repo.db().clone()).spawn();
+        }
     }
 
     /// Refuse runs whose declared files are missing from `dir`.
@@ -106,11 +216,15 @@ impl ProductionService {
         let tick_profiles_owner: Arc<std::sync::RwLock<moxidize_core::profile::ProfileSet>> =
             Arc::default();
         let tick_profiles = tick_profiles_owner.clone();
+        let run_timeout_ms: Arc<std::sync::atomic::AtomicI64> = Arc::default();
+        let tick_run_timeout = run_timeout_ms.clone();
         let repo: Arc<dyn Repository> = Arc::new(repo);
         let tick_evidence = evidence.clone();
         let db = repo.db().clone();
         let traffic: Arc<Mutex<traffic::TrafficBuffer>> = Arc::default();
         let tick_traffic = traffic.clone();
+        let vm_pool: Arc<std::sync::RwLock<Option<Arc<PoolConfig>>>> = Arc::default();
+        let tick_pool = vm_pool.clone();
         // Only start the background lifecycle task when a Tokio runtime is present.
         // In unit tests that use #[test] (not #[tokio::test]) there is no runtime.
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -119,26 +233,41 @@ impl ProductionService {
                 ticker.tick().await; // skip the immediate first tick
                 loop {
                     ticker.tick().await;
-                    let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-                    triggers::maybe_activate_next_triggered_scenario(
-                        &mut db,
-                        tick_logs.as_deref(),
-                        &tick_profiles.read().unwrap_or_else(|p| p.into_inner()),
-                    );
-                    lifecycle::expire_pending_spawns(&mut db);
-                    lifecycle::expire_pending_builds(&mut db);
-                    lifecycle::expire_unmatched_tasks(&mut db);
-                    lifecycle::evict_stale_agents(&mut db);
-                    lifecycle::prune_stale_registered_agents(&mut db);
-                    // Archive before pruning: the bundle outlives the in-memory run.
-                    if let Some(store) = &tick_evidence {
-                        archive::archive_finished_runs_with_logs(
+                    {
+                        let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
+                        let pool = tick_pool.read().unwrap_or_else(|p| p.into_inner()).clone();
+                        triggers::maybe_activate_next_triggered_scenario(
                             &mut db,
-                            store,
                             tick_logs.as_deref(),
+                            &tick_profiles.read().unwrap_or_else(|p| p.into_inner()),
+                            pool.as_deref(),
                         );
+                        lifecycle::expire_pending_spawns(&mut db);
+                        lifecycle::expire_pending_builds(&mut db);
+                        lifecycle::expire_unmatched_tasks(&mut db, pool.as_deref());
+                        let timeout_ms =
+                            tick_run_timeout.load(std::sync::atomic::Ordering::Relaxed);
+                        if lifecycle::expire_stale_runs(&mut db, timeout_ms) > 0 {
+                            db.save();
+                        }
+                        lifecycle::evict_stale_agents(&mut db, pool.as_deref());
+                        lifecycle::prune_stale_registered_agents(&mut db, pool.as_deref());
                     }
-                    lifecycle::prune_completed_runs(&mut db);
+                    // Archive before pruning: the bundle outlives the in-memory run. The
+                    // files are written on a blocking thread with the lock released.
+                    if let Some(store) = &tick_evidence {
+                        let (db, store, logs) = (db.clone(), store.clone(), tick_logs.clone());
+                        let archiving = tokio::task::spawn_blocking(move || {
+                            archive::archive_pending(&db, |prepared| {
+                                archive::write_bundle(&store, prepared, logs.as_deref())
+                            })
+                        });
+                        if let Err(e) = archiving.await {
+                            log::error!("Archiving task failed: {}", e);
+                        }
+                    }
+                    let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
+                    lifecycle::prune_completed_runs(&mut db, tick_evidence.is_some());
                     // Deadlines of expectations nothing new arrived for.
                     let traffic = tick_traffic.lock().unwrap_or_else(|p| p.into_inner());
                     server_tasks::evaluate_open_expectations(&mut db, &traffic, now_milliseconds());
@@ -151,7 +280,10 @@ impl ProductionService {
             evidence,
             log_dir,
             workspace_dir: None,
+            mock_files: mock::MockFiles::default(),
             profiles: tick_profiles_owner,
+            run_timeout_ms,
+            vm_pool,
         }
     }
 
@@ -194,361 +326,160 @@ impl ProductionService {
         archive::archive_finished_runs_with_logs(db, store, self.log_dir.as_deref());
     }
 
-    /// Whether a failed result of task `id` is only noted: scene-cleanup tasks are best
-    /// effort (see `AgentTask::ignore_failure`).
-    pub(super) fn failure_is_ignored(run: &crate::repository::memory::ActiveRun, id: u32) -> bool {
-        run.scenario
-            .tasks
-            .iter()
-            .find(|t| t.id == id)
-            .is_some_and(|t| t.ignore_failure)
+    /// The run a request of `agent` is mocked for: the given one, else the first
+    /// running run the agent is in.
+    fn mock_run_id(
+        db: &crate::repository::memory::Database,
+        agent: &str,
+        run_id: Option<&str>,
+    ) -> Option<String> {
+        match run_id {
+            Some(id) => Some(id.to_string()),
+            None => db
+                .agent_runs
+                .get(agent)?
+                .iter()
+                .find(|id| {
+                    db.runs
+                        .get(*id)
+                        .is_some_and(|r| r.run_state == RunState::Running)
+                })
+                .cloned(),
+        }
     }
 
-    /// Records a task result and advances the run: critical-failure abort, run
-    /// completion, VM release. Works on an already locked database so both agent
-    /// results and server-evaluated expectations go through the same path.
-    pub(super) fn record_result(
-        db: &mut crate::repository::memory::Database,
-        task: AgentTaskResult,
-    ) {
-        log::info!("Task completed: {}-{}", task.agent, task.id);
-        if task.action == TestActionType::SpawnVm {
-            let target = Self::target_task_id_for_spawn_result(db, &task);
-            if let Some((target_run_id, task_id)) = target {
-                if let Some(run) = db.runs.get_mut(&target_run_id) {
-                    run.pending_spawns.remove(&task_id);
-                    run.reserved_tasks.remove(&task_id);
-                }
-                if let Err(err) = &task.result {
-                    lifecycle::mark_task_failed(
-                        db,
-                        &target_run_id,
-                        task_id,
-                        &task.agent,
-                        format!("SpawnVm failed for task {}: {}", task_id, err),
-                    );
-                }
+    /// `mock_decision` with the file store behind `load`. The files the run's rules name
+    /// are loaded first, with the database lock released; the rules are then run under
+    /// the lock (their counters live in the run) without touching the disk.
+    fn mock_decision_with<L>(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        request: &mock::MockRequest,
+        load: L,
+    ) -> Option<(mock::MockMode, mock::MockDecision)>
+    where
+        L: Fn(&str) -> Option<Arc<Vec<u8>>>,
+    {
+        let files: Vec<String> = {
+            let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+            let run_id = Self::mock_run_id(&db, agent, run_id)?;
+            db.runs
+                .get(&run_id)?
+                .mocks
+                .rules
+                .iter()
+                .filter_map(|rule| rule.body_file.clone())
+                .collect()
+        };
+        let loaded: std::collections::HashMap<String, Arc<Vec<u8>>> = files
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), load(&name)?)))
+            .collect();
+
+        let mut guard = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        let db = &mut *guard;
+        let run_id = Self::mock_run_id(db, agent, run_id)?;
+        let agent = db.agents.get(agent)?.clone();
+        let run = db.runs.get_mut(&run_id)?;
+        let mode = run.scenario.mock_mode;
+        if mode == mock::MockMode::Off {
+            return None;
+        }
+        // Where this machine is (its lane's cursor in a per-machine scene, else the run's).
+        let (scene, phase) = crate::services::progress::Cursors::of(run)
+            .position_of(&agent.id)
+            .unwrap_or_default();
+        let ctx = mock::MockContext {
+            agent: &agent,
+            run_id: &run_id,
+            scene,
+            phase,
+        };
+        let decision = mock::decide(&mut run.mocks, request, &ctx, |name| {
+            loaded.get(name).map(|bytes| bytes.to_vec())
+        });
+        Some((mode, decision))
+    }
+
+    /// Which run and agent sent `request`. The scripts are copied out and evaluated by
+    /// `eval` with the database lock released (a script is user code and may be slow);
+    /// the lock is taken again to resolve the agents they named and to remember sessions.
+    fn attribute_with<E>(&self, peer_ip: &str, request: &mock::MockRequest, eval: E) -> Attribution
+    where
+        E: Fn(&str, &str, &mock::MockRequest) -> Result<Option<attribution::Claim>, String>,
+    {
+        let scripted: Vec<(String, String)> = {
+            let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+            db.runs
+                .iter()
+                .filter(|(_, r)| r.run_state == RunState::Running)
+                .filter_map(|(id, r)| Some((id.clone(), r.scenario.attribution_script.clone()?)))
+                .collect()
+        };
+        let mut said: Vec<(String, attribution::Claim)> = Vec::new();
+        for (run_id, script) in scripted {
+            match eval(&script, peer_ip, request) {
+                Ok(Some(claim)) => said.push((run_id, claim)),
+                Ok(None) => {}
+                Err(e) => log::debug!("attribution script of run {run_id}: {e}"),
             }
         }
-        let agent_id = task.agent.clone();
-        let task_id = task.id;
-        let task_failed = task.result.is_err();
-        let task_error_msg = task.result.as_ref().err().map(|e| e.to_string());
-        let run_id_for_task: Option<String> = db
-            .runs
-            .iter()
-            .find(|(_, run)| run.reserved_tasks.contains_key(&task_id))
-            .map(|(id, _)| id.clone())
-            .or_else(|| {
-                db.runs
-                    .contains_key(&task.run_id)
-                    .then(|| task.run_id.clone())
-            });
-        db.set_task(task);
-
-        // H2: If a critical task failed, abort the run immediately by marking all
-        // remaining pending tasks as failed and setting run state to Failed.
-        if task_failed {
-            if let Some(run_id) = &run_id_for_task {
-                let is_critical = db
-                    .runs
-                    .get(run_id)
-                    .and_then(|run| run.scenario.tasks.iter().find(|t| t.id == task_id))
-                    .map(|t| t.critical)
-                    .unwrap_or(false);
-                if is_critical {
-                    let error_msg =
-                        task_error_msg.unwrap_or_else(|| "critical task failed".to_string());
-                    let pending_ids: Vec<u32> = db
-                        .runs
-                        .get(run_id)
-                        .map(|run| {
-                            run.scenario
-                                .tasks
-                                .iter()
-                                .filter(|t| !matching::has_task_result(run, t.id))
-                                .map(|t| t.id)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    log::warn!(
-                        "Run {}: critical task {} failed — aborting {} remaining task(s): {}",
-                        run_id,
-                        task_id,
-                        pending_ids.len(),
-                        error_msg
-                    );
-                    let abort_msg =
-                        format!("Aborted: critical task {} failed: {}", task_id, error_msg);
-                    for pending_id in pending_ids {
-                        lifecycle::mark_task_failed(
-                            db,
-                            run_id,
-                            pending_id,
-                            "server",
-                            abort_msg.clone(),
-                        );
-                    }
-                    if let Some(run) = db.runs.get_mut(run_id) {
-                        let _ = run.transition_state(crate::repository::memory::RunState::Failed);
-                        run.completed_at = Some(now_milliseconds());
-                        run.reserved_tasks.clear();
-                    }
-                    for runs in db.agent_runs.values_mut() {
-                        runs.remove(run_id);
-                    }
-                    db.save();
-                    return;
-                }
-            }
+        if said.is_empty() {
+            return Attribution::Unclaimed;
         }
 
-        if let Some(run_id) = run_id_for_task {
-            let all_done = db
+        let mut guard = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        let db = &mut *guard;
+        let mut claims: Vec<(String, String, &'static str, Option<String>)> = Vec::new();
+        for (run_id, claim) in said {
+            let Some(run) = db
                 .runs
                 .get(&run_id)
-                .map(|run| {
-                    run.scenario
-                        .tasks
-                        .iter()
-                        .all(|t| matching::has_task_result(run, t.id))
-                })
-                .unwrap_or(false);
-            if all_done {
-                let any_failed = db
-                    .runs
-                    .get(&run_id)
-                    .map(|run| {
-                        run.state.values().any(|agent_state| {
-                            agent_state.results.iter().any(|(id, r)| {
-                                r.result.is_err() && !Self::failure_is_ignored(run, *id)
-                            })
-                        })
+                .filter(|r| r.run_state == RunState::Running)
+            else {
+                continue;
+            };
+            let named = claim.agent.as_deref().and_then(|name| {
+                db.agents
+                    .values()
+                    .filter(|a| {
+                        db.agent_runs
+                            .get(&a.id)
+                            .is_some_and(|runs| runs.contains(&run_id))
                     })
-                    .unwrap_or(false);
-                if let Some(run) = db.runs.get_mut(&run_id) {
-                    let target = if any_failed {
-                        crate::repository::memory::RunState::Failed
-                    } else {
-                        crate::repository::memory::RunState::Completed
-                    };
-                    let _ = run.transition_state(target);
-                    run.completed_at = Some(now_milliseconds());
-                    log::info!("Run {} finished with state {:?}", run_id, run.run_state);
-                }
-                let vms_to_free: Vec<(String, String, String)> = db
-                    .vm_pool
-                    .iter()
-                    .flat_map(|(spawner_id, state)| {
-                        state
-                            .active_vms
-                            .iter()
-                            .filter(|vm| vm.agent_id.as_deref() == Some(&run_id))
-                            .map(|vm| {
-                                (spawner_id.clone(), vm.vm_id.clone(), vm.template_id.clone())
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                for (spawner_id, vm_id, template_id) in vms_to_free {
-                    // Inlined equivalent of get_agent_role_config: `db` is already
-                    // locked in this method, and that helper re-locks it internally.
-                    let base_snapshot = db
-                        .agents
-                        .get(&spawner_id)
-                        .and_then(|agent| matching::resolve_role_runtime_config(&agent.role))
-                        .and_then(|config| {
-                            config
-                                .vm_spawn_templates
-                                .into_iter()
-                                .find(|t| t.id == template_id)
-                        })
-                        .and_then(|t| t.base_snapshot);
-                    match base_snapshot {
-                        Some(snapshot_name) => {
-                            db.pending_restores
-                                .entry(spawner_id)
-                                .or_default()
-                                .push_back(moxidize_core::api::agent::VmRestoreRequest {
-                                    vm_id,
-                                    snapshot_name,
-                                });
-                        }
-                        None => {
-                            db.pending_deprovisions
-                                .entry(spawner_id)
-                                .or_default()
-                                .push_back(vm_id);
-                        }
-                    }
-                }
-                for runs in db.agent_runs.values_mut() {
-                    runs.remove(&run_id);
-                }
-            }
-        }
-        if let Some(runs) = db.agent_runs.get(&agent_id) {
-            if runs.is_empty() {
-                db.agent_runs.remove(&agent_id);
-            }
-        }
-        db.save();
-    }
-
-    /// Builds the report of a run from the database. Without an id it is the most
-    /// recently created run.
-    pub(super) fn build_report(
-        db: &crate::repository::memory::Database,
-        run_id: Option<&str>,
-    ) -> MoxidizeResult<TestingReport> {
-        let run = match run_id {
-            Some(id) => db
-                .runs
-                .get(id)
-                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
-            None => db
-                .runs
-                .values()
-                .max_by_key(|r| r.created_at)
-                .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?,
-        };
-        let scenario = &run.scenario;
-        let state = &run.state;
-        let now = now_milliseconds();
-        let agents_total = state.len();
-
-        // Build structured ReportData first, then derive markdown from it.
-        let mut scene_map: BTreeMap<u32, SceneReport> = BTreeMap::new();
-        for task in &scenario.tasks {
-            let scene_entry = scene_map.entry(task.scene_id).or_insert_with(|| {
-                let name = scenario
-                    .scenes
-                    .get(&task.scene_id)
-                    .cloned()
-                    .unwrap_or_else(|| "Unknown scene".to_string());
-                SceneReport {
-                    id: task.scene_id,
-                    name,
-                    status: String::new(),
-                    passed: 0,
-                    failed: 0,
-                    total: 0,
-                    tasks: Vec::new(),
-                }
+                    .find(|a| a.id == name || a.hostname.eq_ignore_ascii_case(name) || a.ip == name)
+                    .map(|a| a.id.clone())
             });
-
-            let task_type: &str = (&task.action).into();
-            let mut task_report = SceneTaskReport {
-                id: task.id,
-                action: task_type.to_string(),
-                phase_index: task.phase_index,
-                is_preparation: task.preparation,
-                results: Vec::new(),
-            };
-
-            for (agent, agent_state) in state.iter() {
-                let hostname = db
-                    .agents
-                    .get(agent.as_str())
-                    .map(|v| v.hostname.clone())
-                    .unwrap_or_default();
-                let agent_result = match agent_state.results.get(&task.id) {
-                    Some(r) => {
-                        let (status, error) = match &r.result {
-                            Ok(_) => ("pass".to_string(), None),
-                            // A failed cleanup is reported but does not fail the scene.
-                            Err(e) if task.ignore_failure => {
-                                ("ignored".to_string(), Some(e.to_string()))
-                            }
-                            Err(e) => ("fail".to_string(), Some(e.to_string())),
-                        };
-                        let duration = if r.start > 0 && r.end > 0 {
-                            Some(r.end - r.start)
-                        } else {
-                            None
-                        };
-                        TaskAgentResult {
-                            agent: agent.clone(),
-                            hostname,
-                            status,
-                            error,
-                            start_ms: if r.start > 0 { Some(r.start) } else { None },
-                            end_ms: if r.end > 0 { Some(r.end) } else { None },
-                            duration_ms: duration,
-                        }
-                    }
-                    None => TaskAgentResult {
-                        agent: agent.clone(),
-                        hostname,
-                        status: "pending".to_string(),
-                        error: None,
-                        start_ms: None,
-                        end_ms: None,
-                        duration_ms: None,
-                    },
+            let remembered = claim
+                .session
+                .as_deref()
+                .and_then(|s| run.sessions.get(&attribution::session_key(s)).cloned());
+            match (named, remembered) {
+                (Some(id), _) => claims.push((run_id, id, "script", claim.session)),
+                (None, Some(id)) => claims.push((run_id, id, "session", claim.session)),
+                (None, None) => {}
+            }
+        }
+        match claims.len() {
+            0 => Attribution::Unclaimed,
+            1 => {
+                let (run_id, agent_id, method, session) = claims.remove(0);
+                let Some(agent) = db.agents.get(&agent_id).cloned() else {
+                    return Attribution::Unclaimed;
                 };
-                task_report.results.push(agent_result);
-            }
-
-            scene_entry.tasks.push(task_report);
-        }
-
-        // Compute per-scene pass/fail and track which agents passed every scene.
-        let mut global_passing: BTreeSet<String> = state.keys().cloned().collect();
-        for scene in scene_map.values_mut() {
-            let mut scene_ok: BTreeSet<String> = state.keys().cloned().collect();
-            for task in &scene.tasks {
-                for r in &task.results {
-                    if r.status != "pass" && r.status != "ignored" {
-                        scene_ok.remove(&r.agent);
-                    }
+                if let (Some(session), Some(run)) = (session, db.runs.get_mut(&run_id)) {
+                    run.sessions
+                        .insert(attribution::session_key(&session), agent_id);
+                }
+                Attribution::Claimed {
+                    agent,
+                    run_id,
+                    method,
                 }
             }
-            scene.passed = scene_ok.len();
-            scene.failed = agents_total.saturating_sub(scene.passed);
-            scene.total = agents_total;
-            scene.status = if scene.passed == agents_total {
-                "pass".to_string()
-            } else if scene.passed == 0 {
-                "fail".to_string()
-            } else {
-                "partial".to_string()
-            };
-            for agent in state.keys() {
-                if !scene_ok.contains(agent) {
-                    global_passing.remove(agent);
-                }
-            }
+            _ => Attribution::Ambiguous(claims.into_iter().map(|c| c.0).collect()),
         }
-
-        let passed_agents = global_passing.len();
-        let overall_status = if passed_agents == agents_total {
-            "pass"
-        } else if passed_agents == 0 && agents_total > 0 {
-            "fail"
-        } else {
-            "partial"
-        };
-
-        let data = ReportData {
-            id: scenario.name.clone(),
-            run_id: run.run_id.clone(),
-            date: now,
-            scenario_name: scenario.name.clone(),
-            status: overall_status.to_string(),
-            total_agents: agents_total,
-            passed_agents,
-            scenes: scene_map.into_values().collect(),
-            expectations: expectation_reports(run),
-        };
-
-        let report = render_report_markdown(&data);
-        Ok(TestingReport {
-            date: now,
-            id: data.id.clone(),
-            report,
-            data,
-        })
     }
 
     /// Loads the scenario files under `dir` (see `moxidize_core::scenario_loader`) and
@@ -651,12 +582,7 @@ impl ProductionService {
         if task.requires_fresh_machine {
             return false;
         }
-        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run
-            .scenario
-            .lab
-            .as_ref()
-            .map(|l| l.agents.clone())
-            .unwrap_or_default();
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.lab_slots();
         db.agents.values().any(|agent| {
             if !agent.role.is_executor() {
                 return false;
@@ -720,15 +646,45 @@ impl ProductionService {
             required_os: None,
             required_agent_id: Some(spawner_id.to_string()),
             binding_key: format!("spawn:{}", task.id),
+            per_machine: Default::default(),
+            max_parallel: Default::default(),
+            lane: Default::default(),
+            machine_variables: Default::default(),
             execution_strategy: SceneExecutionStrategy::Singleton,
             target_environments: Vec::new(),
             requires_fresh_machine: false,
             critical: false,
             ignore_failure: false,
+            retain_installs: false,
             action: TestActionType::SpawnVm,
             parameters,
             scenario_context: None,
             state: TaskState::Pending,
+        }
+    }
+
+    /// Remembers the VM a spawner provisioned so it is released when the run ends.
+    /// A spawn that reports no `vm_id` (the shell-command fallback cannot know it)
+    /// stays unrecorded and is not released.
+    fn record_spawned_vm(
+        db: &mut crate::repository::memory::Database,
+        run_id: &str,
+        task: &AgentTaskResult,
+    ) {
+        let text = |key: &str| {
+            task.parameters
+                .get(key)
+                .and_then(|v| String::try_from(v).ok())
+        };
+        let (Some(vm_id), Some(template_id)) = (text("vm_id"), text("template_id")) else {
+            return;
+        };
+        if let Some(run) = db.runs.get_mut(run_id) {
+            run.spawned_vms.push(SpawnedVm {
+                spawner_id: task.agent.clone(),
+                vm_id,
+                template_id,
+            });
         }
     }
 
@@ -741,71 +697,41 @@ impl ProductionService {
             .get("target_task_id")
             .and_then(|v| u64::try_from(v).ok())
             .map(|v| v as u32);
-        for (run_id, run) in &db.runs {
-            if let Some(task_id) = task_id_hint {
-                if run.scenario.tasks.iter().any(|t| t.id == task_id) {
-                    return Some((run_id.clone(), task_id));
-                }
-            }
-            if let Some(pending) = run
-                .pending_spawns
-                .values()
-                .find(|p| p.spawn_task_id == task.id)
-            {
-                return Some((run_id.clone(), pending.task_id));
+        let run = db.runs.get(&task.run_id)?;
+        if let Some(task_id) = task_id_hint {
+            if run.scenario.tasks.iter().any(|t| t.id == task_id) {
+                return Some((task.run_id.clone(), task_id));
             }
         }
-        None
+        run.pending_spawns
+            .values()
+            .find(|p| p.spawn_task_id == task.id)
+            .map(|pending| (task.run_id.clone(), pending.task_id))
     }
 
+    /// The next task of `run_id` for `agent`. With a VM pool, a fresh task goes only to
+    /// the agent of its binding's `Bound` lease, and a pool VM's agent only gets the
+    /// tasks of its own lease.
     fn get_task_from_run(
         db: &crate::repository::memory::Database,
         run_id: &str,
         agent: &ConnectAgent,
+        pool_cfg: Option<&PoolConfig>,
     ) -> Option<AgentTask> {
         let run = db.runs.get(run_id)?;
-        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run
-            .scenario
-            .lab
-            .as_ref()
-            .map(|l| l.agents.clone())
-            .unwrap_or_default();
+        let is_pool_agent = pool_cfg.is_some_and(|cfg| cfg.is_pool_hostname(&agent.hostname));
+        let lab_agent_slots: Vec<LaboratoryAgentSlot> = run.lab_slots();
 
-        // M1: O(1) active scene/phase — front of the pre-sorted pending queue.
-        // Falls back to full scan when the queue is absent (old persisted runs).
-        let (active_scene_id, active_phase) = if !run.pending_queue.is_empty() {
-            let &(s, p, _) = run.pending_queue.first().unwrap();
-            (s, p)
-        } else {
-            // Legacy path for runs that pre-date the pending_queue field.
-            let active_scene_id = run
-                .scenario
-                .tasks
-                .iter()
-                .filter(|t| {
-                    !matching::is_server_action(&t.action) && !matching::has_task_result(run, t.id)
-                })
-                .map(|t| t.scene_id)
-                .min()?;
-            let active_phase = run
-                .scenario
-                .tasks
-                .iter()
-                .filter(|t| {
-                    t.scene_id == active_scene_id
-                        && !matching::is_server_action(&t.action)
-                        && !matching::has_task_result(run, t.id)
-                })
-                .map(|t| t.phase_index)
-                .next()?;
-            (active_scene_id, active_phase)
-        };
+        // Where each part of the run may start: the front of the pending queue for ordinary tasks,
+        // one cursor per machine for the lanes of per-machine scenes (`progress`).
+        let cursors = crate::services::progress::Cursors::of(run);
+        let (active_scene_id, active_phase) = cursors.global()?;
 
         for task in &run.scenario.tasks {
             if matching::is_server_action(&task.action) {
                 continue;
             }
-            if task.scene_id != active_scene_id || task.phase_index != active_phase {
+            if !cursors.is_open(task) {
                 continue;
             }
             if matching::has_task_result(run, task.id) {
@@ -815,7 +741,14 @@ impl ProductionService {
                 if owner != &agent.id {
                     continue;
                 }
-            } else if task.requires_fresh_machine && agent.role.is_executor() {
+            } else if pool_cfg.is_none() && task.requires_fresh_machine && agent.role.is_executor()
+            {
+                continue;
+            }
+            if pool_cfg.is_some()
+                && (task.requires_fresh_machine || is_pool_agent)
+                && pool::bound_agent(db, run_id, &task.binding_key) != Some(agent.id.as_str())
+            {
                 continue;
             }
             // Iterate sequencing: only dispatch this agent's copy of an iterate task once
@@ -905,13 +838,7 @@ impl ProductionService {
                 if run.pending_spawns.contains_key(&task.id) {
                     return None;
                 }
-                let template_id = run
-                    .scenario
-                    .tasks
-                    .iter()
-                    .find(|t| t.id == task.id)
-                    .and_then(|_| None::<String>)
-                    .or_else(|| matching::template_for_os(spawner, &task.required_os))?;
+                let template_id = matching::template_for_os(spawner, &task.required_os)?;
                 Some((task.clone(), template_id))
             })
         };
@@ -940,7 +867,7 @@ fn expectation_reports(run: &ActiveRun) -> Vec<moxidize_core::api::ExpectationRe
     run.scenario
         .tasks
         .iter()
-        .filter(|t| matching::is_server_action(&t.action))
+        .filter(|t| matching::is_expectation(&t.action))
         .map(|t| {
             let action: &str = (&t.action).into();
             let result = run
@@ -1057,6 +984,37 @@ fn render_report_markdown(data: &ReportData) -> String {
     out
 }
 
+/// Most recent archived runs `list_run_summaries` adds to the live ones.
+const ARCHIVED_RUNS_LISTED: usize = 200;
+
+/// A `RunSummary` for a run that is only in the evidence archive.
+fn archived_run_summary(e: &crate::services::evidence::RunIndexEntry) -> super::RunSummary {
+    let state = match e.status.as_str() {
+        "pass" => moxidize_core::api::run::RunState::Completed,
+        "incomplete" => moxidize_core::api::run::RunState::Aborted,
+        _ => moxidize_core::api::run::RunState::Failed,
+    };
+    let total_tasks = e.tasks_passed + e.tasks_failed;
+    let completed_at = if e.created_ms > 0 && e.duration_ms > 0 {
+        e.created_ms + e.duration_ms
+    } else {
+        e.archived_ms
+    };
+    super::RunSummary {
+        run_id: e.run_id.clone(),
+        scenario: e.scenario.clone(),
+        total_tasks,
+        completed_tasks: total_tasks,
+        pending_tasks: 0,
+        state,
+        started_at: e.created_ms,
+        completed_at: Some(completed_at),
+        started_by: e.started_by.clone(),
+        profiles: e.profiles.clone(),
+        ignore_fresh: e.ignore_fresh,
+    }
+}
+
 fn build_run_summary(
     run_id: &str,
     run: &crate::repository::memory::ActiveRun,
@@ -1075,6 +1033,11 @@ fn build_run_summary(
         completed_tasks,
         pending_tasks: total_tasks.saturating_sub(completed_tasks),
         state: run.run_state.clone(),
+        started_at: run.created_at,
+        completed_at: run.completed_at,
+        started_by: run.started_by.clone(),
+        profiles: run.profiles.clone(),
+        ignore_fresh: run.ignore_fresh,
     }
 }
 
@@ -1089,239 +1052,77 @@ pub struct RunOptions {
     /// The name to show in messages and run listings when the scenario being started is a
     /// transient copy (a quick run): the name of the scenario it was copied from.
     pub display_name: Option<String>,
+    /// Clear `requires_fresh_machine` on every scene, for this run only.
+    pub ignore_fresh: bool,
+}
+
+/// Names of the scenes that ask for a fresh machine and run on several machines
+/// (`Broadcast`, `Iterate` or `Percentage` over targets). Each copy is pinned to one
+/// agent at start, which a `VmSpawner` VM never is: without a VM pool these would wait
+/// forever.
+fn fresh_scenes_on_several_machines(scenario: &TestScenario) -> Vec<String> {
+    scenario
+        .scenes
+        .iter()
+        .filter(|scene| scene.execution.requires_fresh_machine)
+        .filter(|scene| {
+            scenario
+                .resolve_scene_machine_targets(scene)
+                .is_some_and(|t| {
+                    !t.environments.is_empty()
+                        && t.effective_strategy() != SceneExecutionStrategy::Singleton
+                })
+        })
+        .map(|scene| scene.name.clone())
+        .collect()
+}
+
+/// With a VM pool: names of the fresh multi-machine scenes that were not expanded into
+/// one copy per pool VM because no registered pool agent matched. Run as is they would
+/// take one VM, silently.
+fn unexpanded_fresh_scenes(
+    calculated: &crate::domains::scenario::CalculatedScenario,
+) -> Vec<String> {
+    let mut names: Vec<String> = calculated
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.requires_fresh_machine
+                && !t.target_environments.is_empty()
+                && t.execution_strategy != SceneExecutionStrategy::Singleton
+                && t.required_agent_id.is_none()
+        })
+        .map(|t| {
+            format!(
+                "'{}'",
+                calculated
+                    .scenes
+                    .get(&t.scene_id)
+                    .cloned()
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    names.dedup();
+    names
+}
+
+/// Clears `requires_fresh_machine` on every scene; returns how many scenes had it set.
+pub fn clear_fresh_machine(scenario: &mut TestScenario) -> usize {
+    let mut cleared = 0;
+    for scene in &mut scenario.scenes {
+        if scene.execution.requires_fresh_machine {
+            scene.execution.requires_fresh_machine = false;
+            cleared += 1;
+        }
+    }
+    cleared
 }
 
 /// What was applied to a run, for the record.
 pub(super) struct AppliedValues {
     pub profiles: Vec<String>,
     pub values: std::collections::BTreeMap<String, String>,
-}
-
-impl ProductionService {
-    /// Replaces the profiles the server offers (startup and reload).
-    pub fn set_profiles(&self, set: moxidize_core::profile::ProfileSet) {
-        *self.profiles.write().unwrap_or_else(|p| p.into_inner()) = set;
-    }
-
-    /// Applies `default_profiles`, the run's profiles and its explicit overrides to the
-    /// working copy of the scenario, then checks `required_variables`.
-    fn apply_run_values(
-        &self,
-        scenario: &mut TestScenario,
-        lab_id: Option<&str>,
-        opts: &RunOptions,
-    ) -> MoxidizeResult<AppliedValues> {
-        use moxidize_core::profile::{apply_profiles, apply_values, OsBuckets};
-        let names: Vec<String> = scenario
-            .default_profiles
-            .iter()
-            .chain(opts.profiles.iter())
-            .cloned()
-            .collect();
-        let set = self.profiles.read().unwrap_or_else(|p| p.into_inner());
-        let chain = set.resolve(&names).map_err(|e| {
-            MoxidizeError::InvalidInput(format!("Scenario '{}': {}", scenario.name, e))
-        })?;
-        apply_profiles(scenario, lab_id, &chain);
-        let mut values = std::collections::BTreeMap::new();
-        for p in &chain {
-            values.extend(p.text_variables());
-        }
-
-        let mut vars = moxidize_core::variables::ScenarioVariables::default();
-        for (k, v) in &opts.variable_overrides {
-            vars.global.insert(k, TestParameter::Text(v.clone()));
-            values.insert(k.clone(), v.clone());
-        }
-        let mut params = moxidize_core::parameters::ScenarioParameters::default();
-        for (k, v) in &opts.parameter_overrides {
-            params.global.insert(k, TestParameter::Text(v.clone()));
-        }
-        apply_values(scenario, lab_id, &vars, &params);
-
-        let merged =
-            scenario.merge_variables_with_lab(scenario.get_laboratory(lab_id.unwrap_or("")));
-        let missing: Vec<&String> = scenario
-            .required_variables
-            .iter()
-            .filter(|name| {
-                !merged
-                    .buckets()
-                    .iter()
-                    .any(|b| b.contains_key(name.as_str()))
-            })
-            .collect();
-        if !missing.is_empty() {
-            return Err(MoxidizeError::InvalidInput(format!(
-                "Scenario '{}' needs a value for: {}.\nPass a profile (--profile NAME; available: {}) or --var NAME=VALUE.",
-                scenario.name,
-                missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                match set.names().join(", ") {
-                    n if n.is_empty() => "none".to_string(),
-                    n => n,
-                }
-            )));
-        }
-        for p in crate::domains::scenario::unresolved_references(scenario, &merged) {
-            log::warn!("Scenario '{}': {}", scenario.name, p);
-        }
-        Ok(AppliedValues {
-            profiles: names,
-            values: crate::domains::scenario::mask_secret_values(values),
-        })
-    }
-
-    /// Starts a run. `opts` carries what the caller chose on top of the template: profiles
-    /// (after the scenario's `default_profiles`) and explicit overrides, which win over both.
-    fn start_run(
-        &self,
-        scenario: String,
-        lab_id: Option<String>,
-        opts: RunOptions,
-    ) -> MoxidizeResult<String> {
-        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        let mut scenario_def = db
-            .scenarios
-            .get(&scenario)
-            .ok_or_else(|| MoxidizeError::NotFound("not found".to_string()))?
-            .clone();
-        if let Some(name) = &opts.display_name {
-            scenario_def.name = name.clone();
-        }
-        let lab_id_str = lab_id.as_deref();
-        if lab_id_str.is_some() && scenario_def.get_laboratory(lab_id_str.unwrap()).is_none() {
-            return Err(MoxidizeError::Other(format!(
-                "Laboratory '{}' not found in scenario '{}'",
-                lab_id_str.unwrap(),
-                scenario
-            )));
-        }
-        let applied = self.apply_run_values(&mut scenario_def, lab_id_str, &opts)?;
-        let undefined = crate::domains::scenario::unknown_custom_actions(&scenario_def);
-        if !undefined.is_empty() {
-            return Err(MoxidizeError::InvalidInput(format!(
-                "Scenario '{}' uses actions it does not define: {}. Declare them under `actions:` or fix the name.",
-                scenario_def.name,
-                undefined.join(", ")
-            )));
-        }
-
-        // H6: Validate that every required lab slot has at least one connected agent.
-        if let Some(lab) = scenario_def.get_laboratory(lab_id_str.unwrap_or("")) {
-            for slot in lab.agents.iter().filter(|s| s.required) {
-                let any_match = db
-                    .agents
-                    .values()
-                    .any(|agent| matching::matches_agent_slot(agent, slot));
-                if !any_match {
-                    let slot_desc = format!(
-                        "role={:?}{}{}{}",
-                        slot.role,
-                        if let Some(os) = &slot.os {
-                            format!(" os={:?}", os)
-                        } else {
-                            String::new()
-                        },
-                        if let Some(arch) = &slot.arch {
-                            format!(" arch={:?}", arch)
-                        } else {
-                            String::new()
-                        },
-                        if !slot.tags.is_empty() {
-                            format!(" tags=[{}]", slot.tags.join(","))
-                        } else {
-                            String::new()
-                        },
-                    );
-                    return Err(MoxidizeError::InvalidInput(format!(
-                        "No connected agent satisfies required lab slot: {}",
-                        slot_desc
-                    )));
-                }
-            }
-        }
-
-        // M5: Validate required action parameters against the merged (scenario + lab) param set.
-        let merged_params = scenario_def
-            .merge_parameters_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
-        crate::domains::scenario::validate_scenario(&scenario_def, &merged_params)?;
-
-        // Fail now, naming the file, instead of after the agent's first download.
-        if let Some(dir) = &self.workspace_dir {
-            let lab_files = scenario_def
-                .get_laboratory(lab_id_str.unwrap_or(""))
-                .map(|l| l.files.clone())
-                .unwrap_or_default();
-            let oses: Vec<Os> = db
-                .agents
-                .values()
-                .filter(|a| a.role.is_executor())
-                .map(|a| a.os.clone())
-                .collect();
-            let variables = scenario_def
-                .merge_variables_with_lab(scenario_def.get_laboratory(lab_id_str.unwrap_or("")));
-            let missing = crate::domains::scenario::missing_files(
-                &scenario_def,
-                &merged_params,
-                &variables,
-                &lab_files,
-                &oses,
-                |name| crate::paths::find_in_workspace(dir, name).is_some(),
-            );
-            if !missing.is_empty() {
-                return Err(MoxidizeError::InvalidInput(format!(
-                    "Scenario '{}' cannot start, upload these files first:\n{}",
-                    scenario_def.name,
-                    missing.join("\n")
-                )));
-            }
-        }
-
-        let run_id = format!(
-            "run-{}-{}-{}",
-            scenario,
-            lab_id.as_deref().unwrap_or("default"),
-            now_milliseconds()
-        );
-        let calculated = matching::build_calculated_scenario(&scenario_def, &db.agents, lab_id_str);
-
-        let pending_build_names: Vec<String> =
-            scenario_def.builds.iter().map(|b| b.name.clone()).collect();
-        for build in &scenario_def.builds {
-            db.pending_builds.push(Self::build_task_from_config(build));
-        }
-
-        // M1: pre-build dispatch queue so active scene/phase lookup is O(1).
-        // Server-evaluated expectations are included: a phase waits for them.
-        let pending_queue: std::collections::BTreeSet<(u32, u32, u32)> = calculated
-            .tasks
-            .iter()
-            .map(|t| (t.scene_id, t.phase_index, t.id))
-            .collect();
-
-        db.runs.insert(
-            run_id.clone(),
-            ActiveRun {
-                run_id: run_id.clone(),
-                trace_id: crate::utils::generate_trace_id(),
-                scenario: calculated,
-                active_trigger_run: None,
-                pending_build_names,
-                created_at: now_milliseconds(),
-                pending_queue,
-                profiles: applied.profiles,
-                profile_values: applied.values,
-                log_start: self
-                    .log_dir
-                    .as_deref()
-                    .map(archive::log_sizes)
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
-        );
-        db.save();
-        Ok(run_id)
-    }
 }
 
 impl ServerServices for ProductionService {
@@ -1335,6 +1136,7 @@ impl ServerServices for ProductionService {
     }
 
     fn register_new_agent(&self, mut info: ConnectAgent) {
+        let pool_cfg = self.vm_pool();
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let is_reconnect = db.registered_agents.contains_key(&info.id);
         if !is_reconnect && info.role.is_executor() {
@@ -1345,7 +1147,9 @@ impl ServerServices for ProductionService {
         if let Some(role_config) = matching::resolve_role_runtime_config(&info.role) {
             matching::apply_role_runtime_config_to_agent(&mut info, &role_config);
         }
-        if info.role.is_executor() {
+        // A pending spawn goes to whichever executor registers next, which with a pool
+        // could be any agent reconnecting: the pool has no pending spawns of its own.
+        if info.role.is_executor() && pool_cfg.is_none() {
             Self::reserve_pending_spawn_for_tester(&mut db, &info);
         }
 
@@ -1378,10 +1182,17 @@ impl ServerServices for ProductionService {
             // reservations, hand them over — otherwise those tasks are reserved to
             // an id that will never reconnect, and the scenario queue is stuck
             // forever waiting on them (see `get_task_from_run`'s ownership filter).
+            // A pool VM's work is all leased, and the lease decides when it may move to
+            // a new identity of the VM (`vm_pool::on_agent_registered`: grace period,
+            // never to a rival): no adoption by hostname here.
+            let pool_hostname = pool_cfg
+                .as_deref()
+                .is_some_and(|cfg| cfg.is_pool_hostname(&info.hostname));
             let previous_ids: Vec<String> = db
                 .registered_agents
                 .iter()
                 .filter(|(id, a)| id.as_str() != info.id && a.hostname == info.hostname)
+                .filter(|_| !pool_hostname)
                 .map(|(id, _)| id.clone())
                 .collect();
             if !previous_ids.is_empty() {
@@ -1422,7 +1233,10 @@ impl ServerServices for ProductionService {
         }
 
         db.registered_agents.insert(info.id.clone(), info.clone());
-        db.agents.insert(info.id.clone(), info);
+        db.agents.insert(info.id.clone(), info.clone());
+        if let Some(cfg) = &pool_cfg {
+            pool::on_agent_registered(&mut db, cfg, &info, now_milliseconds());
+        }
         db.save();
     }
 
@@ -1467,6 +1281,7 @@ impl ServerServices for ProductionService {
 
     #[tracing::instrument(skip(self), fields(agent_id = agent))]
     fn get_next_task_for_agent(&self, agent: &str) -> Option<AgentTask> {
+        let pool_cfg = self.vm_pool();
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         let requesting_agent = db.agents.get(agent)?.clone();
         if requesting_agent.role.is_builder() {
@@ -1474,10 +1289,19 @@ impl ServerServices for ProductionService {
         }
 
         if requesting_agent.role == AgentRole::VmSpawner {
+            // The pool serves fresh scenes: no VmSpawner is asked for a VM.
+            if pool_cfg.is_some() {
+                return None;
+            }
             // Fail any pending spawns whose timeout has elapsed before we look for new work.
             lifecycle::expire_pending_spawns(&mut db);
             // L3: Sort runs by priority descending so higher-priority runs get VMs first.
-            let mut run_ids: Vec<String> = db.runs.keys().cloned().collect();
+            let mut run_ids: Vec<String> = db
+                .runs
+                .iter()
+                .filter(|(_, r)| r.run_state == RunState::Running)
+                .map(|(id, _)| id.clone())
+                .collect();
             run_ids.sort_by(|a, b| {
                 let a_pri = db.runs.get(a).map(|r| r.priority).unwrap_or(0);
                 let b_pri = db.runs.get(b).map(|r| r.priority).unwrap_or(0);
@@ -1503,6 +1327,7 @@ impl ServerServices for ProductionService {
             &mut db,
             self.log_dir.as_deref(),
             &self.profiles.read().unwrap_or_else(|p| p.into_inner()),
+            pool_cfg.as_deref(),
         );
         let active_runs = db.agent_runs.get(agent).cloned().unwrap_or_default();
         let mut all_run_ids: Vec<String> = db.runs.keys().cloned().collect();
@@ -1515,14 +1340,14 @@ impl ServerServices for ProductionService {
         });
 
         for run_id in &all_run_ids {
-            if db
-                .runs
-                .get(run_id.as_str())
-                .is_some_and(|r| !r.pending_build_names.is_empty())
-            {
+            if db.runs.get(run_id.as_str()).is_some_and(|r| {
+                r.run_state != RunState::Running || !r.pending_build_names.is_empty()
+            }) {
                 continue;
             }
-            if let Some(mut task) = Self::get_task_from_run(&db, run_id, &requesting_agent) {
+            if let Some(mut task) =
+                Self::get_task_from_run(&db, run_id, &requesting_agent, pool_cfg.as_deref())
+            {
                 task.agent = agent.to_string();
                 let rid = run_id.clone();
                 db.agent_runs
@@ -1537,7 +1362,18 @@ impl ServerServices for ProductionService {
                     let lab = run.scenario.lab.as_ref();
                     moxidize_core::tasks::TaskScenarioContext {
                         parameters: run.scenario.scenario.merge_parameters_with_lab(lab),
-                        variables: run.scenario.scenario.merge_variables_with_lab(lab),
+                        // This machine's own variables (its environment's) win over the run's.
+                        variables: run
+                            .scenario
+                            .scenario
+                            .merge_variables_with_lab(lab)
+                            // Values earlier tasks saved, then this machine's own on top.
+                            .overlay_text(&crate::services::run_variables::text_values(
+                                run,
+                                Some(agent),
+                            ))
+                            .overlay_text(&task.machine_variables)
+                            .resolve_references(),
                         custom_actions: run.scenario.scenario.actions.clone(),
                     }
                 });
@@ -1554,6 +1390,7 @@ impl ServerServices for ProductionService {
                     }
                     run.pending_spawns.remove(&task.id);
                 }
+                db.pending_run_cleanup.remove(agent);
                 return Some(task);
             }
             if active_runs.contains(run_id) {
@@ -1564,6 +1401,11 @@ impl ServerServices for ProductionService {
             }
         }
         None
+    }
+
+    fn take_run_cleanup(&self, agent: &str) -> bool {
+        let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        db.pending_run_cleanup.remove(agent)
     }
 
     fn upload_artifact(&self, name: &str, _location: &str) {
@@ -1611,6 +1453,23 @@ impl ServerServices for ProductionService {
             lab_id,
             RunOptions {
                 profiles,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn start_scenario_ignoring_fresh(
+        &self,
+        scenario: String,
+        lab_id: Option<String>,
+        profiles: Vec<String>,
+    ) -> MoxidizeResult<String> {
+        self.start_run(
+            scenario,
+            lab_id,
+            RunOptions {
+                profiles,
+                ignore_fresh: true,
                 ..Default::default()
             },
         )
@@ -1680,7 +1539,11 @@ impl ServerServices for ProductionService {
         };
 
         let source_name = scenario.name.clone();
-        let transient_name = format!("quickrun-{}", crate::utils::now_milliseconds());
+        let transient_name = format!(
+            "{}{}",
+            lifecycle::QUICK_RUN_PREFIX,
+            crate::utils::now_milliseconds()
+        );
         scenario.name = transient_name.clone();
         let remote_server_url = config.remote_server_url.clone();
         {
@@ -1695,6 +1558,7 @@ impl ServerServices for ProductionService {
                 parameter_overrides: config.parameter_overrides.clone(),
                 variable_overrides: config.variable_overrides.clone(),
                 display_name: Some(source_name.clone()),
+                ignore_fresh: config.ignore_fresh,
             },
         )?;
         {
@@ -1714,10 +1578,8 @@ impl ServerServices for ProductionService {
         }
         // A stopped run is evidence too: archive it before it leaves memory.
         self.archive_stopped(&mut db, Some(run_id));
+        lifecycle::end_run(&mut db, run_id, RunState::Aborted);
         db.runs.remove(run_id);
-        for runs in db.agent_runs.values_mut() {
-            runs.remove(run_id);
-        }
         db.agent_runs.retain(|_, runs| !runs.is_empty());
         db.save();
         Ok(())
@@ -1757,8 +1619,13 @@ impl ServerServices for ProductionService {
     fn stop_testing_scenario(&self) -> MoxidizeResult<()> {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         self.archive_stopped(&mut db, None);
+        let run_ids: Vec<String> = db.runs.keys().cloned().collect();
+        for run_id in run_ids {
+            lifecycle::end_run(&mut db, &run_id, RunState::Aborted);
+        }
         db.runs.clear();
         db.agent_runs.clear();
+        db.save();
         Ok(())
     }
 
@@ -1881,6 +1748,68 @@ impl ServerServices for ProductionService {
     fn set_task_as_executed(&self, task: AgentTaskResult) {
         let mut db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
         Self::record_result(&mut db, task);
+    }
+
+    fn attribute_request(&self, peer_ip: &str, request: &mock::MockRequest) -> Attribution {
+        self.attribute_with(peer_ip, request, attribution::run_script)
+    }
+
+    fn mock_runs_for_agent(&self, agent: &str) -> Vec<String> {
+        let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        db.agent_runs
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                db.runs.get(*id).is_some_and(|r| {
+                    r.run_state == RunState::Running && r.scenario.mock_mode != mock::MockMode::Off
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn mock_decision(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        request: &mock::MockRequest,
+    ) -> Option<(mock::MockMode, mock::MockDecision)> {
+        self.mock_decision_with(agent, run_id, request, |name| {
+            self.mock_files.load(self.workspace_dir.as_deref()?, name)
+        })
+    }
+
+    fn mock_patch(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        request: &mock::MockRequest,
+        reply: &mock::UpstreamReply,
+    ) -> Option<Result<(Vec<String>, mock::UpstreamReply), mock::PatchFailure>> {
+        let mut guard = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
+        let db = &mut *guard;
+        let run_id = Self::mock_run_id(db, agent, run_id)?;
+        let agent = db.agents.get(agent)?.clone();
+        let run = db.runs.get_mut(&run_id)?;
+        if run.scenario.mock_mode == mock::MockMode::Off {
+            return None;
+        }
+        // Where this machine is (its lane's cursor in a per-machine scene, else the run's).
+        let (scene, phase) = crate::services::progress::Cursors::of(run)
+            .position_of(&agent.id)
+            .unwrap_or_default();
+        let ctx = mock::MockContext {
+            agent: &agent,
+            run_id: &run_id,
+            scene,
+            phase,
+        };
+        match mock::patch_reply(&mut run.mocks, request, &ctx, reply) {
+            Ok(None) => None,
+            Ok(Some(done)) => Some(Ok(done)),
+            Err(failure) => Some(Err(failure)),
+        }
     }
 
     fn observe_exchange(&self, agent: &str, exchange: ObservedExchange) -> Vec<ExpectationResult> {
@@ -2156,32 +2085,12 @@ impl ServerServices for ProductionService {
                         .get(agent_id.as_str())
                         .map(|a| a.hostname.clone())
                         .unwrap_or_default();
-                    let (status, error) = match &result.result {
-                        Ok(_) => ("pass".to_string(), None),
-                        Err(e) => ("fail".to_string(), Some(e.to_string())),
-                    };
-                    let duration = if result.start > 0 && result.end > 0 {
-                        Some(result.end - result.start)
-                    } else {
-                        None
-                    };
-                    results.push(moxidize_core::api::TaskAgentResult {
-                        agent: agent_id.clone(),
+                    results.push(report::task_agent_result(
+                        agent_id,
                         hostname,
-                        status,
-                        error,
-                        start_ms: if result.start > 0 {
-                            Some(result.start)
-                        } else {
-                            None
-                        },
-                        end_ms: if result.end > 0 {
-                            Some(result.end)
-                        } else {
-                            None
-                        },
-                        duration_ms: duration,
-                    });
+                        task.ignore_failure,
+                        Some(result),
+                    ));
                 }
             }
             let task_state = if results.is_empty() {
@@ -2223,10 +2132,26 @@ impl ServerServices for ProductionService {
 
     fn list_run_summaries(&self) -> Vec<super::RunSummary> {
         let db = self.repo.db().lock().unwrap_or_else(|p| p.into_inner());
-        db.runs
+        let mut summaries: Vec<super::RunSummary> = db
+            .runs
             .iter()
             .map(|(run_id, run)| build_run_summary(run_id, run))
-            .collect()
+            .collect();
+        // Finished runs leave memory minutes after archiving: list the newest archived ones
+        // too, so the CLI still shows the last runs.
+        if let Some(store) = &self.evidence {
+            let live: std::collections::BTreeSet<&str> =
+                db.runs.keys().map(|k| k.as_str()).collect();
+            summaries.extend(
+                store
+                    .list()
+                    .iter()
+                    .filter(|e| !live.contains(e.run_id.as_str()))
+                    .take(ARCHIVED_RUNS_LISTED)
+                    .map(archived_run_summary),
+            );
+        }
+        summaries
     }
 
     fn agent_has_reserved_task(&self, agent_id: &str) -> bool {
@@ -2292,1738 +2217,4 @@ fn parse_inline_scenario(inline: &str) -> MoxidizeResult<TestScenario> {
 }
 
 #[cfg(test)]
-mod tst {
-    use std::sync::{Arc, Mutex};
-
-    use moxidize_core::{
-        action::TestActionType,
-        api::agent::{
-            ActiveVm, AgentCapabilities, AgentRole, Arch, ConnectAgent, Os, RoleRuntimeConfig,
-            SoftwareVersion, SoftwareVersionReport, VmRestoreRequest, VmSpawnTemplateConfig,
-            VmStatus, VmTemplate,
-        },
-        err::MoxidizeError,
-        parameters::{TestParameter, TestParameters},
-        scenario::{LaboratoryAgentSlot, LaboratoryConfig, SceneExecutionStrategy, TestScenario},
-        tasks::{AgentTask, AgentTaskResult, TaskState},
-    };
-
-    use crate::{
-        domains::scenario::CalculatedScenario,
-        repository::memory::{ActiveRun, Database, VmSpawnerState},
-    };
-
-    use super::{ProductionService, ServerServices};
-
-    const TEST_RUN_ID: &str = "test-run";
-
-    // A current-thread Tokio runtime kept alive for the duration of each test thread.
-    // ProductionService::new() calls tokio::spawn; without an active runtime it panics.
-    thread_local! {
-        static TEST_RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-    }
-
-    fn mk_service(tasks: Vec<AgentTask>) -> ProductionService {
-        TEST_RT.with(|rt| {
-            let _guard = rt.enter();
-            let db = Arc::new(Mutex::new(Database::default()));
-            {
-                let mut db_guard = db.lock().unwrap();
-                db_guard.runs.insert(
-                    TEST_RUN_ID.to_string(),
-                    ActiveRun {
-                        run_id: TEST_RUN_ID.to_string(),
-                        scenario: CalculatedScenario {
-                            name: "test".into(),
-                            remote_server: None,
-                            scenes: Default::default(),
-                            tasks,
-                            scenario: TestScenario::default(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                );
-            }
-            let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-            ProductionService::new(crate::repository::memory::MemoryRepository::new(
-                &db, &scenarios,
-            ))
-        })
-    }
-
-    fn mk_task(id: u32, requires_fresh_machine: bool) -> AgentTask {
-        AgentTask {
-            id,
-            run_id: TEST_RUN_ID.to_string(),
-            trace_id: String::new(),
-            scene_id: 0,
-            phase_index: 0,
-            agent: String::new(),
-            limit: 1000,
-            preparation: false,
-            required_role: AgentRole::RunExecutor,
-            required_os: Some(Os::Windows),
-            required_agent_id: None,
-            binding_key: "scene:0".into(),
-            execution_strategy: SceneExecutionStrategy::Singleton,
-            target_environments: Vec::new(),
-            requires_fresh_machine,
-            critical: false,
-            ignore_failure: false,
-            action: TestActionType::Install,
-            parameters: TestParameters::new(),
-            scenario_context: None,
-            state: TaskState::Pending,
-        }
-    }
-
-    #[test]
-    fn should_not_assign_fresh_machine_task_without_reservation() {
-        let service = mk_service(vec![mk_task(1, true)]);
-        service.register_new_agent(ConnectAgent {
-            id: "tester-1".into(),
-            hostname: "tester-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        assert!(service.get_next_task_for_agent("tester-1").is_none());
-    }
-
-    #[test]
-    fn should_adopt_reservation_from_same_hostname_on_reenroll() {
-        // Regression test: an Uninstall-then-reinstall cycle can wipe the agent's
-        // stable id, causing it to self-enroll as a brand new agent. Without
-        // reservation adoption, the task it was mid-executing stays reserved to
-        // the old (now-dead) id forever, and the scenario queue is stuck.
-        let service = mk_service(vec![mk_task(1, false)]);
-        service.register_new_agent(ConnectAgent {
-            id: "old-machine-id".into(),
-            hostname: "workstation-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        // Original identity picks up and gets reserved the only task.
-        let task = service.get_next_task_for_agent("old-machine-id");
-        assert!(task.is_some());
-
-        // Machine reinstalls, wiping its identity, and reconnects under a new id
-        // with the same hostname — it should adopt the orphaned reservation.
-        service.register_new_agent(ConnectAgent {
-            id: "new-machine-id".into(),
-            hostname: "workstation-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        let redispatched = service.get_next_task_for_agent("new-machine-id");
-        assert!(
-            redispatched.is_some(),
-            "new identity should be able to pick up the task orphaned by the old identity"
-        );
-        assert_eq!(redispatched.unwrap().id, 1);
-    }
-
-    #[test]
-    fn should_not_assign_task_to_agent_not_matching_lab_slot() {
-        use std::collections::BTreeMap;
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario = TestScenario::default();
-            let lab = LaboratoryConfig {
-                id: "prod".into(),
-                agents: vec![LaboratoryAgentSlot {
-                    role: AgentRole::RunExecutor,
-                    os: Some(Os::Windows),
-                    tags: vec!["prod".into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let calc =
-                crate::domains::scenario::CalculatedScenario::from_scenario(&scenario, Some(&lab));
-            db_guard.runs.insert(
-                TEST_RUN_ID.into(),
-                ActiveRun {
-                    run_id: TEST_RUN_ID.into(),
-                    scenario: calc,
-                    ..Default::default()
-                },
-            );
-            let mut run = db_guard.runs.get_mut(TEST_RUN_ID).unwrap();
-            run.scenario.tasks.push(AgentTask {
-                id: 1,
-                run_id: TEST_RUN_ID.into(),
-                trace_id: String::new(),
-                scene_id: 0,
-                phase_index: 0,
-                agent: String::new(),
-                limit: 1000,
-                preparation: false,
-                required_role: AgentRole::RunExecutor,
-                required_os: Some(Os::Windows),
-                required_agent_id: None,
-                binding_key: "scene:0".into(),
-                execution_strategy: SceneExecutionStrategy::Singleton,
-                target_environments: Vec::new(),
-                requires_fresh_machine: false,
-                critical: false,
-                ignore_failure: false,
-                action: TestActionType::Install,
-                parameters: TestParameters::new(),
-                scenario_context: None,
-                state: TaskState::Pending,
-            });
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = crate::services::production::ProductionService::new(
-            crate::repository::memory::MemoryRepository::new(&db, &scenarios),
-        );
-
-        service.register_new_agent(ConnectAgent {
-            id: "untagged".into(),
-            hostname: "untagged".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: vec![],
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        assert!(service.get_next_task_for_agent("untagged").is_none());
-
-        service.register_new_agent(ConnectAgent {
-            id: "prod-agent".into(),
-            hostname: "prod-agent".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.2".into(),
-            os_version: String::new(),
-            tags: vec!["prod".into()],
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        assert!(service.get_next_task_for_agent("prod-agent").is_some());
-    }
-
-    #[test]
-    fn should_start_run_with_lab_context() {
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario: TestScenario = serde_yaml::from_str(
-                r#"
-name: lab-run-test
-description: test
-variables: {}
-parameters:
-  version: "1.0"
-actions: []
-files: []
-scene_preparation: {}
-scenes: []
-laboratories:
-  - id: staging
-    overrides:
-      version: "2.0"
-"#,
-            )
-            .unwrap();
-            db_guard.scenarios.insert(scenario.name.clone(), scenario);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = crate::services::production::ProductionService::new(
-            crate::repository::memory::MemoryRepository::new(&db, &scenarios),
-        );
-
-        let run_id = service
-            .start_scenario_with_lab("lab-run-test".into(), Some("staging".into()))
-            .unwrap();
-        let db_guard = db.lock().unwrap();
-        let run = db_guard.runs.get(&run_id).unwrap();
-        assert_eq!(run.scenario.lab_id, Some("staging".into()));
-        assert!(run.scenario.lab.is_some());
-    }
-
-    #[test]
-    fn should_start_run_without_lab_for_backward_compat() {
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario: TestScenario = serde_yaml::from_str(
-                r#"
-name: no-lab-test
-description: test
-variables: {}
-parameters: {}
-actions: []
-files: []
-scene_preparation: {}
-scenes: []
-"#,
-            )
-            .unwrap();
-            db_guard.scenarios.insert(scenario.name.clone(), scenario);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = crate::services::production::ProductionService::new(
-            crate::repository::memory::MemoryRepository::new(&db, &scenarios),
-        );
-
-        let run_id = service
-            .start_scenario_with_lab("no-lab-test".into(), None)
-            .unwrap();
-        let db_guard = db.lock().unwrap();
-        let run = db_guard.runs.get(&run_id).unwrap();
-        assert_eq!(run.scenario.lab_id, None);
-        assert!(run.scenario.lab.is_none());
-    }
-
-    #[test]
-    fn vm_spawner_receives_spawn_task_when_fresh_machine_needed() {
-        let service = mk_service(vec![mk_task(2, true)]);
-        service.register_new_agent(ConnectAgent {
-            id: "spawner-1".into(),
-            hostname: "spawner-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::VmSpawner,
-            capabilities: AgentCapabilities {
-                vm_templates: vec![VmTemplate {
-                    id: "win-template".into(),
-                    os: Os::Windows,
-                    tags: Vec::new(),
-                }],
-                ..Default::default()
-            },
-        });
-
-        let task = service.get_next_task_for_agent("spawner-1").unwrap();
-        assert_eq!(task.action, TestActionType::SpawnVm);
-        assert_eq!(task.required_role, AgentRole::VmSpawner);
-    }
-
-    #[test]
-    fn should_pop_queued_restore_request_for_spawner() {
-        let service = mk_service(vec![]);
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            db.pending_restores
-                .entry("spawner-1".to_string())
-                .or_default()
-                .push_back(VmRestoreRequest {
-                    vm_id: "vm-1".into(),
-                    snapshot_name: "base".into(),
-                });
-        }
-
-        let first = service.next_restore_for_spawner("spawner-1");
-        assert!(matches!(
-            first,
-            Some(VmRestoreRequest { ref vm_id, ref snapshot_name })
-                if vm_id == "vm-1" && snapshot_name == "base"
-        ));
-
-        let second = service.next_restore_for_spawner("spawner-1");
-        assert!(second.is_none());
-    }
-
-    // ROLE_DEFAULT_CONFIGS is process-wide state read by
-    // matching::resolve_role_runtime_config; cargo runs this file's tests on
-    // separate threads by default, so any test touching it must hold this
-    // lock for its whole body (same pattern as agent/src/auth.rs's env tests).
-    static ROLE_CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn with_vm_spawner_role_config<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = ROLE_CONFIG_ENV_LOCK.lock().unwrap();
-        let configs = vec![RoleRuntimeConfig {
-            role: AgentRole::VmSpawner,
-            vm_spawn_templates: vec![
-                VmSpawnTemplateConfig {
-                    id: "win-template-with-snapshot".into(),
-                    os: Os::Windows,
-                    command: "spawn.ps1".into(),
-                    tags: Vec::new(),
-                    base_snapshot: Some("golden".into()),
-                },
-                VmSpawnTemplateConfig {
-                    id: "win-template-no-snapshot".into(),
-                    os: Os::Windows,
-                    command: "spawn.ps1".into(),
-                    tags: Vec::new(),
-                    base_snapshot: None,
-                },
-            ],
-            build_commands: Vec::new(),
-        }];
-        std::env::set_var(
-            "ROLE_DEFAULT_CONFIGS",
-            serde_json::to_string(&configs).unwrap(),
-        );
-        let result = f();
-        std::env::remove_var("ROLE_DEFAULT_CONFIGS");
-        result
-    }
-
-    fn mk_vm_spawner_service_with_freeable_vm(template_id: &str) -> ProductionService {
-        let service = mk_service(vec![mk_task(20, false)]);
-        service.register_new_agent(ConnectAgent {
-            id: "spawner-1".into(),
-            hostname: "spawner-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::VmSpawner,
-            capabilities: AgentCapabilities::default(),
-        });
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            db.vm_pool.insert(
-                "spawner-1".to_string(),
-                VmSpawnerState {
-                    spawner_id: "spawner-1".into(),
-                    max_capacity: 1,
-                    active_vms: vec![ActiveVm {
-                        vm_id: "vm-1".into(),
-                        template_id: template_id.into(),
-                        agent_id: Some(TEST_RUN_ID.to_string()),
-                        status: VmStatus::Ready,
-                    }],
-                },
-            );
-            db.runs
-                .get_mut(TEST_RUN_ID)
-                .unwrap()
-                .reserved_tasks
-                .insert(20, "tester-1".into());
-        }
-        service
-    }
-
-    #[test]
-    fn should_queue_restore_not_deprovision_when_template_has_base_snapshot() {
-        with_vm_spawner_role_config(|| {
-            let service = mk_vm_spawner_service_with_freeable_vm("win-template-with-snapshot");
-            service.set_task_as_executed(AgentTaskResult {
-                id: 20,
-                run_id: TEST_RUN_ID.to_string(),
-                scene_id: 0,
-                phase_index: 0,
-                agent: "tester-1".into(),
-                start: 0,
-                end: 1,
-                limit: 1000,
-                action: TestActionType::Wait,
-                parameters: TestParameters::new(),
-                result: Ok(()),
-            });
-
-            let db = service.repo.db().lock().unwrap();
-            let restores = db
-                .pending_restores
-                .get("spawner-1")
-                .cloned()
-                .unwrap_or_default();
-            assert_eq!(restores.len(), 1);
-            assert_eq!(restores[0].vm_id, "vm-1");
-            assert_eq!(restores[0].snapshot_name, "golden");
-            assert!(db
-                .pending_deprovisions
-                .get("spawner-1")
-                .map(|q| q.is_empty())
-                .unwrap_or(true));
-        });
-    }
-
-    #[test]
-    fn should_still_queue_deprovision_when_template_has_no_base_snapshot() {
-        with_vm_spawner_role_config(|| {
-            let service = mk_vm_spawner_service_with_freeable_vm("win-template-no-snapshot");
-            service.set_task_as_executed(AgentTaskResult {
-                id: 20,
-                run_id: TEST_RUN_ID.to_string(),
-                scene_id: 0,
-                phase_index: 0,
-                agent: "tester-1".into(),
-                start: 0,
-                end: 1,
-                limit: 1000,
-                action: TestActionType::Wait,
-                parameters: TestParameters::new(),
-                result: Ok(()),
-            });
-
-            let db = service.repo.db().lock().unwrap();
-            let deprovisions = db
-                .pending_deprovisions
-                .get("spawner-1")
-                .cloned()
-                .unwrap_or_default();
-            assert_eq!(deprovisions.len(), 1);
-            assert_eq!(deprovisions[0], "vm-1");
-            assert!(db
-                .pending_restores
-                .get("spawner-1")
-                .map(|q| q.is_empty())
-                .unwrap_or(true));
-        });
-    }
-
-    #[test]
-    fn should_reserve_pending_spawn_task_for_new_tester() {
-        let service = mk_service(vec![mk_task(3, true)]);
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            db.runs.get_mut(TEST_RUN_ID).unwrap().pending_spawns.insert(
-                3,
-                crate::repository::memory::PendingSpawnRequest {
-                    task_id: 3,
-                    spawn_task_id: 1_000_000_003,
-                    spawner_id: "spawner-1".into(),
-                    template_id: "win-template".into(),
-                    required_os: Some(Os::Windows),
-                    created_at: 0,
-                },
-            );
-        }
-
-        service.register_new_agent(ConnectAgent {
-            id: "tester-new".into(),
-            hostname: "tester-new".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        let db = service.repo.db().lock().unwrap();
-        let run = db.runs.get(TEST_RUN_ID).unwrap();
-        assert_eq!(
-            run.reserved_tasks.get(&3).map(|v| v.as_str()),
-            Some("tester-new")
-        );
-        assert!(!run.pending_spawns.contains_key(&3));
-    }
-
-    #[test]
-    fn should_fail_task_when_pending_spawn_times_out() {
-        let service = mk_service(vec![mk_task(4, true)]);
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            db.runs.get_mut(TEST_RUN_ID).unwrap().pending_spawns.insert(
-                4,
-                crate::repository::memory::PendingSpawnRequest {
-                    task_id: 4,
-                    spawn_task_id: 1_000_000_004,
-                    spawner_id: "spawner-1".into(),
-                    template_id: "win-template".into(),
-                    required_os: Some(Os::Windows),
-                    created_at: 0,
-                },
-            );
-        }
-        service.register_new_agent(ConnectAgent {
-            id: "spawner-1".into(),
-            hostname: "spawner-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::VmSpawner,
-            capabilities: AgentCapabilities {
-                vm_templates: vec![VmTemplate {
-                    id: "win-template".into(),
-                    os: Os::Windows,
-                    tags: Vec::new(),
-                }],
-                ..Default::default()
-            },
-        });
-
-        assert!(service.get_next_task_for_agent("spawner-1").is_none());
-        let db = service.repo.db().lock().unwrap();
-        let run = db.runs.get(TEST_RUN_ID).unwrap();
-        assert!(!run.pending_spawns.contains_key(&4));
-        let state = run.state.get("spawner-1").unwrap();
-        let result = state.results.get(&4).unwrap();
-        assert!(result.result.is_err());
-    }
-
-    #[test]
-    fn should_fail_waiting_task_when_spawn_task_fails() {
-        let service = mk_service(vec![mk_task(5, true)]);
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            let run = db.runs.get_mut(TEST_RUN_ID).unwrap();
-            run.pending_spawns.insert(
-                5,
-                crate::repository::memory::PendingSpawnRequest {
-                    task_id: 5,
-                    spawn_task_id: 1_000_000_005,
-                    spawner_id: "spawner-1".into(),
-                    template_id: "win-template".into(),
-                    required_os: Some(Os::Windows),
-                    created_at: 0,
-                },
-            );
-            run.reserved_tasks.insert(1_000_000_005, "spawner-1".into());
-        }
-        let mut parameters = TestParameters::new();
-        parameters.insert("target_task_id", TestParameter::U64(5));
-        service.set_task_as_executed(AgentTaskResult {
-            id: 1_000_000_005,
-            run_id: TEST_RUN_ID.to_string(),
-            scene_id: 0,
-            phase_index: 0,
-            agent: "spawner-1".into(),
-            start: 0,
-            end: 1,
-            limit: 60_000,
-            action: TestActionType::SpawnVm,
-            parameters,
-            result: Err(MoxidizeError::Other("hypervisor error".into())),
-        });
-
-        let db = service.repo.db().lock().unwrap();
-        let run = db.runs.get(TEST_RUN_ID).unwrap();
-        assert!(!run.pending_spawns.contains_key(&5));
-        let state = run.state.get("spawner-1").unwrap();
-        let result = state.results.get(&5).unwrap();
-        assert!(result.result.is_err());
-    }
-
-    #[test]
-    fn should_assign_tasks_in_queue_order_for_single_agent() {
-        let service = mk_service(vec![
-            mk_task(10, false),
-            mk_task(11, false),
-            mk_task(12, false),
-        ]);
-        service.register_new_agent(ConnectAgent {
-            id: "tester-queue".into(),
-            hostname: "tester-queue".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        let first = service.get_next_task_for_agent("tester-queue").unwrap();
-        assert_eq!(first.id, 10);
-
-        service.set_task_as_executed(AgentTaskResult {
-            id: first.id,
-            run_id: TEST_RUN_ID.to_string(),
-            scene_id: first.scene_id,
-            phase_index: first.phase_index,
-            agent: "tester-queue".into(),
-            start: 0,
-            end: 1,
-            limit: first.limit,
-            action: first.action,
-            parameters: first.parameters,
-            result: Ok(()),
-        });
-
-        let second = service.get_next_task_for_agent("tester-queue").unwrap();
-        assert_eq!(second.id, 11);
-    }
-
-    #[test]
-    fn should_clear_required_agent_and_reassign_after_remove_agent() {
-        let task = AgentTask {
-            id: 20,
-            run_id: TEST_RUN_ID.to_string(),
-            trace_id: String::new(),
-            scene_id: 1,
-            phase_index: 0,
-            agent: String::new(),
-            limit: 1000,
-            preparation: false,
-            required_role: AgentRole::RunExecutor,
-            required_os: Some(Os::Windows),
-            required_agent_id: Some("agent-a".into()),
-            binding_key: "scene:1:agent:agent-a".into(),
-            execution_strategy: SceneExecutionStrategy::Broadcast,
-            target_environments: Vec::new(),
-            requires_fresh_machine: false,
-            critical: false,
-            ignore_failure: false,
-            action: TestActionType::Install,
-            parameters: TestParameters::new(),
-            scenario_context: None,
-            state: TaskState::Pending,
-        };
-        let service = mk_service(vec![task]);
-
-        service.register_new_agent(ConnectAgent {
-            id: "agent-a".into(),
-            hostname: "agent-a".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        service.register_new_agent(ConnectAgent {
-            id: "agent-b".into(),
-            hostname: "agent-b".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.2".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        service.remove_agent("agent-a").unwrap();
-
-        let reassigned = service.get_next_task_for_agent("agent-b").unwrap();
-        assert_eq!(reassigned.id, 20);
-
-        let db = service.repo.db().lock().unwrap();
-        let run = db.runs.get(TEST_RUN_ID).unwrap();
-        let stored_task = run.scenario.tasks.iter().find(|t| t.id == 20).unwrap();
-        assert_eq!(stored_task.required_agent_id, None);
-        assert_eq!(stored_task.binding_key, "scene:1");
-        assert!(!db.registered_agents.contains_key("agent-a"));
-    }
-
-    #[test]
-    fn should_remove_scene_binding_and_requeue_for_other_agent() {
-        let service = mk_service(vec![mk_task(30, false)]);
-        service.register_new_agent(ConnectAgent {
-            id: "agent-a".into(),
-            hostname: "agent-a".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        service.register_new_agent(ConnectAgent {
-            id: "agent-b".into(),
-            hostname: "agent-b".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.2".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        {
-            let mut db = service.repo.db().lock().unwrap();
-            let run = db.runs.get_mut(TEST_RUN_ID).unwrap();
-            run.scene_agents.insert("scene:0".into(), "agent-a".into());
-        }
-
-        service.remove_agent("agent-a").unwrap();
-        let next = service.get_next_task_for_agent("agent-b").unwrap();
-        assert_eq!(next.id, 30);
-    }
-
-    #[test]
-    fn should_store_reported_versions_for_detector() {
-        let service = mk_service(Vec::new());
-        let inserted = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 1,
-                    observed_at: 123,
-                    versions: vec![SoftwareVersion {
-                        software: "MyApp".into(),
-                        version: "1.2.3".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(inserted[0].software, "myapp");
-
-        let db = service.repo.db().lock().unwrap();
-        let v = db
-            .software_versions
-            .get("detector-1")
-            .and_then(|m| m.get("myapp"))
-            .cloned()
-            .unwrap();
-        assert_eq!(v.version, "1.2.3");
-    }
-
-    #[test]
-    fn should_ignore_duplicate_or_older_report_id() {
-        let service = mk_service(Vec::new());
-        let first = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 5,
-                    observed_at: 1,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "2.0.0".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(first.len(), 1);
-
-        let dup = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 5,
-                    observed_at: 2,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "2.0.1".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert!(dup.is_empty());
-
-        let db = service.repo.db().lock().unwrap();
-        let v = db
-            .software_versions
-            .get("detector-1")
-            .and_then(|m| m.get("myapp"))
-            .cloned()
-            .unwrap();
-        assert_eq!(v.version, "2.0.0");
-    }
-
-    #[test]
-    fn should_resolve_triggered_environments_on_matching_version() {
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario: TestScenario = serde_yaml::from_str(
-                r#"
-name: Triggered Scenario
-description: Trigger test
-variables: {}
-parameters: {}
-scene_preparation: {}
-actions: []
-files: []
-triggers:
-  - software: myapp
-    version_allowlist:
-      - "1.2.*"
-    environment_matrix:
-      - version_pattern: "1.2.*"
-        environments:
-          - name: windows-lts
-            os: Windows
-            role: Tester
-scenes: []
-"#,
-            )
-            .unwrap();
-            db_guard.scenarios.insert(scenario.name.clone(), scenario);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
-            &db, &scenarios,
-        ));
-
-        let inserted = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 10,
-                    observed_at: 1,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "1.2.7".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(inserted.len(), 1);
-
-        let db = service.repo.db().lock().unwrap();
-        assert_eq!(db.triggered_scenarios.len(), 1);
-        assert_eq!(db.triggered_scenarios[0].scenario, "Triggered Scenario");
-        assert_eq!(
-            db.triggered_scenarios[0].environments,
-            vec!["windows-lts".to_string()]
-        );
-        assert_eq!(db.pending_trigger_runs.len(), 1);
-        assert_eq!(db.pending_trigger_runs[0].environment, "windows-lts");
-    }
-
-    #[test]
-    fn should_activate_triggered_run_when_server_is_idle() {
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario: TestScenario = serde_yaml::from_str(
-                r#"
-name: Triggered Scenario
-description: Trigger test
-variables: {}
-parameters: {}
-scene_preparation: {}
-actions: []
-files: []
-triggers:
-  - software: myapp
-    version_allowlist:
-      - "1.2.*"
-    environment_matrix:
-      - version_pattern: "1.2.*"
-        environments:
-          - name: windows-lts
-            os: Windows
-            role: Tester
-scenes:
-  - name: Install Scene
-    execution:
-      os: Windows
-      requires_fresh_machine: false
-    phases:
-      - Install
-"#,
-            )
-            .unwrap();
-            db_guard.scenarios.insert(scenario.name.clone(), scenario);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
-            &db, &scenarios,
-        ));
-
-        service.register_new_agent(ConnectAgent {
-            id: "tester-1".into(),
-            hostname: "tester-1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: Vec::new(),
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        let inserted = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 10,
-                    observed_at: 1,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "1.2.7".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(inserted.len(), 1);
-
-        let task = service.get_next_task_for_agent("tester-1").unwrap();
-        assert_eq!(task.action, TestActionType::Install);
-        assert_eq!(task.required_os, Some(Os::Windows));
-        assert_eq!(task.required_role, AgentRole::RunExecutor);
-
-        let db = service.repo.db().lock().unwrap();
-        assert!(db.runs.values().any(|r| r.active_trigger_run.is_some()));
-        assert!(db.pending_trigger_runs.is_empty());
-        let run = db
-            .runs
-            .values()
-            .find(|r| r.active_trigger_run.is_some())
-            .unwrap();
-        assert!(run.created_at > 0, "timeouts need a creation time");
-        assert!(
-            !run.pending_queue.is_empty(),
-            "the phase queue must be built"
-        );
-        let version = run
-            .scenario
-            .scenario
-            .parameters
-            .global
-            .get("trigger_version");
-        assert!(matches!(version, Some(TestParameter::Text(v)) if v == "1.2.7"));
-    }
-
-    #[test]
-    fn should_not_enqueue_same_trigger_inside_cooldown_window() {
-        let db = Arc::new(Mutex::new(Database::default()));
-        {
-            let mut db_guard = db.lock().unwrap();
-            let scenario: TestScenario = serde_yaml::from_str(
-                r#"
-name: Triggered Scenario
-description: Trigger test
-variables: {}
-parameters: {}
-scene_preparation: {}
-actions: []
-files: []
-triggers:
-  - software: myapp
-    cooldown: 300s
-    version_allowlist:
-      - "1.2.*"
-    environment_matrix:
-      - version_pattern: "1.2.*"
-        environments:
-          - name: windows-lts
-            os: Windows
-            role: Tester
-scenes: []
-"#,
-            )
-            .unwrap();
-            db_guard.scenarios.insert(scenario.name.clone(), scenario);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
-            &db, &scenarios,
-        ));
-
-        let first = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 1,
-                    observed_at: 1,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "1.2.7".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(first.len(), 1);
-
-        let second = service
-            .report_agent_versions(
-                "detector-1",
-                SoftwareVersionReport {
-                    report_id: 2,
-                    observed_at: 2,
-                    versions: vec![SoftwareVersion {
-                        software: "myapp".into(),
-                        version: "1.2.7".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(second.len(), 1);
-
-        let db = service.repo.db().lock().unwrap();
-        assert_eq!(db.triggered_scenarios.len(), 1);
-        assert_eq!(db.pending_trigger_runs.len(), 1);
-    }
-
-    #[test]
-    fn quick_run_rejects_oversized_inline_scenario() {
-        let service = mk_service(Vec::new());
-        let big = "x".repeat(super::MAX_INLINE_SCENARIO_BYTES + 1);
-        let result = service.quick_run(moxidize_core::api::user_actions::QuickRunConfig {
-            inline_scenario: Some(big),
-            ..Default::default()
-        });
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("byte limit"));
-    }
-
-    #[test]
-    fn quick_run_rejects_too_many_parameter_overrides() {
-        let service = mk_service(Vec::new());
-        let overrides: std::collections::BTreeMap<String, String> = (0
-            ..=super::MAX_OVERRIDE_ENTRIES)
-            .map(|i| (format!("key{i}"), "v".into()))
-            .collect();
-        let result = service.quick_run(moxidize_core::api::user_actions::QuickRunConfig {
-            parameter_overrides: overrides,
-            ..Default::default()
-        });
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("exceeds limit"));
-    }
-
-    #[test]
-    fn quick_run_rejects_oversized_override_value() {
-        let service = mk_service(Vec::new());
-        let big_value = "v".repeat(super::MAX_OVERRIDE_VALUE_LEN + 1);
-        let mut overrides = std::collections::BTreeMap::new();
-        overrides.insert("key".to_string(), big_value);
-        let result = service.quick_run(moxidize_core::api::user_actions::QuickRunConfig {
-            parameter_overrides: overrides,
-            ..Default::default()
-        });
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("byte limit"));
-    }
-
-    #[test]
-    fn should_recover_scenarios_after_read_lock_poisoning() {
-        let known_name = "known-scenario";
-        let scenarios = Arc::new(std::sync::RwLock::new(vec![TestScenario {
-            name: known_name.to_string(),
-            ..Default::default()
-        }]));
-
-        let poison_scenarios = scenarios.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = poison_scenarios.write().unwrap();
-            panic!("deliberately poisoning the scenarios RwLock");
-        })
-        .join();
-        assert!(scenarios.is_poisoned());
-
-        let db = Arc::new(Mutex::new(Database::default()));
-        let service = ProductionService::new(crate::repository::memory::MemoryRepository::new(
-            &db, &scenarios,
-        ));
-
-        let result = service.get_scenario(known_name);
-        assert_eq!(result.unwrap().name, known_name);
-    }
-}
-
-#[cfg(test)]
-mod reload_tests {
-    use super::*;
-    use crate::repository::memory::{Database, MemoryRepository};
-    use std::sync::{Arc, Mutex, RwLock};
-
-    const SOLO: &str = "name: NAME\ndescription: d\nvariables: {}\nparameters: {}\nactions: []\nscene_preparation: {}\nscenes:\n  - name: s\n    phases: [Install]\n";
-
-    fn dir(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "mox-reload-{}-{}-{}",
-            tag,
-            std::process::id(),
-            crate::utils::generate_trace_id()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    fn service() -> (ProductionService, Arc<RwLock<Vec<TestScenario>>>) {
-        let db = Arc::new(Mutex::new(Database::default()));
-        let scenarios = Arc::new(RwLock::new(Vec::<TestScenario>::new()));
-        (
-            ProductionService::new(MemoryRepository::new(&db, &scenarios)),
-            scenarios,
-        )
-    }
-
-    fn names(s: &Arc<RwLock<Vec<TestScenario>>>) -> Vec<String> {
-        s.read().unwrap().iter().map(|x| x.name.clone()).collect()
-    }
-
-    #[test]
-    fn a_reload_replaces_the_scenarios_and_reports_skipped_files() {
-        let d = dir("partial");
-        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
-        std::fs::write(d.join("b.yaml"), "name: [broken\n").unwrap();
-        let (svc, scenarios) = service();
-
-        let out = svc.reload_scenarios_from(&d);
-
-        assert_eq!(out.loaded, 1);
-        assert!(!out.kept_previous);
-        assert_eq!(out.errors.len(), 1);
-        assert_eq!(out.errors[0].file, "b.yaml");
-        assert_eq!(names(&scenarios), ["alpha"]);
-    }
-
-    #[test]
-    fn a_reload_where_every_file_is_broken_keeps_the_previous_scenarios() {
-        let d = dir("allbroken");
-        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
-        let (svc, scenarios) = service();
-        assert_eq!(svc.reload_scenarios_from(&d).loaded, 1);
-
-        std::fs::write(d.join("a.yaml"), "name: [oops\n").unwrap();
-        let out = svc.reload_scenarios_from(&d);
-
-        assert!(out.kept_previous);
-        assert_eq!(out.loaded, 1);
-        assert_eq!(out.errors.len(), 1);
-        assert_eq!(
-            names(&scenarios),
-            ["alpha"],
-            "a typo must not empty the list"
-        );
-    }
-
-    #[test]
-    fn deleting_every_file_cleanly_does_empty_the_list() {
-        let d = dir("emptied");
-        std::fs::write(d.join("a.yaml"), SOLO.replace("NAME", "alpha")).unwrap();
-        let (svc, scenarios) = service();
-        svc.reload_scenarios_from(&d);
-        std::fs::remove_file(d.join("a.yaml")).unwrap();
-
-        let out = svc.reload_scenarios_from(&d);
-
-        assert_eq!(
-            (out.loaded, out.errors.len(), out.kept_previous),
-            (0, 0, false)
-        );
-        assert!(names(&scenarios).is_empty());
-    }
-
-    #[test]
-    fn a_reload_follows_a_main_yaml_edit() {
-        let d = dir("group");
-        std::fs::write(d.join("main.yaml"), "parameters:\n  app: one\n").unwrap();
-        std::fs::write(
-            d.join("x.yaml"),
-            "name: x\nscenes:\n  - name: s\n    phases: [Install]\n",
-        )
-        .unwrap();
-        let (svc, scenarios) = service();
-        svc.reload_scenarios_from(&d);
-        let app = |s: &Arc<RwLock<Vec<TestScenario>>>| {
-            String::try_from(s.read().unwrap()[0].parameters.global.get("app").unwrap()).unwrap()
-        };
-        assert_eq!(app(&scenarios), "one");
-
-        std::fs::write(d.join("main.yaml"), "parameters:\n  app: two\n").unwrap();
-        svc.reload_scenarios_from(&d);
-
-        assert_eq!(app(&scenarios), "two");
-    }
-}
-
-#[cfg(test)]
-mod file_preflight_tests {
-    use super::*;
-    use crate::repository::memory::{Database, MemoryRepository};
-    use moxidize_core::{
-        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
-        scenario::TestScenario,
-    };
-
-    const SCENARIO: &str = r#"
-name: needs-files
-description: t
-variables: {}
-parameters:
-  windows:
-    $installer: MyApp.msi
-  linux:
-    $installer: myapp.deb
-actions: []
-files: [MyApp.msi, myapp.deb]
-scene_preparation: {}
-scenes:
-  - name: s
-    phases:
-      - Install
-"#;
-
-    #[test]
-    fn a_run_is_refused_until_its_installer_is_uploaded() {
-        let dir = std::env::temp_dir().join(format!(
-            "mox-files-{}-{}",
-            std::process::id(),
-            crate::utils::generate_trace_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = Arc::new(Mutex::new(Database::default()));
-        let scenario: TestScenario = serde_yaml::from_str(SCENARIO).unwrap();
-        db.lock()
-            .unwrap()
-            .scenarios
-            .insert(scenario.name.clone(), scenario);
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios))
-            .with_workspace_dir(dir.clone());
-        service.register_new_agent(ConnectAgent {
-            id: "w1".into(),
-            hostname: "w1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: vec![],
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-
-        let err = service
-            .start_scenario_with_lab("needs-files".into(), None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("MyApp.msi") && err.contains("upload"), "{err}");
-        assert!(
-            !err.contains("myapp.deb"),
-            "no Linux agent is connected: {err}"
-        );
-        assert!(db.lock().unwrap().runs.is_empty());
-
-        std::fs::write(dir.join("MyApp.msi"), b"x").unwrap();
-        assert!(service
-            .start_scenario_with_lab("needs-files".into(), None)
-            .is_ok());
-    }
-}
-
-#[cfg(test)]
-mod profile_run_tests {
-    use super::*;
-    use crate::repository::memory::{Database, MemoryRepository};
-    use moxidize_core::{
-        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
-        parameters::TestParameter,
-        scenario::TestScenario,
-    };
-
-    const SCENARIO: &str = r#"
-name: versioned
-description: t
-variables:
-  windows:
-    version: "0.0.1"
-parameters:
-  windows:
-    $installer: "myapp-${version}.msi"
-files: ["myapp-${version}.msi"]
-required_variables: [version]
-default_profiles: [env]
-actions: []
-scene_preparation: {}
-scenes:
-  - name: s
-    phases:
-      - Install
-laboratories:
-  - id: lab
-    variables:
-      version: "lab-version"
-"#;
-
-    const NEEDS_VERSION: &str = r#"
-name: needs
-description: t
-variables: {}
-parameters:
-  $installer: "myapp-${version}.msi"
-required_variables: [version]
-actions: []
-files: []
-scene_preparation: {}
-scenes:
-  - name: s
-    phases:
-      - Install
-"#;
-
-    struct Fx {
-        service: ProductionService,
-        db: Arc<Mutex<Database>>,
-        files: std::path::PathBuf,
-    }
-
-    fn fixture(tag: &str) -> Fx {
-        let root = std::env::temp_dir().join(format!(
-            "mox-profrun-{tag}-{}-{}",
-            std::process::id(),
-            crate::utils::generate_trace_id()
-        ));
-        let files = root.join("files");
-        let profiles = root.join("profiles");
-        std::fs::create_dir_all(&files).unwrap();
-        std::fs::create_dir_all(&profiles).unwrap();
-        std::fs::write(
-            profiles.join("env.yaml"),
-            "variables:\n  server: s1\n  api_key: abc123\n",
-        )
-        .unwrap();
-        std::fs::write(
-            profiles.join("rel-2.yaml"),
-            "variables:\n  version: \"2.0.0\"\n",
-        )
-        .unwrap();
-        let db = Arc::new(Mutex::new(Database::default()));
-        for yaml in [SCENARIO, NEEDS_VERSION] {
-            let s: TestScenario = serde_yaml::from_str(yaml).unwrap();
-            db.lock().unwrap().scenarios.insert(s.name.clone(), s);
-        }
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios))
-            .with_workspace_dir(root.clone());
-        service.load_profiles_from(&profiles);
-        service.register_new_agent(ConnectAgent {
-            id: "w1".into(),
-            hostname: "w1".into(),
-            os: Os::Windows,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: vec![],
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        Fx { service, db, files }
-    }
-
-    fn windows_version(f: &Fx, run: &str) -> String {
-        let db = f.db.lock().unwrap();
-        let r = &db.runs[run];
-        let merged = r
-            .scenario
-            .scenario
-            .merge_variables_with_lab(r.scenario.lab.as_ref());
-        match merged.windows.0.get("version") {
-            Some(TestParameter::Text(t)) => t.clone(),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_profile_beats_the_template_even_in_the_os_bucket_and_the_lab() {
-        let f = fixture("beats");
-        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
-        let run = f
-            .service
-            .start_scenario_with_profiles(
-                "versioned".into(),
-                Some("lab".into()),
-                vec!["rel-2".into()],
-            )
-            .unwrap();
-        assert_eq!(windows_version(&f, &run), "2.0.0");
-        let db = f.db.lock().unwrap();
-        // The scenario's own default profile came first, then the one the run named.
-        assert_eq!(db.runs[&run].profiles, vec!["env", "rel-2"]);
-        assert_eq!(
-            db.runs[&run]
-                .profile_values
-                .get("version")
-                .map(String::as_str),
-            Some("2.0.0")
-        );
-        assert_eq!(
-            db.runs[&run]
-                .profile_values
-                .get("server")
-                .map(String::as_str),
-            Some("s1")
-        );
-    }
-
-    #[test]
-    fn credential_like_values_are_masked_in_the_record_and_in_the_listing() {
-        let f = fixture("mask");
-        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
-        let run = f
-            .service
-            .start_scenario_with_profiles("versioned".into(), None, vec!["rel-2".into()])
-            .unwrap();
-        assert_eq!(
-            f.db.lock().unwrap().runs[&run].profile_values["api_key"],
-            "***"
-        );
-        let listed = f.service.list_profiles();
-        let env = listed.iter().find(|p| p.name == "env").unwrap();
-        assert_eq!(env.variables["api_key"], "***");
-        assert_eq!(env.variables["server"], "s1");
-    }
-
-    #[test]
-    fn explicit_overrides_beat_profiles_and_the_os_bucket() {
-        let f = fixture("override");
-        std::fs::write(f.files.join("myapp-9.9.9.msi"), b"x").unwrap();
-        let run = f
-            .service
-            .start_run(
-                "versioned".into(),
-                None,
-                RunOptions {
-                    profiles: vec!["rel-2".into()],
-                    variable_overrides: [("version".to_string(), "9.9.9".to_string())].into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(windows_version(&f, &run), "9.9.9");
-        assert_eq!(
-            f.db.lock().unwrap().runs[&run].profile_values["version"],
-            "9.9.9"
-        );
-    }
-
-    #[test]
-    fn the_file_check_sees_through_the_version_variable() {
-        let f = fixture("preflight");
-        let err = f
-            .service
-            .start_scenario_with_profiles("versioned".into(), None, vec!["rel-2".into()])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("myapp-2.0.0.msi") && err.contains("upload"),
-            "{err}"
-        );
-        assert!(f.db.lock().unwrap().runs.is_empty());
-    }
-
-    #[test]
-    fn a_missing_required_variable_names_it_and_the_profiles_that_exist() {
-        let f = fixture("required");
-        let err = f
-            .service
-            .start_scenario_with_lab("needs".into(), None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("version") && err.contains("--profile"),
-            "{err}"
-        );
-        assert!(err.contains("env, rel-2"), "{err}");
-        std::fs::write(f.files.join("myapp-2.0.0.msi"), b"x").unwrap();
-        let started =
-            f.service
-                .start_scenario_with_profiles("needs".into(), None, vec!["rel-2".into()]);
-        assert!(started.is_ok(), "{started:?}");
-    }
-
-    #[test]
-    fn a_quick_run_refused_at_start_names_the_scenario_not_its_transient_copy() {
-        let f = fixture("quickname");
-        let err = f
-            .service
-            .quick_run(moxidize_core::api::user_actions::QuickRunConfig {
-                inline_scenario: Some(NEEDS_VERSION.to_string()),
-                ..Default::default()
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Scenario 'needs'") && !err.contains("quickrun"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn an_action_the_scenario_does_not_define_refuses_the_run() {
-        let f = fixture("undefined");
-        let yaml = NEEDS_VERSION.replace("name: needs", "name: typo").replace(
-            "      - Install\n",
-            "      - Install\n      - NoSuchAction\n",
-        );
-        let s: TestScenario = serde_yaml::from_str(&yaml).unwrap();
-        f.db.lock().unwrap().scenarios.insert(s.name.clone(), s);
-        let err = f
-            .service
-            .start_scenario_with_profiles("typo".into(), None, vec!["rel-2".into()])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("NoSuchAction") && err.contains("does not define"),
-            "{err}"
-        );
-        assert!(f.db.lock().unwrap().runs.is_empty());
-    }
-
-    #[test]
-    fn an_unknown_profile_is_refused_with_the_available_ones() {
-        let f = fixture("unknown");
-        let err = f
-            .service
-            .start_scenario_with_profiles("versioned".into(), None, vec!["nope".into()])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("unknown profile 'nope'") && err.contains("rel-2"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_trigger_applies_its_profiles_and_the_detected_version_wins() {
-        let f = fixture("trigger");
-        let yaml = r#"
-name: triggered
-description: t
-variables: {}
-parameters:
-  $installer: "myapp-${trigger_version}.msi"
-required_variables: [server]
-default_profiles: [env]
-triggers:
-  - software: myapp
-actions: []
-files: []
-scene_preparation: {}
-scenes:
-  - name: s
-    phases:
-      - Install
-"#;
-        let s: TestScenario = serde_yaml::from_str(yaml).unwrap();
-        f.db.lock().unwrap().scenarios.insert(s.name.clone(), s);
-        {
-            let mut db = f.db.lock().unwrap();
-            db.pending_trigger_runs
-                .push(crate::repository::memory::QueuedTriggeredRun {
-                    scenario: "triggered".into(),
-                    software: "myapp".into(),
-                    version: "3.1.4".into(),
-                    environment: "default".into(),
-                    ..Default::default()
-                });
-            let set = f.service.profiles.read().unwrap();
-            triggers::maybe_activate_next_triggered_scenario(&mut db, None, &set);
-        }
-        let db = f.db.lock().unwrap();
-        let run = db.runs.values().next().expect("the trigger started a run");
-        assert_eq!(run.profiles, vec!["env"]);
-        assert_eq!(run.profile_values["server"], "s1");
-        assert_eq!(run.profile_values["trigger_version"], "3.1.4");
-    }
-}
-
-#[cfg(test)]
-mod cleanup_failure_tests {
-    use super::*;
-    use crate::repository::memory::{Database, MemoryRepository, RunState};
-    use moxidize_core::{
-        api::agent::{AgentCapabilities, AgentRole, Arch, ConnectAgent, Os},
-        err::MoxidizeError,
-        scenario::TestScenario,
-        tasks::AgentTaskResult,
-    };
-
-    const SCENARIO: &str = r#"
-name: cleans-up
-description: t
-variables: {}
-parameters: {}
-actions: []
-files: []
-scene_preparation:
-  cleanup:
-    actions:
-      - CleanTmpFolder
-scenes:
-  - name: s
-    phases:
-      - Wait
-"#;
-
-    /// Runs the scenario to the end on one agent; `fail` says which task ids fail.
-    fn run_to_end(fail: impl Fn(&moxidize_core::tasks::AgentTask) -> bool) -> (Database, String) {
-        let db = Arc::new(Mutex::new(Database::default()));
-        let scenario: TestScenario = serde_yaml::from_str(SCENARIO).unwrap();
-        db.lock()
-            .unwrap()
-            .scenarios
-            .insert(scenario.name.clone(), scenario);
-        let scenarios = Arc::new(std::sync::RwLock::new(Vec::<TestScenario>::new()));
-        let service = ProductionService::new(MemoryRepository::new(&db, &scenarios));
-        service.register_new_agent(ConnectAgent {
-            id: "a1".into(),
-            hostname: "host-a1".into(),
-            os: Os::Linux,
-            arch: Arch::X64,
-            ip: "127.0.0.1".into(),
-            os_version: String::new(),
-            tags: vec![],
-            role: AgentRole::RunExecutor,
-            capabilities: AgentCapabilities::default(),
-        });
-        let run_id = service
-            .start_scenario_with_lab("cleans-up".into(), None)
-            .unwrap();
-        let mut guard = 0;
-        while let Some(task) = service.get_next_task_for_agent("a1") {
-            let mut result = AgentTaskResult::from(task.clone());
-            result.agent = "a1".into();
-            result.result = if fail(&task) {
-                Err(MoxidizeError::Other("nothing to clean".into()))
-            } else {
-                Ok(())
-            };
-            service.set_task_as_executed(result);
-            guard += 1;
-            assert!(guard < 20, "the run never ended");
-        }
-        let snapshot = db.lock().unwrap().clone();
-        (snapshot, run_id)
-    }
-
-    #[test]
-    fn a_failing_cleanup_task_does_not_fail_the_scene_or_the_run() {
-        let (db, run_id) = run_to_end(|t| t.ignore_failure);
-        let run = &db.runs[&run_id];
-        assert!(
-            run.scenario.tasks.iter().any(|t| t.ignore_failure),
-            "cleanup tasks are marked"
-        );
-        assert_eq!(run.run_state, RunState::Completed);
-        let report = ProductionService::build_report(&db, Some(&run_id)).unwrap();
-        assert_eq!(report.data.status, "pass");
-        let statuses: Vec<&str> = report.data.scenes[0]
-            .tasks
-            .iter()
-            .flat_map(|t| t.results.iter().map(|r| r.status.as_str()))
-            .collect();
-        assert!(statuses.contains(&"ignored"), "{statuses:?}");
-        assert!(!statuses.contains(&"fail"), "{statuses:?}");
-        assert!(report.report.contains("⚠️"), "{}", report.report);
-        let junit = crate::services::production::archive::junit_xml(&report.data, 1000);
-        assert!(junit.contains("failures=\"0\""), "{junit}");
-        assert!(junit.contains("cleanup failed (ignored)"), "{junit}");
-    }
-
-    #[test]
-    fn a_failing_scene_task_still_fails_the_run() {
-        let (db, run_id) = run_to_end(|t| !t.ignore_failure);
-        assert_eq!(db.runs[&run_id].run_state, RunState::Failed);
-        let report = ProductionService::build_report(&db, Some(&run_id)).unwrap();
-        assert_eq!(report.data.status, "fail");
-    }
-}
+mod tests;

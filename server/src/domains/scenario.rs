@@ -4,7 +4,10 @@ use moxidize_core::{
     action::TestActionType,
     api::agent::{AgentRole, Os},
     err::{MoxidizeError, MoxidizeResult},
-    parameters::{ScenarioParameters, TestParameter, TestParameters, REMOTE_SERVER},
+    parameters::{
+        ScenarioParameters, TestParameter, TestParameters, ATTRIBUTION_SCRIPT, MOCK_MODE,
+        REMOTE_SERVER,
+    },
     scenario::{
         LaboratoryConfig, SceneExecutionStrategy, ScenePreparationActions, TestPhase, TestScenario,
         TestScene,
@@ -24,43 +27,18 @@ pub struct CalculatedScenario {
     pub lab_id: Option<String>,
     #[serde(default)]
     pub lab: Option<LaboratoryConfig>,
+    /// `mock_mode` parameter: whether the proxy answers this run's requests itself.
+    #[serde(default)]
+    pub mock_mode: crate::services::mock::MockMode,
+    /// `attribution_script` parameter: Rhai that tells which agent sent a request.
+    #[serde(default)]
+    pub attribution_script: Option<String>,
 }
 
-/// Action names the scenario uses but does not define (a typo, or a custom action that
-/// was never declared under `actions:`). Nothing can run them: the agent would fail the
-/// task mid-run, so a run is refused at start instead.
-pub fn unknown_custom_actions(scenario: &TestScenario) -> Vec<String> {
-    let known: std::collections::BTreeSet<&str> =
-        scenario.actions.iter().map(|a| a.name.as_str()).collect();
-    let mut unknown = std::collections::BTreeSet::new();
-    let mut check = |action: &TestActionType| {
-        if let TestActionType::Custom(name) = action {
-            if !known.contains(name.as_str()) {
-                unknown.insert(name.clone());
-            }
-        }
-    };
-    for scene in &scenario.scenes {
-        for phase in &scene.phases {
-            check(phase.action());
-        }
-    }
-    let prep = &scenario.scene_preparation;
-    for bucket in [
-        &prep.before,
-        &prep.before_phase,
-        &prep.before_last,
-        &prep.after_first,
-        &prep.after_phase,
-        &prep.after,
-        &prep.cleanup,
-    ] {
-        for action in &bucket.actions {
-            check(action);
-        }
-    }
-    unknown.into_iter().collect()
-}
+use moxidize_core::scenario_check::expand;
+pub use moxidize_core::scenario_check::{
+    unknown_custom_actions, unresolved_references, validate_scenario, variables_for,
+};
 
 fn warn_unknown_custom_actions(scenario: &TestScenario) {
     for name in unknown_custom_actions(scenario) {
@@ -72,58 +50,54 @@ fn warn_unknown_custom_actions(scenario: &TestScenario) {
     }
 }
 
-/// Returns the required parameter keys for a built-in action type.
-fn required_params_for(action: &TestActionType) -> &'static [&'static str] {
-    match action {
-        TestActionType::Install | TestActionType::Uninstall | TestActionType::InstallWithError => {
-            &["$installer"]
+/// Problems with the run's mock settings and `HttpMock` rules, found before the run
+/// starts instead of when a phase reaches them: a bad `mock_mode`, an
+/// `attribution_script` that does not compile, a rule that would be refused, and rules
+/// in a run that never mocks.
+pub fn mock_problems(scenario: &TestScenario, calculated: &CalculatedScenario) -> Vec<String> {
+    use crate::services::mock::{MockMode, MockRule};
+    let mut out = Vec::new();
+    if let Some(v) = scenario.parameters.global.get(MOCK_MODE) {
+        match String::try_from(v) {
+            Ok(text) => {
+                if let Err(e) = MockMode::parse(&text) {
+                    out.push(e);
+                }
+            }
+            Err(_) => out.push("parameter 'mock_mode' must be text".into()),
         }
-        TestActionType::RestartService
-        | TestActionType::StopService
-        | TestActionType::StartService
-        | TestActionType::ServiceIsRunning => &["$service"],
-        TestActionType::Execute => &["command"],
-        TestActionType::WatchLog | TestActionType::WatchLogStop => &["watchlog_file"],
-        TestActionType::UploadArtifact => &["artifact_location", "artifact_name"],
-        TestActionType::Download => &["artifact_name"],
-        TestActionType::StartMetricsForProcess => &["pid"],
-        TestActionType::StartMetricsForService => &["$service", "metric_sample_freq"],
-        TestActionType::StopMetricsForService => {
-            &["$service", "metric_max_avg_ram", "metric_max_avg_cpu"]
-        }
-        TestActionType::CleanAppFolder => &["app_folder"],
-        TestActionType::SetEnvVar => &["name", "value"],
-        TestActionType::DeleteEnvVar => &["name"],
-        TestActionType::WaitForCondition => &["command", "timeout_ms"],
-        TestActionType::AssertFile => &["path"],
-        TestActionType::RunScript => &["script"],
-        TestActionType::SetRegistryKey => &["key_path", "value_name"],
-        _ => &[],
     }
+    if let Some(script) = &calculated.attribution_script {
+        if let Err(e) = crate::services::expectations::compiled_ast(script) {
+            out.push(format!("attribution_script: Rhai compile error: {e}"));
+        }
+    }
+    let mut has_rules = false;
+    for task in &calculated.tasks {
+        if task.action != TestActionType::HttpMock {
+            continue;
+        }
+        has_rules = true;
+        let name = task
+            .parameters
+            .get("rule_name")
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_default();
+        if let Err(e) = MockRule::from_task(task, &name) {
+            out.push(format!("HttpMock '{name}': {e}"));
+        }
+    }
+    if has_rules && calculated.mock_mode == MockMode::Off {
+        out.push(
+            "the scenario has HttpMock phases but `mock_mode` is off: set parameter `mock_mode` to `stub` or `only`"
+                .into(),
+        );
+    }
+    out
 }
 
 /// Parameters whose value names a file in the store even when `files:` does not list it.
 const FILE_PARAMETERS: &[&str] = &["$installer"];
-
-/// The variables an agent of one OS sees: global, then that OS's bucket on top.
-fn variables_for(
-    variables: &moxidize_core::variables::ScenarioVariables,
-    os: Option<&Os>,
-) -> moxidize_core::variables::TestVariables {
-    let mut map = variables.global.0.clone();
-    match os {
-        Some(Os::Windows) => map.extend(variables.windows.0.clone()),
-        Some(Os::Linux) => map.extend(variables.linux.0.clone()),
-        _ => {}
-    }
-    moxidize_core::variables::TestVariables(map)
-}
-
-fn expand(text: &str, vars: &moxidize_core::variables::TestVariables) -> String {
-    let mut out = text.to_string();
-    moxidize_core::parameters::interpolate_text(&mut out, vars);
-    out
-}
 
 /// Files the scenario needs that are not in the server's file store, as one message
 /// per file. A parameter value counts as a needed file when it names one of the
@@ -174,7 +148,8 @@ pub fn missing_files(
                 continue;
             };
             let name = expand(raw, &vars);
-            if name.contains("${") {
+            // An empty value names no file (a default each machine replaces with its own).
+            if name.is_empty() || name.contains("${") {
                 continue;
             }
             let is_file = known.contains(&name) || FILE_PARAMETERS.contains(&key.as_str());
@@ -192,42 +167,86 @@ pub fn missing_files(
     out
 }
 
-/// `${name}` references in parameter values that no variable defines, one message each.
-/// The agent leaves such a reference literal, so the run would fail far from the cause.
-/// `arch`, `os` and `hostname` are filled in by each agent and are not reported.
-pub fn unresolved_references(
-    scenario: &TestScenario,
-    variables: &moxidize_core::variables::ScenarioVariables,
-) -> Vec<String> {
-    let params = &scenario.parameters;
+/// A machine environment that brings its own variables (for example the installer of its
+/// distribution release): the files that machine will ask for depend on them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineVariant {
+    /// Names the environment in messages: its hostnames, or its profile and position.
+    pub label: String,
+    pub os: Option<Os>,
+    pub values: std::collections::BTreeMap<String, String>,
+}
+
+/// Every environment of the scenario's machine profiles that carries variables.
+pub fn machine_variants(scenario: &TestScenario) -> Vec<MachineVariant> {
     let mut out = Vec::new();
-    for (label, os, bucket) in [
-        ("any machine", None, &params.global),
-        ("Windows", Some(&Os::Windows), &params.windows),
-        ("Linux", Some(&Os::Linux), &params.linux),
-    ] {
-        let vars = variables_for(variables, os);
-        for (key, value) in bucket.0.iter() {
-            let TestParameter::Text(raw) = value else {
+    for (profile, spec) in &scenario.machine_profiles {
+        for (i, environment) in spec.environments.iter().enumerate() {
+            if environment.variables.is_empty() {
                 continue;
+            }
+            let label = if environment.hostname.is_empty() {
+                format!("{profile}[{i}]")
+            } else {
+                environment.hostname.join(", ")
             };
-            let text = expand(raw, &vars);
-            let mut rest = text.as_str();
-            while let Some(start) = rest.find("${") {
-                let after = &rest[start + 2..];
-                let Some(end) = after.find('}') else { break };
-                let name = &after[..end];
-                let builtin =
-                    ["arch", "os", "hostname"].contains(&name) || name.starts_with("lab:");
-                if !builtin {
-                    let msg = format!(
-                        "parameter '{key}' ({label}) uses ${{{name}}} but no variable defines it"
-                    );
-                    if !out.contains(&msg) {
-                        out.push(msg);
-                    }
+            out.push(MachineVariant {
+                label,
+                os: environment.os.clone(),
+                values: environment.variables.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// The files each machine variant needs that the store lacks, one message per file naming the
+/// variant: the scenario's `files:` and the installer parameters expanded with that machine's
+/// own variables over the run's. A name that keeps a `${...}` cannot be judged and is skipped.
+pub fn missing_machine_files(
+    scenario: &TestScenario,
+    params: &ScenarioParameters,
+    variables: &moxidize_core::variables::ScenarioVariables,
+    lab_files: &std::collections::BTreeMap<String, String>,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let built: std::collections::BTreeSet<&str> = scenario
+        .builds
+        .iter()
+        .map(|b| b.output_artifact.as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for variant in machine_variants(scenario) {
+        let overlaid = variables.overlay_text(&variant.values);
+        let vars = variables_for(&overlaid, variant.os.as_ref());
+        let mut wanted: Vec<(String, String)> = scenario
+            .files
+            .iter()
+            .chain(lab_files.values())
+            .map(|f| (expand(f, &vars), "files".to_string()))
+            .collect();
+        let bucket = match variant.os {
+            Some(Os::Windows) => &params.windows,
+            Some(Os::Linux) => &params.linux,
+            _ => &params.global,
+        };
+        for (key, value) in bucket.0.iter().chain(params.global.0.iter()) {
+            if let TestParameter::Text(raw) = value {
+                if FILE_PARAMETERS.contains(&key.as_str()) {
+                    wanted.push((expand(raw, &vars), format!("parameter '{key}'")));
                 }
-                rest = &after[end + 1..];
+            }
+        }
+        for (name, what) in wanted {
+            if name.is_empty() || name.contains("${") || built.contains(name.as_str()) {
+                continue;
+            }
+            if !exists(&name) && seen.insert(name.clone()) {
+                out.push(format!(
+                    "'{name}' ({what}, used on {}) is not in the server file store",
+                    variant.label
+                ));
             }
         }
     }
@@ -241,83 +260,21 @@ pub fn mask_secret_values(
     values
         .into_iter()
         .map(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
-            let secret = crate::services::capture::redact::DEFAULT_REDACT_JSON_KEYS
-                .iter()
-                .any(|s| lower.contains(s))
-                || lower.contains("pass")
-                || lower.ends_with("_key")
-                || lower.contains("cert");
+            let secret = crate::services::capture::redact::is_credential_name(&k);
             (k, if secret { "***".to_string() } else { v })
         })
         .collect()
 }
 
-/// Validates that required parameters for all built-in actions in a scenario are present
-/// in the merged parameter set (scenario + lab). Returns `InvalidInput` with all missing
-/// parameters listed if any are absent.
-pub fn validate_scenario(
-    scenario: &TestScenario,
-    params: &ScenarioParameters,
-) -> MoxidizeResult<()> {
-    let all_keys: std::collections::BTreeSet<&str> = params
-        .global
-        .0
-        .keys()
-        .chain(params.windows.0.keys())
-        .chain(params.linux.0.keys())
-        .map(|s| s.as_str())
-        .collect();
-
-    let mut errors: Vec<String> = Vec::new();
-
-    let mut check = |action: &TestActionType, context: &str| {
-        for &param in required_params_for(action) {
-            if !all_keys.contains(param) {
-                let action_name: &str = action.into();
-                errors.push(format!(
-                    "{}: '{}' requires parameter '{}'",
-                    context, action_name, param
-                ));
-            }
-        }
-    };
-
-    for scene in &scenario.scenes {
-        let ctx = format!("scene '{}'", scene.name);
-        for phase in &scene.phases {
-            check(phase.action(), &ctx);
-        }
-    }
-    let prep = &scenario.scene_preparation;
-    for (label, bucket) in [
-        ("before", &prep.before),
-        ("before_phase", &prep.before_phase),
-        ("before_last", &prep.before_last),
-        ("after_first", &prep.after_first),
-        ("after_phase", &prep.after_phase),
-        ("after", &prep.after),
-        ("cleanup", &prep.cleanup),
-    ] {
-        let ctx = format!("scene_preparation.{}", label);
-        for action in &bucket.actions {
-            check(action, &ctx);
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(MoxidizeError::InvalidInput(format!(
-            "Scenario '{}' has {} missing parameter(s):\n{}",
-            scenario.name,
-            errors.len(),
-            errors.join("\n")
-        )))
-    }
-}
-
 impl CalculatedScenario {
+    /// The agent slots the laboratory declares; none without a laboratory.
+    pub fn lab_slots(&self) -> Vec<moxidize_core::scenario::LaboratoryAgentSlot> {
+        self.lab
+            .as_ref()
+            .map(|l| l.agents.clone())
+            .unwrap_or_default()
+    }
+
     pub fn from_scenario(scenario: &TestScenario, lab: Option<&LaboratoryConfig>) -> Self {
         warn_unknown_custom_actions(scenario);
         let remote_server: Option<String> = match scenario.parameters.global.get(REMOTE_SERVER) {
@@ -325,12 +282,26 @@ impl CalculatedScenario {
             None => None,
         };
         let lab_id = lab.map(|l| l.id.clone());
+        let variables = scenario.merge_variables_with_lab(lab);
+        let mock_mode = scenario
+            .parameters
+            .global
+            .get(MOCK_MODE)
+            .and_then(|v| String::try_from(v).ok())
+            .and_then(|v| crate::services::mock::MockMode::parse(&v).ok())
+            .unwrap_or_default();
+        let attribution_script = scenario
+            .parameters
+            .global
+            .get(ATTRIBUTION_SCRIPT)
+            .and_then(|v| String::try_from(v).ok())
+            .filter(|s| !s.trim().is_empty());
         let mut tasks = Vec::with_capacity(scenario.scenes.len() * 32);
         let mut scenes = BTreeMap::new();
         let mut i = 0;
         for scene in &scenario.scenes {
             scenes.insert(i, scene.name.clone());
-            scene_to_tasks(scene, i, scenario, &mut tasks);
+            scene_to_tasks(scene, i, scenario, &variables, &mut tasks);
             i += 1;
         }
         if scenario.scene_preparation.cleanup.actions.is_empty() {
@@ -342,6 +313,16 @@ impl CalculatedScenario {
             );
         } else {
             let last_scene = scenario.scenes.len() as u32 - 1;
+            // Cleanup runs where the last scene ran (`scene:N` is bound to that machine),
+            // so it needs the same kind of machine. A last scene spread over several
+            // machines has no single one: then cleanup goes to any agent.
+            let last = &scenario.scenes[last_scene as usize];
+            let cleanup_fresh = last.execution.requires_fresh_machine
+                && scenario
+                    .resolve_scene_machine_targets(last)
+                    .map_or(true, |t| {
+                        t.effective_strategy() == SceneExecutionStrategy::Singleton
+                    });
             for action in &scenario.scene_preparation.cleanup.actions {
                 tasks.push(AgentTask {
                     scene_id: last_scene,
@@ -356,11 +337,16 @@ impl CalculatedScenario {
                     required_os: None,
                     required_agent_id: None,
                     binding_key: format!("scene:{last_scene}"),
+                    per_machine: Default::default(),
+                    max_parallel: Default::default(),
+                    lane: Default::default(),
+                    machine_variables: Default::default(),
                     execution_strategy: SceneExecutionStrategy::Singleton,
                     target_environments: Vec::new(),
-                    requires_fresh_machine: false,
+                    requires_fresh_machine: cleanup_fresh,
                     critical: false,
                     ignore_failure: true,
+                    retain_installs: false,
                     limit: scenario.scene_preparation.phase_timeout.as_millis() as i64,
                     parameters: TestParameters::new(),
                     scenario_context: None,
@@ -376,6 +362,8 @@ impl CalculatedScenario {
             tasks,
             lab_id,
             lab: lab.cloned(),
+            mock_mode,
+            attribution_script,
         }
     }
 }
@@ -386,29 +374,51 @@ impl From<&TestScenario> for CalculatedScenario {
     }
 }
 
-/// An `HttpRequest`/`HttpResponse` action, written directly or as a `Custom` alias,
-/// with the parameters it was declared with. These tasks are evaluated by the server
-/// against proxied traffic, so their parameters (the Rhai `script`, matchers, timeout)
-/// must travel with the task: no agent ever resolves them.
+/// An `HttpRequest`/`HttpResponse`/`HttpMock`/`HttpMockClear` action, written directly
+/// or as a `Custom` alias, with the parameters it was declared with. The server resolves
+/// these tasks (against proxied traffic, or by installing a mock rule), so their
+/// parameters (the Rhai `script`, matchers, timeout, reply) must travel with the task: no
+/// agent ever resolves them. `${variable}` references are expanded here with the run's
+/// variables, which the server never does later; unknown names are left as they are.
+/// Mock tasks also carry the alias name as `rule_name`, which later phases refer to.
 fn resolve_server_action(
     scenario: &TestScenario,
     action: &TestActionType,
+    variables: &moxidize_core::variables::ScenarioVariables,
+    os: Option<&Os>,
 ) -> Option<(TestActionType, TestParameters)> {
-    let resolved = match action {
-        TestActionType::Custom(name) => scenario.actions.iter().find(|a| &a.name == name)?,
+    let (name, resolved) = match action {
+        TestActionType::Custom(name) => (name, scenario.actions.iter().find(|a| &a.name == name)?),
         _ => return None,
     };
-    matches!(
+    if !matches!(
         resolved.action,
-        TestActionType::HttpRequest | TestActionType::HttpResponse
-    )
-    .then(|| (resolved.action.clone(), resolved.parameters.global.clone()))
+        TestActionType::HttpRequest
+            | TestActionType::HttpResponse
+            | TestActionType::HttpMock
+            | TestActionType::HttpMockClear
+    ) {
+        return None;
+    }
+    // No agent ever sees these parameters, so `${name}` is expanded here with the
+    // run's variables (profiles and overrides are already in the scenario). A name
+    // that is not a variable stays literal.
+    let mut parameters = resolved.parameters.global.clone();
+    parameters.replace_with_vars(&variables_for(variables, os));
+    if matches!(
+        resolved.action,
+        TestActionType::HttpMock | TestActionType::HttpMockClear
+    ) {
+        parameters.insert("rule_name", name.clone().into());
+    }
+    Some((resolved.action.clone(), parameters))
 }
 
 fn scene_to_tasks(
     scene: &TestScene,
     scene_i: u32,
     scenario: &TestScenario,
+    variables: &moxidize_core::variables::ScenarioVariables,
     tasks: &mut Vec<AgentTask>,
 ) {
     if scene.phases.is_empty() {
@@ -426,6 +436,7 @@ fn scene_to_tasks(
         NO_PHASE_INDEX,
         scene,
         scenario,
+        variables,
         tasks,
     );
     for phase in &scene.phases {
@@ -435,6 +446,7 @@ fn scene_to_tasks(
             i,
             scene,
             scenario,
+            variables,
             tasks,
         );
         if i == scene.phases.len() as u32 - 1 {
@@ -444,10 +456,11 @@ fn scene_to_tasks(
                 i,
                 scene,
                 scenario,
+                variables,
                 tasks,
             );
         }
-        phase_to_tasks(phase, scene_i, i, scene, scenario, tasks);
+        phase_to_tasks(phase, scene_i, i, scene, scenario, variables, tasks);
         if i == 0 {
             scene_preparation(
                 &scenario.scene_preparation.after_first,
@@ -455,6 +468,7 @@ fn scene_to_tasks(
                 i,
                 scene,
                 scenario,
+                variables,
                 tasks,
             );
         }
@@ -464,6 +478,7 @@ fn scene_to_tasks(
             i,
             scene,
             scenario,
+            variables,
             tasks,
         );
         i += 1;
@@ -474,6 +489,7 @@ fn scene_to_tasks(
         NO_PHASE_INDEX,
         scene,
         scenario,
+        variables,
         tasks,
     );
 }
@@ -483,6 +499,7 @@ fn phase_to_tasks(
     phase_index: u32,
     scene: &TestScene,
     _scenario: &TestScenario,
+    variables: &moxidize_core::variables::ScenarioVariables,
     tasks: &mut Vec<AgentTask>,
 ) {
     let scene_targets = _scenario.resolve_scene_machine_targets(scene);
@@ -498,8 +515,9 @@ fn phase_to_tasks(
         .as_ref()
         .and_then(|targets| targets.common_required_os())
         .or_else(|| scene.execution.os.clone());
-    let (action, parameters) = resolve_server_action(_scenario, phase.action())
-        .unwrap_or_else(|| (phase.action().clone(), TestParameters::new()));
+    let (action, parameters) =
+        resolve_server_action(_scenario, phase.action(), variables, required_os.as_ref())
+            .unwrap_or_else(|| (phase.action().clone(), TestParameters::new()));
     tasks.push(AgentTask {
         scene_id,
         phase_index,
@@ -513,12 +531,17 @@ fn phase_to_tasks(
         required_os,
         required_agent_id: None,
         binding_key: format!("scene:{scene_id}"),
+        machine_variables: Default::default(),
         execution_strategy,
         target_environments,
         requires_fresh_machine: scene.execution.requires_fresh_machine,
+        per_machine: scene.execution.per_machine.unwrap_or(true),
+        max_parallel: scene.execution.max_parallel,
+        lane: false,
         critical: phase.is_critical(),
-        ignore_failure: false,
-        limit: scene.phase_timeout.as_millis() as i64,
+        ignore_failure: phase.ignore_failure(),
+        retain_installs: _scenario.scene_retains_installs(scene),
+        limit: phase.timeout().unwrap_or(scene.phase_timeout).as_millis() as i64,
         parameters,
         scenario_context: None,
         state: TaskState::Pending,
@@ -531,6 +554,7 @@ fn scene_preparation(
     phase_index: u32,
     scene: &TestScene,
     _scenario: &TestScenario,
+    variables: &moxidize_core::variables::ScenarioVariables,
     tasks: &mut Vec<AgentTask>,
 ) {
     let scene_targets = _scenario.resolve_scene_machine_targets(scene);
@@ -547,8 +571,9 @@ fn scene_preparation(
         .and_then(|targets| targets.common_required_os())
         .or_else(|| scene.execution.os.clone());
     for action in &preps.actions {
-        let (action, parameters) = resolve_server_action(_scenario, action)
-            .unwrap_or_else(|| (action.clone(), TestParameters::new()));
+        let (action, parameters) =
+            resolve_server_action(_scenario, action, variables, required_os.as_ref())
+                .unwrap_or_else(|| (action.clone(), TestParameters::new()));
         tasks.push(AgentTask {
             scene_id,
             phase_index,
@@ -562,11 +587,18 @@ fn scene_preparation(
             required_os: required_os.clone(),
             required_agent_id: None,
             binding_key: format!("scene:{scene_id}"),
+            machine_variables: Default::default(),
             execution_strategy: execution_strategy.clone(),
             target_environments: target_environments.clone(),
-            requires_fresh_machine: false,
+            // Same binding as the scene's phases, so the same machine: a fresh scene's
+            // preparation must not bind `scene:N` to a machine that is not fresh.
+            requires_fresh_machine: scene.execution.requires_fresh_machine,
+            per_machine: scene.execution.per_machine.unwrap_or(true),
+            max_parallel: scene.execution.max_parallel,
+            lane: false,
             critical: false,
             ignore_failure: false,
+            retain_installs: _scenario.scene_retains_installs(scene),
             limit: scene.phase_timeout.as_millis() as i64,
             parameters,
             scenario_context: None,
@@ -681,6 +713,59 @@ mod tests {
         );
     }
 
+    const EXPECT_YAML: &str = r#"
+name: expect
+description: t
+variables:
+  version: "1.0"
+  linux:
+    flavor: deb
+parameters: {}
+actions:
+  - name: E
+    action: HttpResponse
+    parameters:
+      script: 'body.contains("${version}") && x == "${unknown}" && "${flavor}" != ""'
+files: []
+scene_preparation: {}
+scenes:
+  - name: s
+    execution:
+      os: Linux
+    phases:
+      - E
+laboratories:
+  - id: lab
+    variables:
+      version: "9.9"
+"#;
+
+    fn expect_script(calc: &CalculatedScenario) -> String {
+        calc.tasks[0]
+            .parameters
+            .get("script")
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn server_expectations_expand_variables_and_keep_unknown_names() {
+        let s: TestScenario = serde_yaml::from_str(EXPECT_YAML).unwrap();
+        let calc = CalculatedScenario::from_scenario(&s, None);
+        assert_eq!(
+            expect_script(&calc),
+            r#"body.contains("1.0") && x == "${unknown}" && "deb" != """#
+        );
+    }
+
+    #[test]
+    fn a_lab_variable_beats_the_scenario_one_in_server_expectations() {
+        let s: TestScenario = serde_yaml::from_str(EXPECT_YAML).unwrap();
+        let calc = CalculatedScenario::from_scenario(&s, s.get_laboratory("lab"));
+        assert!(expect_script(&calc).starts_with(r#"body.contains("9.9")"#));
+    }
+
     #[test]
     fn should_build_calculated_scenario_without_lab() {
         let scenario = TestScenario {
@@ -786,6 +871,64 @@ mod tests {
 }
 
 #[cfg(test)]
+mod retain_installs_tests {
+    use super::*;
+
+    fn tasks_for(yaml: &str) -> Vec<moxidize_core::tasks::AgentTask> {
+        let scenario: TestScenario = serde_yaml::from_str(yaml).unwrap();
+        CalculatedScenario::from(&scenario).tasks
+    }
+
+    const SCENES: &str = r#"
+name: r
+description: t
+variables: {}
+parameters: {}
+actions: []
+scene_preparation:
+  before:
+    actions: [Wait]
+scenes:
+  - name: inherits
+    phases: [Wait]
+  - name: keeps
+    execution:
+      retain_installs: true
+    phases: [Wait]
+  - name: drops
+    execution:
+      retain_installs: false
+    phases: [Wait]
+"#;
+
+    fn flags(tasks: &[moxidize_core::tasks::AgentTask]) -> Vec<(u32, bool)> {
+        let mut out: Vec<(u32, bool)> = tasks
+            .iter()
+            .filter(|t| t.phase_index != NO_PHASE_INDEX)
+            .map(|t| (t.scene_id, t.retain_installs))
+            .collect();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn default_is_not_retained() {
+        let tasks = tasks_for(SCENES);
+        assert_eq!(flags(&tasks), [(0, false), (1, true), (2, false)]);
+    }
+
+    #[test]
+    fn scenario_level_flag_reaches_phase_and_preparation_tasks() {
+        let tasks = tasks_for(&format!("retain_installs: true\n{SCENES}"));
+        assert_eq!(flags(&tasks), [(0, true), (1, true), (2, false)]);
+        assert!(
+            tasks.iter().any(|t| t.preparation && t.retain_installs),
+            "scene_preparation tasks carry the flag too"
+        );
+    }
+}
+
+#[cfg(test)]
 mod missing_files_tests {
     use super::*;
 
@@ -855,5 +998,186 @@ scenes: []
             .is_empty()
         );
         assert!(missing_files(&s, &p, &s.variables, &none, &[], |_| false).is_empty());
+    }
+
+    #[test]
+    fn every_task_of_a_fresh_scene_carries_the_flag() {
+        let yaml = r#"
+name: fresh
+description: t
+variables: {}
+parameters: {}
+actions: []
+files: []
+machine_profiles:
+  every:
+    strategy: broadcast
+    environments:
+      - os: Windows
+scene_preparation:
+  before: {actions: [Wait]}
+  after_first: {actions: [Wait]}
+  after: {actions: [Wait]}
+  cleanup: {actions: [CleanTmpFolder]}
+scenes:
+  - name: plain
+    phases: [Wait]
+  - name: fresh
+    execution:
+      requires_fresh_machine: true
+    phases: [Wait, Wait]
+"#;
+        let mut s: TestScenario = serde_yaml::from_str(yaml).unwrap();
+        let calc = CalculatedScenario::from_scenario(&s, None);
+        for t in &calc.tasks {
+            assert_eq!(
+                t.requires_fresh_machine,
+                t.scene_id == 1,
+                "task {} ({:?}, scene {}, preparation {})",
+                t.id,
+                t.action,
+                t.scene_id,
+                t.preparation
+            );
+        }
+        // A last scene spread over several machines: cleanup goes to any agent.
+        s.scenes[1].execution.targets = Some(
+            moxidize_core::scenario::SceneMachineTargets::Profile("every".into()),
+        );
+        let calc = CalculatedScenario::from_scenario(&s, None);
+        let cleanup: Vec<_> = calc
+            .tasks
+            .iter()
+            .filter(|t| t.action == TestActionType::CleanTmpFolder)
+            .collect();
+        assert_eq!(cleanup.len(), 1);
+        assert!(!cleanup[0].requires_fresh_machine);
+        assert!(calc
+            .tasks
+            .iter()
+            .filter(|t| t.scene_id == 1 && t.action == TestActionType::Wait)
+            .all(|t| t.requires_fresh_machine));
+    }
+}
+
+#[cfg(test)]
+mod lab_slot_tests {
+    use super::*;
+    use moxidize_core::scenario::LaboratoryAgentSlot;
+
+    #[test]
+    fn lab_slots_are_the_agent_slots_of_the_lab_and_none_without_one() {
+        let mut calculated = CalculatedScenario::default();
+        assert!(calculated.lab_slots().is_empty());
+        calculated.lab = Some(LaboratoryConfig {
+            id: "staging".into(),
+            description: String::new(),
+            overrides: Default::default(),
+            variables: Default::default(),
+            files: Default::default(),
+            agents: vec![LaboratoryAgentSlot {
+                tags: vec!["db".into()],
+                ..Default::default()
+            }],
+        });
+        let slots = calculated.lab_slots();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].tags, vec!["db".to_string()]);
+        let run = crate::repository::memory::ActiveRun {
+            scenario: calculated,
+            ..Default::default()
+        };
+        assert_eq!(run.lab_slots().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod machine_variant_tests {
+    use super::*;
+
+    const SCENARIO: &str = r#"
+name: flavors
+description: t
+variables:
+  installer: ""
+parameters:
+  linux:
+    $installer: "${installer}"
+actions: []
+files:
+  - "${installer}"
+  - lab-ca.crt
+scene_preparation: {}
+machine_profiles:
+  pool:
+    strategy: broadcast
+    environments:
+      - os: Linux
+        hostname: [el8-a, el8-b]
+        variables:
+          installer: "app-el8.rpm"
+      - os: Linux
+        hostname: deb-a
+        variables:
+          installer: "app-bookworm.deb"
+      - os: Windows
+scenes:
+  - name: s
+    execution:
+      targets: pool
+    phases: [Wait]
+"#;
+
+    fn scenario() -> TestScenario {
+        serde_yaml::from_str(SCENARIO).unwrap()
+    }
+
+    #[test]
+    fn only_environments_with_variables_are_variants_and_are_named_by_hostname() {
+        let variants = machine_variants(&scenario());
+        let labels: Vec<_> = variants.iter().map(|v| v.label.as_str()).collect();
+        assert_eq!(labels, ["el8-a, el8-b", "deb-a"]);
+        assert_eq!(variants[0].values["installer"], "app-el8.rpm");
+    }
+
+    #[test]
+    fn each_variants_own_installer_must_be_in_the_store_and_the_message_names_the_machines() {
+        let s = scenario();
+        let merged = s.merge_parameters_with_lab(None);
+        let vars = s.merge_variables_with_lab(None);
+        let none = std::collections::BTreeMap::new();
+        let have = ["app-el8.rpm", "lab-ca.crt"];
+        let msgs = missing_machine_files(&s, &merged, &vars, &none, |n| have.contains(&n));
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(
+            msgs[0].contains("app-bookworm.deb") && msgs[0].contains("deb-a"),
+            "{msgs:?}"
+        );
+        let all = ["app-el8.rpm", "app-bookworm.deb", "lab-ca.crt"];
+        assert!(missing_machine_files(&s, &merged, &vars, &none, |n| all.contains(&n)).is_empty());
+    }
+
+    #[test]
+    fn an_empty_run_wide_installer_is_not_a_missing_file() {
+        let s = scenario();
+        let merged = s.merge_parameters_with_lab(None);
+        let vars = s.merge_variables_with_lab(None);
+        let none = std::collections::BTreeMap::new();
+        let msgs = missing_files(&s, &merged, &vars, &none, &[Os::Linux], |_| false);
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_scenario_without_machine_variables_has_nothing_extra_to_check() {
+        let mut s = scenario();
+        for spec in s.machine_profiles.values_mut() {
+            for e in &mut spec.environments {
+                e.variables.clear();
+            }
+        }
+        let none = std::collections::BTreeMap::new();
+        let merged = s.merge_parameters_with_lab(None);
+        let vars = s.merge_variables_with_lab(None);
+        assert!(missing_machine_files(&s, &merged, &vars, &none, |_| false).is_empty());
     }
 }

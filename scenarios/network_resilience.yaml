@@ -6,6 +6,8 @@ description: >
   A log watcher runs throughout to capture any error output produced by the app.
 
 parameters:
+  # Name under which UploadArtifact stores the captured log.
+  artifact_name: myapp.log
   windows:
     $installer: MyApp.msi
     $service: myapp
@@ -15,6 +17,7 @@ parameters:
       - C:\Program Files\myapp
       - C:\ProgramData\myapp
     log_file: C:\ProgramData\myapp\myapp.log
+    artifact_location: C:\ProgramData\myapp\myapp.log
   linux:
     $installer: myapp.deb
     $service: myapp
@@ -24,6 +27,7 @@ parameters:
       - /opt/myapp
       - /var/log/myapp
     log_file: /var/log/myapp/myapp.log
+    artifact_location: /var/log/myapp/myapp.log
 
 variables: {}
 

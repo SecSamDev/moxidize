@@ -15,7 +15,8 @@ pub struct StartMetricsForProcess {
 impl TryFrom<&TestParameters> for StartMetricsForProcess {
     type Error = MoxidizeError;
     fn try_from(params: &TestParameters) -> Result<Self, MoxidizeError> {
-        let pid = get_u64_field(params, "pid").map(|v| v as u32)?;
+        let pid = u32::try_from(get_u64_field(params, "pid")?)
+            .map_err(|_| "Parameter \"pid\" is too large for a process id".to_string())?;
         let sampling_frequency = get_duration_field(params, "metric_sample_freq")
             .unwrap_or_else(|_| Duration::from_secs(1));
         Ok(Self {
@@ -77,8 +78,7 @@ impl TryFrom<&TestParameters> for StopMetricsForService {
             .unwrap_or(0.0);
         let max_spike_count = params
             .get("metric_max_spike_count")
-            .and_then(|v| u64::try_from(v).ok())
-            .map(|v| v as u32)
+            .and_then(|v| u32::try_from(u64::try_from(v).ok()?).ok())
             .unwrap_or(0);
         Ok(Self {
             service_name,
@@ -113,5 +113,36 @@ impl TryFrom<TestParameters> for StartMetricsForService {
     type Error = MoxidizeError;
     fn try_from(value: TestParameters) -> Result<Self, MoxidizeError> {
         (&value).try_into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parameters::TestParameter;
+
+    #[test]
+    fn should_read_whole_number_thresholds_instead_of_skipping_the_check() {
+        let mut params = TestParameters::new();
+        params.insert(APP_SERVICE_NAME, TestParameter::Text("svc".into()));
+        params.insert("metric_max_avg_ram", TestParameter::U64(1024));
+        params.insert("metric_max_avg_cpu", TestParameter::U64(1));
+        params.insert("metric_max_p95_cpu", TestParameter::U64(2));
+        params.insert("metric_spike_threshold", TestParameter::U64(3));
+
+        let stop = StopMetricsForService::try_from(&params).unwrap();
+
+        assert_eq!(
+            (stop.max_average_cpu, stop.max_p95_cpu, stop.spike_threshold),
+            (1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn should_refuse_a_pid_that_does_not_fit_instead_of_wrapping() {
+        let mut params = TestParameters::new();
+        params.insert("pid", TestParameter::U64(u64::from(u32::MAX) + 1));
+
+        assert!(StartMetricsForProcess::try_from(&params).is_err());
     }
 }

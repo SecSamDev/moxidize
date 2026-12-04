@@ -7,33 +7,54 @@ use sha2::{Digest, Sha256};
 
 use crate::domains::capture::{BodyKind, CaptureMessage};
 
-/// Decodes a `Content-Encoding` (gzip, deflate, identity). Anything else is an error
-/// so the caller can record the raw size without pretending to have a body.
+/// Most a request or response body may inflate to when it is decoded for capture,
+/// expectations and mock matching. A few KiB of gzip can otherwise expand to gigabytes.
+pub const DECODE_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Reads `decoder` to the end, failing when it yields more than `limit` bytes.
+fn read_limited(decoder: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decoded body exceeds {limit} bytes"),
+        ));
+    }
+    Ok(out)
+}
+
+/// Decodes a `Content-Encoding` (gzip, deflate, identity), up to [`DECODE_LIMIT`].
 pub fn decode_content(encoding: Option<&str>, raw: &[u8]) -> Result<Vec<u8>, String> {
+    decode_content_limited(encoding, raw, DECODE_LIMIT)
+}
+
+/// Decodes a `Content-Encoding` (gzip, deflate, identity). Anything else, or output
+/// larger than `limit`, is an error so the caller can record the raw size without
+/// pretending to have a body.
+pub fn decode_content_limited(
+    encoding: Option<&str>,
+    raw: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let enc = encoding.map(|e| e.trim().to_ascii_lowercase());
     match enc.as_deref() {
         None | Some("") | Some("identity") => Ok(raw.to_vec()),
-        Some("gzip") | Some("x-gzip") => {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(raw)
-                .read_to_end(&mut out)
-                .map_err(|e| format!("gzip decode failed: {e}"))?;
-            Ok(out)
-        }
+        Some("gzip") | Some("x-gzip") => read_limited(flate2::read::GzDecoder::new(raw), limit)
+            .map_err(|e| format!("gzip decode failed: {e}")),
         Some("deflate") => {
-            let mut out = Vec::new();
             // "deflate" is zlib-wrapped in practice, but some senders emit raw deflate.
-            if flate2::read::ZlibDecoder::new(raw)
-                .read_to_end(&mut out)
-                .is_ok()
-            {
-                return Ok(out);
+            match read_limited(flate2::read::ZlibDecoder::new(raw), limit) {
+                Ok(out) => Ok(out),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::InvalidData
+                        && e.to_string().contains("exceeds") =>
+                {
+                    Err(format!("deflate decode failed: {e}"))
+                }
+                Err(_) => read_limited(flate2::read::DeflateDecoder::new(raw), limit)
+                    .map_err(|e| format!("deflate decode failed: {e}")),
             }
-            out.clear();
-            flate2::read::DeflateDecoder::new(raw)
-                .read_to_end(&mut out)
-                .map_err(|e| format!("deflate decode failed: {e}"))?;
-            Ok(out)
         }
         Some(other) => Err(format!("unsupported content-encoding '{other}'")),
     }
@@ -165,6 +186,28 @@ mod tests {
         let mut e = GzEncoder::new(Vec::new(), Compression::default());
         e.write_all(data).unwrap();
         e.finish().unwrap()
+    }
+
+    #[test]
+    fn should_refuse_gzip_body_that_inflates_past_limit() {
+        // 40 MiB of zeros squeezes to a few tens of KiB.
+        let bomb = gzip(&vec![0u8; 40 << 20]);
+        assert!(bomb.len() < 128 * 1024);
+        let err = decode_content_limited(Some("gzip"), &bomb, 1 << 20).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let m = describe_body(Some("application/json"), Some("gzip"), &bomb, 1024);
+        assert_eq!(m.body_kind, BodyKind::Binary);
+        assert_eq!(m.size_decoded, m.size_wire, "nothing was inflated");
+    }
+
+    #[test]
+    fn should_refuse_deflate_body_that_inflates_past_limit() {
+        use flate2::write::ZlibEncoder;
+        let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+        e.write_all(&vec![0u8; 4 << 20]).unwrap();
+        let bomb = e.finish().unwrap();
+        assert!(decode_content_limited(Some("deflate"), &bomb, 1 << 20).is_err());
+        assert!(decode_content_limited(Some("deflate"), &bomb, 8 << 20).is_ok());
     }
 
     #[test]

@@ -6,9 +6,13 @@ use actix_web_actors::ws;
 use moxidize_core::api::agent::{
     AgentCapabilities, AgentRole, ConnectAgent, VmTemplate, PROTOCOL_VERSION,
 };
-use moxidize_core::api::auth::{AuthError, Token, TokenMetadata, TokenType};
+use moxidize_core::api::auth::{AuthError, PrincipalRole, Token, TokenMetadata, TokenType};
 
 use crate::{actors, state::ServerState};
+
+/// Largest file an agent may upload (an installer a build produced, for example). The
+/// body is held in memory while it is stored, so this is also the memory cost of one upload.
+const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn agent_config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::resource("/_agent/connect").route(web::get().to(connect_agent)))
@@ -16,7 +20,8 @@ pub fn agent_config(cfg: &mut web::ServiceConfig) {
         .service(
             web::resource("/_agent/file/{filename}")
                 .route(web::get().to(download_file))
-                .route(web::post().to(upload_file)),
+                .route(web::post().to(upload_file))
+                .app_data(web::PayloadConfig::new(MAX_UPLOAD_BYTES)),
         );
 }
 
@@ -60,52 +65,39 @@ async fn connect_agent(
         info.id,
         info.hostname
     );
-    let id = info.id.clone();
-    state.services.register_new_agent(info);
     ws::start(
-        actors::agent::AgentConnection::new(id, state.as_ref().clone()),
+        actors::agent::AgentConnection::new(info, state.as_ref().clone()),
         &req,
         stream,
     )
     .unwrap_or_else(|_| HttpResponse::InternalServerError().finish())
 }
 
-/// Validate the agent's authentication token
-/// Validates the agent's token and identity headers; returns the agent id.
-async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
-    // Extract Authorization header
+/// Checks the bearer token and that it belongs to the agent named in `Agent-Id`
+/// (prevents ID substitution). Returns the agent id and the role the token grants.
+async fn authenticate_agent(
+    req: &HttpRequest,
+    state: &ServerState,
+) -> Result<(String, PrincipalRole), AuthError> {
     let auth_header = req
         .headers()
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
         .ok_or(AuthError::TokenNotFound)?;
+    let token_str = auth_header
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AuthError::InvalidFormat("Expected 'Bearer {token}'".to_string()))?;
 
-    // Parse "Bearer {token}"
-    let token_str = if auth_header.starts_with("Bearer ") {
-        &auth_header[7..]
-    } else {
-        return Err(AuthError::InvalidFormat(
-            "Expected 'Bearer {token}'".to_string(),
-        ));
-    };
-
-    // Validate token against store
     let metadata = state.token_store.validate_token(token_str).await?;
 
-    // Verify agent_id matches (prevent ID substitution attack)
     let agent_id_header = req
         .headers()
         .get("Agent-Id")
         .and_then(|v| v.to_str().ok())
         .ok_or(AuthError::TokenNotFound)?;
-
-    let token_agent_id = metadata
-        .agent_id
-        .as_ref()
-        .ok_or(AuthError::PermissionDenied {
-            reason: "Agent token has no agent_id".to_string(),
-        })?;
-
+    let token_agent_id = metadata.agent_id.ok_or(AuthError::PermissionDenied {
+        reason: "Agent token has no agent_id".to_string(),
+    })?;
     if token_agent_id != agent_id_header {
         return Err(AuthError::PermissionDenied {
             reason: format!(
@@ -114,8 +106,13 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
             ),
         });
     }
+    Ok((token_agent_id, metadata.role))
+}
 
-    // Verify role matches (prevent role privilege escalation)
+/// For the WebSocket connection: the token and `Agent-Id` must match, and so must the
+/// role the agent announces (prevents role privilege escalation). Returns the agent id.
+async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<String, AuthError> {
+    let (agent_id, role) = authenticate_agent(req, state).await?;
     let role_header = req
         .headers()
         .get("Agent-Role")
@@ -124,25 +121,22 @@ async fn validate_agent_token(req: &HttpRequest, state: &ServerState) -> Result<
         .unwrap_or_default();
 
     // Admin tokens may connect as any role; all others must match exactly
-    if metadata.role != moxidize_core::api::auth::PrincipalRole::Admin {
-        let token_agent_role: AgentRole = match metadata.role {
-            moxidize_core::api::auth::PrincipalRole::Tester => AgentRole::RunExecutor,
-            moxidize_core::api::auth::PrincipalRole::VmSpawner => AgentRole::VmSpawner,
-            moxidize_core::api::auth::PrincipalRole::VersionDetector => AgentRole::VersionDetector,
-            moxidize_core::api::auth::PrincipalRole::Builder => AgentRole::Builder,
-            moxidize_core::api::auth::PrincipalRole::Admin => unreachable!(),
-        };
-        if token_agent_role != role_header {
-            return Err(AuthError::PermissionDenied {
-                reason: format!(
-                    "Agent role mismatch: token has {:?}, header has {:?}",
-                    token_agent_role, role_header
-                ),
-            });
-        }
+    let token_agent_role = match role {
+        PrincipalRole::Admin => return Ok(agent_id),
+        PrincipalRole::Tester => AgentRole::RunExecutor,
+        PrincipalRole::VmSpawner => AgentRole::VmSpawner,
+        PrincipalRole::VersionDetector => AgentRole::VersionDetector,
+        PrincipalRole::Builder => AgentRole::Builder,
+    };
+    if token_agent_role != role_header {
+        return Err(AuthError::PermissionDenied {
+            reason: format!(
+                "Agent role mismatch: token has {:?}, header has {:?}",
+                token_agent_role, role_header
+            ),
+        });
     }
-
-    Ok(token_agent_id.clone())
+    Ok(agent_id)
 }
 
 /// Self-enrollment endpoint: an agent presents a shared enrollment token
@@ -165,6 +159,14 @@ async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Respon
         }
     };
 
+    let info = match agent_info(&req) {
+        Some(v) => v,
+        None => {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({ "error": "missing agent identity headers" }))
+        }
+    };
+
     let enrollment = match state.token_store.consume_enrollment_token(token_str).await {
         Ok(v) => v,
         Err(AuthError::TokenNotFound) => return HttpResponse::Unauthorized().finish(),
@@ -179,14 +181,6 @@ async fn enroll_agent(req: HttpRequest, state: Data<ServerState>) -> impl Respon
         Err(e) => {
             log::warn!("enroll_agent: enrollment token validation failed: {}", e);
             return HttpResponse::Forbidden().finish();
-        }
-    };
-
-    let info = match agent_info(&req) {
-        Some(v) => v,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(serde_json::json!({ "error": "missing agent identity headers" }))
         }
     };
 
@@ -230,8 +224,8 @@ async fn download_file(
     filename: Path<String>,
     state: Data<ServerState>,
 ) -> impl Responder {
-    // Validate agent token for file download
-    if let Err(e) = validate_agent_token(&request, state.as_ref()).await {
+    // Agents send no role on file requests; the token and its agent id are the check.
+    if let Err(e) = authenticate_agent(&request, state.as_ref()).await {
         log::warn!("File download authentication failed: {:?}", e);
         return HttpResponse::Forbidden().finish();
     }
@@ -258,8 +252,8 @@ async fn upload_file(
     state: Data<ServerState>,
 ) -> impl Responder {
     use crate::paths::UploadError;
-    let agent_id = match validate_agent_token(&request, state.as_ref()).await {
-        Ok(id) => id,
+    let agent_id = match authenticate_agent(&request, state.as_ref()).await {
+        Ok((id, _)) => id,
         Err(e) => {
             log::warn!("File upload authentication failed: {:?}", e);
             return HttpResponse::Forbidden().finish();
@@ -372,4 +366,171 @@ fn parse_vm_templates(data: &str) -> Vec<VmTemplate> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        actors::logs::LogServer,
+        controllers::proxy_test::MockServerServices,
+        services::{
+            auth::{InMemoryTokenStore, TokenStore},
+            credentials::CredentialStore,
+        },
+        state::{ProxyRuntime, ServerState},
+    };
+    use actix::Actor;
+    use actix_web::{test, App};
+    use moxidize_core::api::auth::PrincipalRole;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    fn state_with(store: Arc<InMemoryTokenStore>) -> ServerState {
+        ServerState {
+            log_server: LogServer::new().start(),
+            services: Arc::new(MockServerServices::new()),
+            scenarios: Arc::new(RwLock::new(vec![])),
+            token_store: store,
+            credentials: Arc::new(RwLock::new(CredentialStore::new())),
+            agent_registry: Arc::new(Mutex::new(BTreeMap::new())),
+            log_dir: Arc::new(PathBuf::from(".")),
+            admin_users: Vec::new(),
+            proxy: ProxyRuntime::build(Default::default()).unwrap(),
+            evidence: None,
+        }
+    }
+
+    fn meta(token_type: TokenType, agent: Option<&str>, role: PrincipalRole) -> TokenMetadata {
+        TokenMetadata {
+            token_type,
+            agent_id: agent.map(str::to_string),
+            user_id: None,
+            role,
+            created_at: 0,
+            expires_at: None,
+            remaining_uses: None,
+        }
+    }
+
+    async fn store_with_agent_token(role: PrincipalRole) -> Arc<InMemoryTokenStore> {
+        let store = Arc::new(InMemoryTokenStore::new());
+        store
+            .add_token(
+                Token::Agent("Agent::t".into()),
+                meta(TokenType::Agent, Some("agent-1"), role),
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    #[actix_web::test]
+    async fn should_allow_builder_token_to_download_file() {
+        let state = state_with(store_with_agent_token(PrincipalRole::Builder).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(agent_config),
+        )
+        .await;
+        // The agent's download request carries no Agent-Role header.
+        let req = test::TestRequest::get()
+            .uri("/_agent/file/no-such-file.bin")
+            .insert_header(("Authorization", "Bearer Agent::t"))
+            .insert_header(("Agent-Id", "agent-1"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 404, "authenticated, file missing");
+    }
+
+    #[actix_web::test]
+    async fn should_reject_file_download_with_another_agents_id() {
+        let state = state_with(store_with_agent_token(PrincipalRole::Builder).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(agent_config),
+        )
+        .await;
+        let req = test::TestRequest::get()
+            .uri("/_agent/file/no-such-file.bin")
+            .insert_header(("Authorization", "Bearer Agent::t"))
+            .insert_header(("Agent-Id", "agent-2"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    #[actix_web::test]
+    async fn should_still_refuse_websocket_connect_with_a_mismatched_role() {
+        let state = state_with(store_with_agent_token(PrincipalRole::Builder).await);
+        let req = test::TestRequest::get()
+            .insert_header(("Authorization", "Bearer Agent::t"))
+            .insert_header(("Agent-Id", "agent-1"))
+            .insert_header(("Agent-Role", "RunExecutor"))
+            .to_http_request();
+        assert!(validate_agent_token(&req, &state).await.is_err());
+        let req = test::TestRequest::get()
+            .insert_header(("Authorization", "Bearer Agent::t"))
+            .insert_header(("Agent-Id", "agent-1"))
+            .insert_header(("Agent-Role", "Builder"))
+            .to_http_request();
+        assert!(validate_agent_token(&req, &state).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn should_accept_an_upload_larger_than_the_default_body_limit() {
+        let state = state_with(store_with_agent_token(PrincipalRole::Builder).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(agent_config),
+        )
+        .await;
+        let name = format!("upload-limit-test-{}.bin", std::process::id());
+        let req = test::TestRequest::post()
+            .uri(&format!("/_agent/file/{name}"))
+            .insert_header(("Authorization", "Bearer Agent::t"))
+            .insert_header(("Agent-Id", "agent-1"))
+            .set_payload(vec![7u8; 600 * 1024])
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        let _ = std::fs::remove_dir_all(crate::paths::get().uploads_dir.join("unassigned"));
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[actix_web::test]
+    async fn should_not_use_an_enrollment_token_when_identity_headers_are_missing() {
+        let store = Arc::new(InMemoryTokenStore::new());
+        let mut enrollment = meta(TokenType::Enrollment, None, PrincipalRole::Tester);
+        enrollment.remaining_uses = Some(1);
+        store
+            .add_token(Token::Enrollment("Enroll::e".into()), enrollment)
+            .await
+            .unwrap();
+        let state = state_with(store.clone());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(agent_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri("/_agent/enroll")
+            .insert_header(("Authorization", "Bearer Enroll::e"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 400);
+        assert_eq!(
+            store
+                .get_metadata("Enroll::e")
+                .await
+                .unwrap()
+                .remaining_uses,
+            Some(1),
+            "a request that cannot enroll must not burn a use"
+        );
+    }
 }

@@ -14,7 +14,10 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,46 @@ pub fn get() -> &'static DataPaths {
 /// Writes `bytes` to `path` readable by the owner only. Tokens and the database hold
 /// credentials, so they must not be world-readable whatever the umask says.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    open_private(path)?.write_all(bytes)
+}
+
+/// Like [`write_private`], but a crash or a full disk mid-write cannot leave `path`
+/// truncated: the bytes go to a temporary file next to it, are synced to disk, and
+/// replace `path` in one rename. For state that cannot be rebuilt (tokens, the
+/// database snapshot).
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_private(path, bytes, true)
+}
+
+/// [`write_private_atomic`] without the sync: `path` is still never seen half written,
+/// but a power cut may lose the newest write. For copies that can be rebuilt, where
+/// the cost of a sync on every write is not worth it.
+pub fn write_private_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_private(path, bytes, false)
+}
+
+fn replace_private(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut tmp_name = path.as_os_str().to_owned();
+    // A name of its own, so concurrent writers of the same file never share a temp file.
+    tmp_name.push(format!(".{}.tmp", COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp_name);
+    let written = open_private(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    });
+    // `rename` replaces an existing file on both Unix and Windows.
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -69,14 +112,14 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     {
         // `mode` only applies to a file this call creates.
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(bytes)
+    Ok(file)
 }
 
 /// A file agents may download: `workspace/files/<name>`, else the flat
@@ -256,5 +299,28 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_atomic_write_replaces_the_file_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mox-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.json");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_atomic(&file, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Instant,
+};
 
 use actix_web::{
     http::{header::HeaderMap, StatusCode},
@@ -10,17 +14,17 @@ use moxidize_core::api::agent::ConnectAgent;
 
 use crate::{
     domains::capture::{
-        CaptureClient, CaptureError, CaptureRecord, CaptureRequest, CaptureResponse,
-        CaptureUpstream, RhaiOutcome, CAPTURE_SCHEMA,
+        CaptureAttribution, CaptureClient, CaptureError, CaptureMock, CapturePatch, CaptureRecord,
+        CaptureRequest, CaptureResponse, CaptureUpstream, RhaiOutcome, CAPTURE_SCHEMA,
     },
     services::capture::{
         body::{describe_body, parse_json_body},
         now_rfc3339,
-        redact::{
-            redact_headers, redact_json, scrub_headers, scrub_json, scrub_text, MIN_SCRUB_LEN,
-        },
+        redact::{redact_form, redact_headers, redact_json, scrub_headers, scrub_json, scrub_text},
     },
     services::expectations::ObservedExchange,
+    services::mock::{MockDecision, MockMode, MockRequest, UpstreamReply},
+    services::Attribution,
     state::{ProxyRuntime, ServerState},
     utils::now_milliseconds,
 };
@@ -40,42 +44,97 @@ const NOT_FORWARDED: &[&str] = &[
     "content-length",
 ];
 
-/// Inner SSRF guard — always compiled so tests can call it directly.
-fn is_safe_proxy_target_inner(authority: &str) -> bool {
-    let host = authority.split(':').next().unwrap_or(authority).trim();
-    if host.is_empty() {
-        return false;
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        return false;
-    }
-    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        if ip.is_loopback() || ip.is_unspecified() {
-            return false;
-        }
-        if let std::net::IpAddr::V4(v4) = ip {
-            let o = v4.octets();
-            // RFC-1918 and link-local blocks.
-            if o[0] == 10
-                || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 169 && o[1] == 254)
-            {
-                return false;
-            }
-        }
-    }
-    true
+/// The target as a URL, when it is `http(s)://host[:port]` and nothing more; a bare
+/// `host:port` gets a scheme. The host the guard judges is the one the URL parser
+/// reads, so credentials, brackets or numeric spellings cannot hide another one.
+fn parse_proxy_target(target: &str) -> Option<reqwest::Url> {
+    let (base, _) = normalize_target(target, "https");
+    let url = reqwest::Url::parse(&base).ok()?;
+    (matches!(url.scheme(), "http" | "https") && crate::config::is_plain_target(&url))
+        .then_some(url)
 }
 
-/// Returns false if the proxy authority resolves to a loopback, link-local, or RFC-1918
-/// address, unless the operator listed it in `MOXIDIZE_PROXY_ALLOWED_TARGETS`.
-fn is_safe_proxy_target(authority: &str, allowed: &[String]) -> bool {
-    allowed
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(authority.trim()))
-        || is_safe_proxy_target_inner(authority)
+fn is_internal_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        // 0.0.0.0/8, "this network"
+        || octets[0] == 0
+        // 100.64.0.0/10, carrier-grade NAT
+        || (octets[0] == 100 && (64..128).contains(&octets[1]))
+}
+
+fn is_internal_v6(ip: Ipv6Addr) -> bool {
+    // An IPv4 address carried inside an IPv6 one (`::ffff:a.b.c.d`) is that address.
+    if let Some(v4) = ip.to_ipv4() {
+        return is_internal_v4(v4);
+    }
+    let s = ip.segments();
+    // NAT64's well-known prefix `64:ff9b::/96` carries one in its last 32 bits.
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let [a, b] = s[6].to_be_bytes();
+        let [c, d] = s[7].to_be_bytes();
+        return is_internal_v4(Ipv4Addr::new(a, b, c, d));
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // unique local fc00::/7 and link-local fe80::/10
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+}
+
+/// A host the proxy must not reach on a scenario's say-so: loopback, private, link-local
+/// and similar addresses, and `localhost`. A name that merely resolves to one is not
+/// caught here (no lookup is made).
+fn is_internal_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    match host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(IpAddr::V4(ip)) => is_internal_v4(ip),
+        Ok(IpAddr::V6(ip)) => is_internal_v6(ip),
+        Err(_) => {
+            let host = host.to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+    }
+}
+
+/// A plain `http(s)://host[:port]` target whose host is not internal.
+fn is_safe_proxy_target_inner(target: &str) -> bool {
+    parse_proxy_target(target)
+        .is_some_and(|url| url.host_str().is_some_and(|host| !is_internal_host(host)))
+}
+
+/// The `host:port` forms an allowlist entry can take for `url`: its port when it names
+/// one, otherwise the bare host and the scheme's default port.
+fn allowlist_names(url: &reqwest::Url) -> Vec<String> {
+    let host = url.host_str().unwrap_or_default();
+    match (url.port(), url.port_or_known_default()) {
+        (Some(port), _) => vec![format!("{host}:{port}")],
+        (None, Some(default)) => vec![host.to_string(), format!("{host}:{default}")],
+        (None, None) => vec![host.to_string()],
+    }
+}
+
+/// Whether the proxy may forward to `target`: it must be a plain `http(s)://host[:port]`
+/// naming a host that is not internal, unless the operator listed exactly that host
+/// and port in `MOXIDIZE_PROXY_ALLOWED_TARGETS`.
+fn is_safe_proxy_target(target: &str, allowed: &[String]) -> bool {
+    is_safe_proxy_target_inner(target)
+        || parse_proxy_target(target).is_some_and(|url| {
+            let names = allowlist_names(&url);
+            allowed
+                .iter()
+                .any(|entry| names.iter().any(|name| entry.eq_ignore_ascii_case(name)))
+        })
 }
 
 pub fn proxy_config(cfg: &mut web::ServiceConfig) {
@@ -154,6 +213,11 @@ struct Exchange {
     upstream: Option<CaptureUpstream>,
     error: Option<CaptureError>,
     rhai: Vec<RhaiOutcome>,
+    mock: Option<CaptureMock>,
+    patched: Option<CapturePatch>,
+    attribution: Option<CaptureAttribution>,
+    /// The run an attribution script gave the request to, when one did.
+    claimed_run: Option<String>,
 }
 
 impl Exchange {
@@ -184,6 +248,30 @@ impl Exchange {
             upstream: None,
             error: None,
             rhai: Vec::new(),
+            mock: None,
+            patched: None,
+            attribution: None,
+            claimed_run: None,
+        }
+    }
+
+    /// The request as attribution scripts and mock rules see it.
+    fn mock_request(&self) -> MockRequest {
+        let ct = self.req_headers.get("content-type").and_then(|v| v.first());
+        let ce = self
+            .req_headers
+            .get("content-encoding")
+            .and_then(|v| v.first());
+        MockRequest {
+            method: self.method.clone(),
+            path: self.path.clone(),
+            query: self.query.clone(),
+            headers: flat_headers(&self.req_headers),
+            json: parse_json_body(
+                ct.map(String::as_str),
+                ce.map(String::as_str),
+                &self.req_body,
+            ),
         }
     }
 
@@ -217,6 +305,7 @@ impl Exchange {
                 .error
                 .as_ref()
                 .map(|e| format!("{}: {}", e.kind, e.message)),
+            ..Default::default()
         }
     }
 
@@ -314,18 +403,46 @@ impl Exchange {
             );
         }
 
+        if let Some(q) = self.query.as_mut() {
+            *q = redact_form(
+                q,
+                &cfg.redact_json_keys,
+                "request.query",
+                &mut redactions,
+                &mut secrets,
+            );
+        }
+        if is_form(req_ct.as_deref()) {
+            if let Some(t) = req_msg.body_text.as_mut() {
+                *t = redact_form(
+                    t,
+                    &cfg.redact_json_keys,
+                    "request.body_text",
+                    &mut redactions,
+                    &mut secrets,
+                );
+            }
+        }
+        if is_form(reply.header("content-type").as_deref()) {
+            if let Some(t) = resp_msg.body_text.as_mut() {
+                *t = redact_form(
+                    t,
+                    &cfg.redact_json_keys,
+                    "response.body_text",
+                    &mut redactions,
+                    &mut secrets,
+                );
+            }
+        }
+
         // Redacting by name only finds secrets where they are expected. Remember the
         // values found (for the whole run) and scrub them out of everything else too:
         // a secret echoed under another key, in a URL, or in a later exchange.
-        let known: Vec<String> = {
-            let mut set = rt.known_secrets.lock().unwrap_or_else(|p| p.into_inner());
-            for s in secrets {
-                if s.chars().count() >= MIN_SCRUB_LEN {
-                    set.insert(s);
-                }
-            }
-            set.iter().cloned().collect()
-        };
+        let known = rt
+            .known_secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .learn(self.run_id.as_deref(), secrets);
         if !known.is_empty() {
             scrub_headers(
                 &mut req_msg.headers,
@@ -354,6 +471,16 @@ impl Exchange {
                 if let Some(clean) = scrub_text(q, &known) {
                     *q = clean;
                     redactions.push("request.query".into());
+                }
+            }
+            if let Some(clean) = scrub_text(&self.path, &known) {
+                self.path = clean;
+                redactions.push("request.path".into());
+            }
+            if let Some(e) = self.error.as_mut() {
+                if let Some(clean) = scrub_text(&e.message, &known) {
+                    e.message = clean;
+                    redactions.push("error.message".into());
                 }
             }
             if let Some(u) = self.upstream.as_mut() {
@@ -397,6 +524,9 @@ impl Exchange {
             }),
             error: self.error,
             rhai: self.rhai,
+            mock: self.mock,
+            patched: self.patched,
+            attribution: self.attribution,
             redactions,
         };
         if let Some((store, run, agent)) = per_run {
@@ -435,13 +565,20 @@ async fn read_body(mut stream: web::Payload, max: usize) -> Result<Bytes, BodyEr
 /// `scheme://authority` for a target written either as a full URL or as a bare
 /// `host:port`; a bare target uses `default_scheme`. Returns `(base, authority)`.
 fn normalize_target(raw: &str, default_scheme: &str) -> (String, String) {
-    let raw = raw.trim().trim_end_matches('/');
+    let raw = raw.trim();
+    // The scheme comes off before the trailing `/` does: trimming first would turn a
+    // bare `http://` into the host name `http:`.
     for scheme in ["http://", "https://"] {
         if let Some(rest) = raw.strip_prefix(scheme) {
-            return (raw.to_string(), rest.to_string());
+            let authority = rest.trim_end_matches('/');
+            return (format!("{scheme}{authority}"), authority.to_string());
         }
     }
-    (format!("{default_scheme}://{raw}"), raw.to_string())
+    let authority = raw.trim_end_matches('/');
+    (
+        format!("{default_scheme}://{authority}"),
+        authority.to_string(),
+    )
 }
 
 /// Picks the upstream for this request. Returns `(base_url, authority, source)`.
@@ -472,6 +609,14 @@ fn resolve_upstream(
     Some((base, authority, source))
 }
 
+fn is_form(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|c| {
+        c.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("application/x-www-form-urlencoded")
+    })
+}
+
 fn flat_headers(map: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, String> {
     map.iter().map(|(k, v)| (k.clone(), v.join(", "))).collect()
 }
@@ -486,7 +631,10 @@ async fn proxy_request(
     // Report the exchange so the agent's open expectations can be checked against it.
     // Unattributed traffic has no run, so there is nothing to check.
     if let Some(agent_id) = ex.moxidize_agent.clone() {
-        ex.run_id = state.services.run_for_agent(&agent_id);
+        ex.run_id = ex
+            .claimed_run
+            .clone()
+            .or_else(|| state.services.run_for_agent(&agent_id));
         let resolved = state
             .services
             .observe_exchange(&agent_id, ex.observed(&reply));
@@ -507,6 +655,15 @@ async fn proxy_request(
     let response = reply.to_http();
     ex.finish(&state.proxy, &reply);
     response
+}
+
+/// The status and error kind a failed upstream call is reported with.
+fn classify_reqwest_error(e: &reqwest::Error) -> (StatusCode, &'static str) {
+    if e.is_timeout() {
+        (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout")
+    } else {
+        (StatusCode::BAD_GATEWAY, "upstream_connect")
+    }
 }
 
 async fn forward(
@@ -535,72 +692,7 @@ async fn forward(
         }
     }
 
-    // Attribute the request to a moxidize agent by source address. X-Forwarded-For is
-    // only believed when the operator says there is a trusted proxy in front.
-    let agent_ip = match (&ex.client.forwarded_for, cfg.trust_xff) {
-        (Some(f), true) => f.split(',').next().unwrap_or("").trim().to_string(),
-        _ => ex.client.peer.clone(),
-    };
-    log::debug!(
-        "Proxy request: {} {} (client ip={})",
-        ex.method,
-        req.uri(),
-        agent_ip
-    );
-    let agent = match state.services.agent_from_ip(&agent_ip) {
-        Ok(a) => Some(a),
-        Err(_) if cfg.allow_unknown_clients => None,
-        Err(_) => {
-            log::warn!("Proxy request from unknown IP {}", agent_ip);
-            return ex.fail(
-                StatusCode::UNAUTHORIZED,
-                "unknown_client",
-                format!("no agent is registered from {agent_ip}"),
-            );
-        }
-    };
-    ex.moxidize_agent = agent.as_ref().map(|a| a.id.clone());
-
-    let default_scheme = req.uri().scheme_str().unwrap_or("https").to_string();
-    let Some((base, authority, source)) = resolve_upstream(state, agent.as_ref(), &default_scheme)
-    else {
-        return ex.fail(
-            StatusCode::BAD_GATEWAY,
-            "no_upstream",
-            "no remote server is configured for this request".into(),
-        );
-    };
-    // The operator-set upstream is trusted; scenario-supplied targets are not.
-    let configured_authority = cfg
-        .upstream
-        .as_deref()
-        .map(|u| normalize_target(u, "https").1);
-    let trusted =
-        source == "configured" && configured_authority.as_deref() == Some(authority.as_str());
-    if !trusted && !is_safe_proxy_target(&authority, &cfg.allowed_targets) {
-        log::error!(
-            "Proxy SSRF guard: refusing to forward to unsafe target '{}'",
-            authority
-        );
-        return ex.fail(
-            StatusCode::BAD_GATEWAY,
-            "ssrf_blocked",
-            format!("target '{authority}' is not allowed"),
-        );
-    }
-    let url = format!(
-        "{}{}",
-        base,
-        req.uri()
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/")
-    );
-    ex.upstream = Some(CaptureUpstream {
-        url: url.clone(),
-        source: source.to_string(),
-    });
-
+    // The body is read first: attribution scripts and mock rules look at it.
     let body = match read_body(stream, cfg.max_body_bytes).await {
         Ok(b) => b,
         Err(BodyError::TooLarge) => {
@@ -619,8 +711,301 @@ async fn forward(
         }
     };
     ex.req_body = body.clone();
+    let mock_req = ex.mock_request();
 
-    let mut builder = state.proxy.client.request(req.method().clone(), &url);
+    let agent = match attribute(req, state, ex, &mock_req) {
+        Ok(agent) => agent,
+        Err(reply) => return reply,
+    };
+    ex.moxidize_agent = agent.as_ref().map(|a| a.id.clone());
+
+    if let Some(a) = &agent {
+        if let Some(reply) = try_mock(state, ex, a, &mock_req).await {
+            return reply;
+        }
+    }
+
+    let url = match pick_upstream(req, state, agent.as_ref(), ex) {
+        Ok(url) => url,
+        Err(reply) => return reply,
+    };
+    let reply = send_upstream(req, state, ex, &url, body).await;
+    match &agent {
+        Some(a) if ex.error.is_none() => patch_upstream_reply(state, ex, a, &mock_req, reply),
+        _ => reply,
+    }
+}
+
+/// Lets the run's `patch` rules edit the upstream reply (JSON or text, decoded first)
+/// before the client gets it. A reply that cannot be decoded goes through untouched; a
+/// rule that fails answers `500 mock_script_error` so the run cannot pass on a reply
+/// the scenario meant to change and did not.
+fn patch_upstream_reply(
+    state: &ServerState,
+    ex: &mut Exchange,
+    agent: &ConnectAgent,
+    mock_req: &MockRequest,
+    reply: Reply,
+) -> Reply {
+    let encoding = reply
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| String::from_utf8_lossy(v).trim().to_ascii_lowercase());
+    let body =
+        match crate::services::capture::body::decode_content(encoding.as_deref(), &reply.body) {
+            Ok(b) => b,
+            Err(e) => {
+                log::debug!("patch rules skipped for {} {}: {e}", ex.method, ex.path);
+                return reply;
+            }
+        };
+    let upstream = UpstreamReply {
+        status: reply.status,
+        headers: reply
+            .headers
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.to_ascii_lowercase(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect(),
+        body,
+    };
+    match state
+        .services
+        .mock_patch(&agent.id, ex.claimed_run.as_deref(), mock_req, &upstream)
+    {
+        None => reply,
+        Some(Ok((rules, edited))) => {
+            let mut headers: Vec<(String, Vec<u8>)> = edited
+                .headers
+                .into_iter()
+                .filter(|(n, _)| n != "content-encoding" && n != "content-length")
+                .map(|(n, v)| (n, v.into_bytes()))
+                .collect();
+            headers.push(("x-moxidize-patched".into(), rules.join(",").into_bytes()));
+            ex.patched = Some(CapturePatch { rules });
+            Reply {
+                status: edited.status,
+                headers,
+                body: Bytes::from(edited.body),
+            }
+        }
+        Some(Err(failure)) => {
+            ex.patched = Some(CapturePatch {
+                rules: vec![failure.rule.clone()],
+            });
+            ex.fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mock_script_error",
+                format!("patch rule '{}': {}", failure.rule, failure.message),
+            )
+        }
+    }
+}
+
+/// Attributes the request to a moxidize agent: first by the runs' attribution scripts,
+/// else by source address. X-Forwarded-For is only believed when the operator says
+/// there is a trusted proxy in front. `Ok(None)` is an unknown client the operator
+/// allows; the `Err` is the reply that refuses the request.
+fn attribute(
+    req: &HttpRequest,
+    state: &ServerState,
+    ex: &mut Exchange,
+    mock_req: &MockRequest,
+) -> Result<Option<ConnectAgent>, Reply> {
+    let cfg = &state.proxy.config;
+    let agent_ip = match (&ex.client.forwarded_for, cfg.trust_xff) {
+        (Some(f), true) => f.split(',').next().unwrap_or("").trim().to_string(),
+        _ => ex.client.peer.clone(),
+    };
+    log::debug!(
+        "Proxy request: {} {} (client ip={})",
+        ex.method,
+        req.path(),
+        agent_ip
+    );
+    match state.services.attribute_request(&agent_ip, mock_req) {
+        Attribution::Claimed {
+            agent,
+            run_id,
+            method,
+        } => {
+            ex.attribution = Some(CaptureAttribution {
+                method: method.to_string(),
+                run_id: Some(run_id.clone()),
+                agent: agent.id.clone(),
+            });
+            ex.claimed_run = Some(run_id);
+            Ok(Some(agent))
+        }
+        Attribution::Ambiguous(runs) => Err(ex.fail(
+            StatusCode::CONFLICT,
+            "ambiguous_attribution",
+            format!(
+                "the attribution scripts of runs {} all claim this request",
+                runs.join(", ")
+            ),
+        )),
+        Attribution::Unclaimed => match state.services.agent_from_ip(&agent_ip) {
+            Ok(a) => {
+                let runs = state.services.mock_runs_for_agent(&a.id);
+                if runs.len() > 1 {
+                    return Err(ex.fail(
+                        StatusCode::CONFLICT,
+                        "ambiguous_attribution",
+                        format!(
+                            "agent {} is in several mocking runs ({}) and no attribution script decided",
+                            a.id,
+                            runs.join(", ")
+                        ),
+                    ));
+                }
+                ex.attribution = Some(CaptureAttribution {
+                    method: "ip".into(),
+                    run_id: None,
+                    agent: a.id.clone(),
+                });
+                Ok(Some(a))
+            }
+            Err(_) if cfg.allow_unknown_clients => Ok(None),
+            Err(_) => {
+                log::warn!("Proxy request from unknown IP {}", agent_ip);
+                Err(ex.fail(
+                    StatusCode::UNAUTHORIZED,
+                    "unknown_client",
+                    format!("no agent is registered from {agent_ip}"),
+                ))
+            }
+        },
+    }
+}
+
+/// A run that mocks answers the request itself; nothing reaches an upstream. `None`
+/// means no rule took it and the request is forwarded.
+async fn try_mock(
+    state: &ServerState,
+    ex: &mut Exchange,
+    agent: &ConnectAgent,
+    mock_req: &MockRequest,
+) -> Option<Reply> {
+    match state
+        .services
+        .mock_decision(&agent.id, ex.claimed_run.as_deref(), mock_req)
+    {
+        Some((_, MockDecision::Reply(m))) => {
+            if !m.delay.is_zero() {
+                actix_web::rt::time::sleep(m.delay).await;
+            }
+            ex.mock = Some(CaptureMock {
+                rule: m.rule.clone(),
+                hit: m.hit,
+            });
+            let mut headers: Vec<(String, Vec<u8>)> = m
+                .headers
+                .into_iter()
+                .map(|(n, v)| (n, v.into_bytes()))
+                .collect();
+            headers.push(("via".into(), b"1.1 moxidize".to_vec()));
+            headers.push(("x-moxidize-mock".into(), m.rule.into_bytes()));
+            Some(Reply {
+                status: m.status,
+                headers,
+                body: Bytes::from(m.body),
+            })
+        }
+        Some((_, MockDecision::Failed { rule, message })) => {
+            ex.mock = Some(CaptureMock {
+                rule: rule.clone(),
+                hit: 0,
+            });
+            Some(ex.fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mock_script_error",
+                format!("mock rule '{rule}': {message}"),
+            ))
+        }
+        Some((MockMode::Only, MockDecision::NoMatch)) => Some(ex.fail(
+            StatusCode::NOT_IMPLEMENTED,
+            "mock_no_match",
+            format!("no mock rule answers {} {}", ex.method, ex.path),
+        )),
+        _ => None,
+    }
+}
+
+/// The full upstream URL for the request, recorded on the exchange. The SSRF guard
+/// applies here: the operator-set upstream is trusted, scenario-supplied targets are not.
+fn pick_upstream(
+    req: &HttpRequest,
+    state: &ServerState,
+    agent: Option<&ConnectAgent>,
+    ex: &mut Exchange,
+) -> Result<String, Reply> {
+    let cfg = &state.proxy.config;
+    let default_scheme = req.uri().scheme_str().unwrap_or("https").to_string();
+    let Some((base, authority, source)) = resolve_upstream(state, agent, &default_scheme) else {
+        return Err(ex.fail(
+            StatusCode::BAD_GATEWAY,
+            "no_upstream",
+            "no remote server is configured for this request".into(),
+        ));
+    };
+    let configured_authority = cfg
+        .upstream
+        .as_deref()
+        .map(|u| normalize_target(u, "https").1);
+    let trusted =
+        source == "configured" && configured_authority.as_deref() == Some(authority.as_str());
+    if !trusted && !is_safe_proxy_target(&base, &cfg.allowed_targets) {
+        log::error!(
+            "Proxy SSRF guard: refusing to forward to unsafe target '{}'",
+            authority
+        );
+        return Err(ex.fail(
+            StatusCode::BAD_GATEWAY,
+            "ssrf_blocked",
+            format!("target '{authority}' is not allowed"),
+        ));
+    }
+    let url = format!(
+        "{}{}",
+        base,
+        req.uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/")
+    );
+    ex.upstream = Some(CaptureUpstream {
+        url: url.clone(),
+        source: source.to_string(),
+    });
+    Ok(url)
+}
+
+/// Sends the request to `url` and reads the answer, within the body size limit.
+async fn send_upstream(
+    req: &HttpRequest,
+    state: &ServerState,
+    ex: &mut Exchange,
+    url: &str,
+    body: Bytes,
+) -> Reply {
+    let cfg = &state.proxy.config;
+    let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(e) => {
+            return ex.fail(
+                StatusCode::BAD_REQUEST,
+                "invalid_method",
+                format!("unsupported request method '{}': {e}", req.method()),
+            )
+        }
+    };
+    let mut builder = state.proxy.client.request(method, url);
     for (name, value) in req.headers().iter() {
         let n = name.as_str();
         if NOT_FORWARDED.contains(&n) || (n == "host" && !cfg.preserve_host) {
@@ -628,15 +1013,11 @@ async fn forward(
         }
         builder = builder.header(n, value.as_bytes());
     }
-    let response = match builder.body(body.to_vec()).send().await {
+    let mut response = match builder.body(body.to_vec()).send().await {
         Ok(v) => v,
         Err(e) => {
-            let (status, kind) = if e.is_timeout() {
-                (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout")
-            } else {
-                (StatusCode::BAD_GATEWAY, "upstream_connect")
-            };
-            return ex.fail(status, kind, e.to_string());
+            let (status, kind) = classify_reqwest_error(&e);
+            return ex.fail(status, kind, e.without_url().to_string());
         }
     };
 
@@ -644,7 +1025,7 @@ async fn forward(
     log::debug!(
         "Proxy response: {} {} → {}",
         ex.method,
-        req.uri(),
+        req.path(),
         status.as_u16()
     );
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -655,37 +1036,58 @@ async fn forward(
         headers.push((n.as_str().to_string(), v.as_bytes().to_vec()));
     }
     headers.push(("via".into(), b"1.1 moxidize".to_vec()));
-    let resp_bytes = match response.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            let kind = if e.is_timeout() {
-                "upstream_timeout"
-            } else {
-                "upstream_connect"
-            };
-            let st = if e.is_timeout() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            return ex.fail(
-                st,
-                kind,
-                format!("reading the upstream response failed: {e}"),
-            );
+    if response
+        .content_length()
+        .is_some_and(|n| n > cfg.max_body_bytes as u64)
+    {
+        return ex.fail(
+            StatusCode::BAD_GATEWAY,
+            "body_too_large",
+            format!(
+                "the upstream response exceeds the {} byte limit",
+                cfg.max_body_bytes
+            ),
+        );
+    }
+    // Read chunk by chunk so a response without a length cannot fill the memory.
+    let mut collected = web::BytesMut::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if collected.len() + chunk.len() > cfg.max_body_bytes {
+                    return ex.fail(
+                        StatusCode::BAD_GATEWAY,
+                        "body_too_large",
+                        format!(
+                            "the upstream response exceeds the {} byte limit",
+                            cfg.max_body_bytes
+                        ),
+                    );
+                }
+                collected.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let (status, kind) = classify_reqwest_error(&e);
+                return ex.fail(
+                    status,
+                    kind,
+                    format!("reading the upstream response failed: {}", e.without_url()),
+                );
+            }
         }
-    };
+    }
 
     Reply {
         status: status.as_u16(),
         headers,
-        body: resp_bytes,
+        body: collected.freeze(),
     }
 }
 
 #[cfg(test)]
 mod ssrf_tests {
-    use super::is_safe_proxy_target_inner;
+    use super::{is_safe_proxy_target, is_safe_proxy_target_inner};
 
     #[test]
     fn localhost_is_unsafe() {
@@ -737,5 +1139,129 @@ mod ssrf_tests {
     fn empty_authority_is_unsafe() {
         assert!(!is_safe_proxy_target_inner(""));
         assert!(!is_safe_proxy_target_inner(":8080"));
+    }
+
+    #[test]
+    fn should_reject_loopback_and_private_targets_in_all_forms() {
+        for target in [
+            // a path, userinfo or brackets must not hide the host
+            "http://127.0.0.1/api",
+            "https://10.0.0.1/",
+            "http://x@169.254.169.254",
+            "http://user:pw@example.com",
+            "http://[::1]:8080",
+            // numeric spellings of 127.0.0.1
+            "http://2130706433/",
+            "http://127.1/",
+            "http://0x7f.0.0.1",
+            // other internal IPv4 ranges
+            "http://100.64.0.1",
+            "http://100.127.255.255",
+            "http://0.1.2.3",
+            "http://255.255.255.255",
+            "http://224.0.0.1",
+            // internal IPv6, directly and through an embedded IPv4
+            "http://[fd00::1]",
+            "http://[fe80::1]",
+            "http://[ff02::1]",
+            "http://[::ffff:10.0.0.1]",
+            "http://[::ffff:7f00:1]",
+            "http://[64:ff9b::a00:1]",
+            // localhost spellings
+            "http://LOCALHOST",
+            "http://localhost.",
+            "http://a.localhost:80",
+            // not an http(s) target with a plain host
+            "ftp://example.com",
+            "https://example.com/some/path",
+            "https://example.com?x=1",
+            "https://example.com#frag",
+            "http://",
+        ] {
+            assert!(
+                !is_safe_proxy_target_inner(target),
+                "{target} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn should_accept_public_targets_in_url_and_bare_forms() {
+        for target in [
+            "https://example.com",
+            "https://example.com/",
+            "http://example.com:8080",
+            "example.com:8443",
+            "http://[2001:4860:4860::8888]",
+            "http://100.63.255.255",
+            "http://100.128.0.1",
+            "http://[64:ff9b::808:808]",
+        ] {
+            assert!(
+                is_safe_proxy_target_inner(target),
+                "{target} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowlisted_target_matches_only_its_own_host_and_port() {
+        let allowed = ["10.1.2.3:29080".to_string()];
+
+        assert!(is_safe_proxy_target("http://10.1.2.3:29080", &allowed));
+        assert!(is_safe_proxy_target("10.1.2.3:29080", &allowed));
+        assert!(!is_safe_proxy_target("http://10.1.2.3:29081", &allowed));
+        assert!(!is_safe_proxy_target("http://10.1.2.4:29080", &allowed));
+        // userinfo cannot borrow an allowlisted authority
+        assert!(!is_safe_proxy_target(
+            "http://10.1.2.3:29080@10.9.9.9",
+            &allowed
+        ));
+        assert!(!is_safe_proxy_target(
+            "http://10.1.2.3:29080@example.com",
+            &allowed
+        ));
+        // a target without a port uses its scheme's default port
+        let default_port = ["10.1.2.3:443".to_string()];
+        assert!(is_safe_proxy_target("https://10.1.2.3", &default_port));
+        assert!(!is_safe_proxy_target("http://10.1.2.3", &default_port));
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[actix_web::test]
+    async fn a_refused_connection_is_a_bad_gateway() {
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_reqwest_error(&err),
+            (StatusCode::BAD_GATEWAY, "upstream_connect")
+        );
+    }
+
+    #[actix_web::test]
+    async fn a_server_that_never_answers_is_a_gateway_timeout() {
+        // Accepts connections at the OS level and never replies.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let err = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_reqwest_error(&err),
+            (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout")
+        );
+        drop(listener);
     }
 }

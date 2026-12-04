@@ -22,6 +22,11 @@ pub const DEFAULT_REDACT_JSON_KEYS: &[&str] = &[
     "secret",
     "jwt",
     "private_key",
+    // OAuth2 token endpoints: the answer carries these and the request a client secret.
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
 ];
 
 pub fn fingerprint(value: &str) -> String {
@@ -96,6 +101,158 @@ pub fn redact_json(
     }
 }
 
+/// Whether a variable or parameter name looks like a credential: it contains one of the
+/// default secret key names, `pass`, or `cert`, or ends in `_key` (`service_password`,
+/// `client_secret_b64`, `ca_cert_b64`, `signing_key`). Used where the names come from users
+/// (profile variables, scenario parameters), unlike the exact names of captured traffic.
+pub fn is_credential_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DEFAULT_REDACT_JSON_KEYS.iter().any(|s| lower.contains(s))
+        || lower.contains("pass")
+        || lower.ends_with("_key")
+        || lower.contains("cert")
+}
+
+/// Like [`redact_json`], but a key is also redacted when its name looks like a credential
+/// ([`is_credential_name`]). Only text values are touched: a counter such as `passed` or a
+/// boolean under a name that happens to contain `pass` stays as it is.
+pub fn redact_json_credentials(
+    value: &mut Value,
+    keys: &[String],
+    path: &str,
+    out: &mut Vec<String>,
+    secrets: &mut Vec<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let child = format!("{path}.{k}");
+                let by_name = matches(keys, k) || (is_credential_name(k) && v.is_string());
+                if by_name {
+                    let text = match &*v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    secrets.push(text.clone());
+                    *v = Value::String(fingerprint(&text));
+                    out.push(child);
+                } else {
+                    redact_json_credentials(v, keys, &child, out, secrets);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter_mut().enumerate() {
+                redact_json_credentials(v, keys, &format!("{path}[{i}]"), out, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redacts the value of every `key=value` pair of a query string or form body whose key
+/// is in `keys` (case-insensitive). The original values, as written and percent-decoded,
+/// are added to `secrets`.
+pub fn redact_form(
+    text: &str,
+    keys: &[String],
+    path: &str,
+    out: &mut Vec<String>,
+    secrets: &mut Vec<String>,
+) -> String {
+    let mut changed = false;
+    let pairs: Vec<String> = text
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) if matches(keys, &percent_decode(k)) => {
+                secrets.push(v.to_string());
+                let decoded = percent_decode(v);
+                if decoded != v {
+                    secrets.push(decoded.clone());
+                }
+                if !changed {
+                    out.push(path.to_string());
+                    changed = true;
+                }
+                format!("{k}={}", fingerprint(&decoded))
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    pairs.join("&")
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap_or(b'%'));
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Secret values learned from redacted fields, kept per run so one run's secrets are not
+/// scrubbed out of another's traffic and memory stays bounded: at most
+/// [`MAX_SECRETS_PER_RUN`] values per run (the oldest are forgotten first) and
+/// [`MAX_TRACKED_RUNS`] runs (the least recently started are forgotten first).
+#[derive(Default)]
+pub struct KnownSecrets {
+    runs: std::collections::VecDeque<(String, std::collections::VecDeque<String>)>,
+}
+
+pub const MAX_SECRETS_PER_RUN: usize = 256;
+pub const MAX_TRACKED_RUNS: usize = 64;
+
+impl KnownSecrets {
+    /// Remembers `secrets` for `run` (`None` for traffic no run owns) and returns every
+    /// secret that applies to it: the run's own and those of unowned traffic.
+    pub fn learn(&mut self, run: Option<&str>, secrets: Vec<String>) -> Vec<String> {
+        let key = run.unwrap_or("");
+        let at = match self.runs.iter().position(|(k, _)| k == key) {
+            Some(at) => at,
+            None => {
+                if self.runs.len() >= MAX_TRACKED_RUNS {
+                    // Never evict the unowned bucket: it has no run to end.
+                    let victim = self.runs.iter().position(|(k, _)| !k.is_empty());
+                    self.runs.remove(victim.unwrap_or(0));
+                }
+                self.runs.push_back((key.to_string(), Default::default()));
+                self.runs.len() - 1
+            }
+        };
+        let list = &mut self.runs[at].1;
+        for s in secrets {
+            if s.chars().count() >= MIN_SCRUB_LEN && !list.contains(&s) {
+                if list.len() >= MAX_SECRETS_PER_RUN {
+                    list.pop_front();
+                }
+                list.push_back(s);
+            }
+        }
+        self.runs
+            .iter()
+            .filter(|(k, _)| k == key || k.is_empty())
+            .flat_map(|(_, l)| l.iter().cloned())
+            .collect()
+    }
+
+    pub fn tracked_runs(&self) -> usize {
+        self.runs.len()
+    }
+}
+
 /// Replaces every occurrence of a known secret inside `text`. Returns `None` when
 /// nothing was found.
 pub fn scrub_text(text: &str, secrets: &[String]) -> Option<String> {
@@ -160,6 +317,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn should_redact_query_and_form_values_by_key() {
+        let mut out = Vec::new();
+        let mut secrets = Vec::new();
+        let clean = redact_form(
+            "user=ana&Token=abc%2F123456&n=1",
+            &names(&["token"]),
+            "request.query",
+            &mut out,
+            &mut secrets,
+        );
+        assert!(clean.starts_with("user=ana&Token=<redacted"), "{clean}");
+        assert!(clean.ends_with("&n=1"));
+        assert!(!clean.contains("abc"));
+        assert!(secrets.contains(&"abc/123456".to_string()));
+        assert_eq!(out, vec!["request.query"]);
+    }
+
+    #[test]
+    fn should_bound_what_is_remembered_per_run_and_in_total() {
+        let mut known = KnownSecrets::default();
+        for i in 0..(MAX_SECRETS_PER_RUN + 50) {
+            known.learn(Some("r1"), vec![format!("secret-value-{i}")]);
+        }
+        let all = known.learn(Some("r1"), vec![]);
+        assert_eq!(all.len(), MAX_SECRETS_PER_RUN);
+        assert!(
+            !all.contains(&"secret-value-0".to_string()),
+            "oldest forgotten"
+        );
+        for i in 0..(MAX_TRACKED_RUNS + 10) {
+            known.learn(Some(&format!("run-{i}")), vec!["another-secret".into()]);
+        }
+        assert_eq!(known.tracked_runs(), MAX_TRACKED_RUNS);
+    }
+
+    #[test]
+    fn should_not_scrub_one_runs_secrets_from_another_run() {
+        let mut known = KnownSecrets::default();
+        known.learn(Some("a"), vec!["only-in-run-a".into()]);
+        known.learn(None, vec!["seen-anywhere".into()]);
+        let b = known.learn(Some("b"), vec![]);
+        assert_eq!(b, vec!["seen-anywhere".to_string()]);
+    }
+
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -199,6 +401,61 @@ mod tests {
             out,
             vec!["request.headers.set-cookie", "request.headers.x-api-key"]
         );
+    }
+
+    #[test]
+    fn credential_like_names_are_recognised_and_ordinary_ones_are_not() {
+        for yes in [
+            "service_password",
+            "service_client_secret",
+            "ca_cert_b64",
+            "x_token",
+            "signing_key",
+            "API_KEY",
+        ] {
+            assert!(is_credential_name(yes), "{yes}");
+        }
+        for no in [
+            "hostname",
+            "version",
+            "service_url",
+            "service_user",
+            "arch",
+            "keyboard",
+        ] {
+            assert!(!is_credential_name(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn credential_names_are_redacted_in_run_json_but_numbers_are_kept() {
+        let mut v = json!({
+            "profile_values": {"version": "8.14.0"},
+            "scenario": {"variables": {
+                "service_password": "p4ss-w0rd-1",
+                "service_client_secret": "s3cr3t-valu3",
+                "service_url": "https://service.example"
+            }},
+            "passed": 3,
+            "pass_count": 7
+        });
+        let mut out = Vec::new();
+        let mut secrets = Vec::new();
+        redact_json_credentials(&mut v, &names(&["token"]), "run", &mut out, &mut secrets);
+        secrets.sort();
+        assert_eq!(secrets, vec!["p4ss-w0rd-1", "s3cr3t-valu3"]);
+        let text = v.to_string();
+        assert!(
+            !text.contains("p4ss-w0rd-1") && !text.contains("s3cr3t-valu3"),
+            "{text}"
+        );
+        assert_eq!(
+            v["scenario"]["variables"]["service_url"],
+            "https://service.example"
+        );
+        assert_eq!(v["profile_values"]["version"], "8.14.0");
+        assert_eq!(v["passed"], 3);
+        assert_eq!(v["pass_count"], 7);
     }
 
     #[test]

@@ -9,12 +9,15 @@ parameters:
   # Metric thresholds — tune these to match your application's known-good profile.
   # metric_max_avg_cpu: average CPU cores consumed (e.g. 0.5 = half a core)
   # metric_max_avg_ram: peak RAM in bytes (e.g. 524288000 = 500 MB)
+  # Name under which UploadArtifact stores the file at artifact_location.
+  artifact_name: myapp.log
   metric_sample_freq: 1s
   metric_max_avg_cpu: 0.5
   metric_max_avg_ram: 524288000   # 500 MB
   windows:
     $installer: MyApp.msi
     $service: myapp
+    artifact_location: C:\ProgramData\myapp\myapp.log
     install_parameters:
       SERVER: 10.0.0.1:443
     application_folders:
@@ -23,6 +26,7 @@ parameters:
   linux:
     $installer: myapp.deb
     $service: myapp
+    artifact_location: /var/log/myapp/myapp.log
     install_parameters:
       SERVER: 10.0.0.1:443
     application_folders:

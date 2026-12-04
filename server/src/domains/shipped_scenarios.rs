@@ -542,3 +542,201 @@ fn without_a_release_profile_the_template_is_incomplete() {
         "{unresolved:?}"
     );
 }
+
+// ── http_mock.yaml ─────────────────────────────────────────────────────────────
+
+const MOCK_SAMPLE: &str = include_str!("../../../scenarios/http_mock.yaml");
+
+fn mock_scenario() -> TestScenario {
+    serde_yaml::from_str(MOCK_SAMPLE).expect("http_mock.yaml parses")
+}
+
+#[test]
+fn the_mock_sample_has_valid_mock_settings() {
+    use crate::services::mock::MockMode;
+    let s = mock_scenario();
+    let calc = CalculatedScenario::from_scenario(&s, Some(lab(&s, "linux")));
+    assert_eq!(calc.mock_mode, MockMode::Only);
+    assert!(calc.attribution_script.is_some());
+    let problems = crate::domains::scenario::mock_problems(&s, &calc);
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn the_mock_sample_defines_every_action_it_uses() {
+    let s = mock_scenario();
+    let defined: BTreeSet<&str> = s.actions.iter().map(|a| a.name.as_str()).collect();
+    for scene in &s.scenes {
+        for phase in &scene.phases {
+            if let TestActionType::Custom(name) = phase.action() {
+                assert!(defined.contains(name.as_str()), "'{name}' is not defined");
+            }
+        }
+    }
+    for a in &s.actions {
+        assert!(
+            !matches!(a.action, TestActionType::Custom(_)),
+            "'{}' has an unrecognised `action:` {:?}",
+            a.name,
+            a.action
+        );
+    }
+}
+
+#[test]
+fn mock_phases_become_server_tasks_that_carry_their_rule_name() {
+    use crate::services::mock::MockRule;
+    let s = mock_scenario();
+    let calc = CalculatedScenario::from_scenario(&s, Some(lab(&s, "linux")));
+    let rules: Vec<&AgentTask> = calc
+        .tasks
+        .iter()
+        .filter(|t| t.action == TestActionType::HttpMock)
+        .collect();
+    assert_eq!(rules.len(), 3);
+    let names: Vec<String> = rules
+        .iter()
+        .map(|t| {
+            let name: String = t.parameters.get("rule_name").unwrap().try_into().unwrap();
+            MockRule::from_task(t, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            name
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "BackendHealthy",
+            "HeartbeatsFailTwice",
+            "SlowBackendForOneNode"
+        ]
+    );
+    let clear = calc
+        .tasks
+        .iter()
+        .find(|t| t.action == TestActionType::HttpMockClear)
+        .expect("a clear phase");
+    assert_eq!(
+        crate::services::mock::clear_names(clear).unwrap(),
+        ["SlowBackendForOneNode"]
+    );
+}
+
+#[test]
+fn mock_tasks_are_never_dispatched_to_an_agent_and_expectations_still_parse() {
+    let s = mock_scenario();
+    let calc = CalculatedScenario::from_scenario(&s, Some(lab(&s, "linux")));
+    for t in &calc.tasks {
+        if matches!(
+            t.action,
+            TestActionType::HttpMock | TestActionType::HttpMockClear
+        ) {
+            assert!(t.scenario_context.is_none());
+        }
+    }
+    let exp = expectations(&calc);
+    assert_eq!(exp.len(), 1);
+    assert!(Expectation::from_task(exp[0]).is_ok());
+}
+
+// ── README ─────────────────────────────────────────────────────────────────────
+
+/// The first yaml block of the README's "Scenarios" section: it must stay a real,
+/// valid scenario, or the README teaches something the server refuses.
+#[test]
+fn the_readme_scenario_example_is_a_valid_scenario() {
+    const README: &str = include_str!("../../../README.md");
+    let section = README
+        .split("\n## Scenarios\n")
+        .nth(1)
+        .expect("README has a Scenarios section");
+    let yaml = section
+        .split("```yaml\n")
+        .nth(1)
+        .and_then(|b| b.split("\n```").next())
+        .expect("the section has a yaml example");
+    let scenario: TestScenario = serde_yaml::from_str(yaml).expect("the README example parses");
+    assert!(
+        crate::domains::scenario::unknown_custom_actions(&scenario).is_empty(),
+        "the example uses an action it does not define"
+    );
+    let params = scenario.merge_parameters_with_lab(None);
+    crate::domains::scenario::validate_scenario(&scenario, &params)
+        .expect("the example has the parameters its actions need");
+    let calc = CalculatedScenario::from_scenario(&scenario, None);
+    assert!(!calc.tasks.is_empty());
+    assert!(crate::domains::scenario::mock_problems(&scenario, &calc).is_empty());
+}
+
+// ── upgrade_retain.yaml ────────────────────────────────────────────────────────
+
+const UPGRADE_RETAIN: &str = include_str!("../../../scenarios/upgrade_retain.yaml");
+
+#[test]
+fn the_upgrade_retain_sample_loads_validates_and_uses_the_new_features() {
+    use moxidize_core::action::TestActionType;
+    let mut s: TestScenario = serde_yaml::from_str(UPGRADE_RETAIN).expect("parses");
+    assert!(s.retain_installs);
+    assert_eq!(s.required_variables, ["version", "previous_version"]);
+    assert!(crate::domains::scenario::unknown_custom_actions(&s).is_empty());
+    let defines = |name: &str, action: TestActionType| {
+        s.actions
+            .iter()
+            .any(|a| a.name == name && a.action == action)
+    };
+    assert!(defines("UpgradeToCurrent", TestActionType::Install));
+    assert!(defines(
+        "CollectInstalledVersion",
+        TestActionType::RunScript
+    ));
+    assert!(defines(
+        "ExpectUpgradedVersionReported",
+        TestActionType::HttpRequest
+    ));
+    assert!(UPGRADE_RETAIN.contains("$upgrade: true"));
+    assert!(UPGRADE_RETAIN.contains("save_output: installed_version.txt"));
+    assert!(UPGRADE_RETAIN.contains("${version}"));
+
+    // With the two versions supplied (as --var would) nothing is left unresolved and the
+    // required parameters of every built-in action are present.
+    let mut vars = moxidize_core::variables::ScenarioVariables::default();
+    for (k, v) in [("version", "1.3.0"), ("previous_version", "1.2.0")] {
+        vars.global
+            .insert(k, moxidize_core::parameters::TestParameter::Text(v.into()));
+    }
+    moxidize_core::profile::apply_values(&mut s, None, &vars, &Default::default());
+    let merged = s.merge_variables_with_lab(None);
+    let unresolved = crate::domains::scenario::unresolved_references(&s, &merged);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+    crate::domains::scenario::validate_scenario(&s, &s.merge_parameters_with_lab(None))
+        .expect("required parameters present");
+}
+
+const HTTP_FLOW: &str = include_str!("../../../scenarios/http_api_flow.yaml");
+
+#[test]
+fn the_http_flow_sample_parses_and_every_call_is_valid() {
+    use moxidize_core::action::http::HttpCallSpec;
+    let s: TestScenario = serde_yaml::from_str(HTTP_FLOW).expect("http_api_flow.yaml parses");
+    let defined: BTreeSet<String> = s
+        .variables
+        .global
+        .0
+        .keys()
+        .cloned()
+        .chain(crate::services::run_variables::declared_names(&s))
+        .collect();
+    for a in &s.actions {
+        assert_eq!(a.action, TestActionType::HttpCall, "{}", a.name);
+        let params: moxidize_core::parameters::TestParameters = (&a.parameters).into();
+        let spec = HttpCallSpec::try_from(&params).unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        // Every ${name} is a variable or something an earlier call saves.
+        let text = format!("{} {:?}", spec.url, spec.headers);
+        for part in text.split("${").skip(1) {
+            let name = part.split('}').next().unwrap();
+            assert!(defined.contains(name), "{}: ${{{name}}} is never defined", a.name);
+        }
+    }
+    assert!(crate::services::run_variables::collisions(&s, None).is_empty());
+    let cleanup = s.scenes[0].phases.last().unwrap();
+    assert!(cleanup.ignore_failure(), "removal is best effort");
+}

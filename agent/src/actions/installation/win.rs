@@ -9,6 +9,7 @@ use moxidize_core::{
 use crate::{
     actions::process,
     common::{create_file_path_in_workspace, CancellationToken, StateEffect},
+    db::TrackedInstaller,
 };
 
 use super::shared;
@@ -21,13 +22,40 @@ use super::shared;
 /// thread waiting on it — running forever.
 const MSI_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Run `command` (expected to be an msiexec invocation) to completion via the
-/// shared bounded/cancellable runner, so a hung child gets killed on
-/// `MSI_TIMEOUT` or as soon as the task itself is cancelled — either way it no
+/// Run `command` (an msiexec or installer `.exe` invocation) to completion via
+/// the shared bounded/cancellable runner, so a hung child gets killed on
+/// `timeout` or as soon as the task itself is cancelled — either way it no
 /// longer leaks the process and this thread forever.
-fn run_msiexec(command: Command, token: &CancellationToken) -> MoxidizeResult<i32> {
-    let output = process::run_bounded(command, MSI_TIMEOUT, token, false)?;
+fn run_installer_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    token: &CancellationToken,
+) -> MoxidizeResult<i32> {
+    let mut command = Command::new(program);
+    command.args(args);
+    let output = process::run_bounded(command, timeout, token, false)?;
     Ok(output.code.unwrap_or_default())
+}
+
+/// Install `file_location` (msi or exe) and return its exit code. An `.exe`
+/// gets at least `MSI_TIMEOUT`, since installers routinely outlast the 60s default.
+fn run_install(
+    file_location: &Path,
+    log_location: &Path,
+    properties: &std::collections::BTreeMap<String, String>,
+    install_args: &[String],
+    requested_timeout: Duration,
+    token: &CancellationToken,
+) -> MoxidizeResult<i32> {
+    let (program, args) =
+        shared::windows_install_command(file_location, log_location, properties, install_args)?;
+    let timeout = if shared::extension_of(file_location) == "exe" {
+        requested_timeout.max(MSI_TIMEOUT)
+    } else {
+        MSI_TIMEOUT
+    };
+    run_installer_command(&program, &args, timeout, token)
 }
 
 pub fn execute_install(
@@ -39,19 +67,21 @@ pub fn execute_install(
     let log_location = create_file_path_in_workspace("install.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
-    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
-    command
-        .arg("/i")
-        .arg(&file_location)
-        .arg("/qn")
-        .arg("/l*v")
-        .arg(&log_location);
-    for (param, value) in &parameters.parameters {
-        command.arg(format!("{}={}", param, value));
-    }
-    let status = run_msiexec(command, token)?;
-    ensure_msi_success(status)?;
-    let _ = effects_tx.send(StateEffect::RecordInstaller(parameters.installer.clone()));
+    // An MSI over an existing version is just `/i`; nothing is uninstalled first.
+    let status = run_install(
+        &file_location,
+        &log_location,
+        &parameters.parameters,
+        &parameters.install_args,
+        parameters.timeout,
+        token,
+    )?;
+    ensure_install_success(&file_location, status)?;
+    let tracked = TrackedInstaller {
+        uninstall_args: parameters.uninstall_args.clone(),
+        ..TrackedInstaller::new(parameters.installer.clone())
+    };
+    shared::record_install(effects_tx, tracked, parameters.upgrade, parameters.replaces);
     log::info!("Installed {}", parameters.installer);
     Ok(())
 }
@@ -65,7 +95,19 @@ pub fn execute_uninstall(
     let log_location = create_file_path_in_workspace("uninstall.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
-    uninstall_installer_at_path(&file_location, &log_location, true, token)?;
+    if !uninstall_installer_at_path(
+        &file_location,
+        &log_location,
+        parameters.uninstall_args.as_deref(),
+        true,
+        parameters.timeout,
+        token,
+    )? {
+        return Err(MoxidizeError::Other(format!(
+            "Cannot uninstall '{}': an .exe installer needs uninstall_args",
+            parameters.installer
+        )));
+    }
     log::info!("Uninstalled {}", parameters.installer);
     Ok(())
 }
@@ -79,17 +121,14 @@ pub fn execute_install_with_error(
     let log_location = create_file_path_in_workspace("install_with_error.log");
     let _ = effects_tx.send(StateEffect::RecordManagedFile(log_location.clone()));
     let file_location = shared::download_and_track(effects_tx, &parameters.installer, token)?;
-    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
-    command
-        .arg("/i")
-        .arg(&file_location)
-        .arg("/qn")
-        .arg("/l*v")
-        .arg(&log_location);
-    for (param, value) in parameters.parameters {
-        command.arg(format!("{}={}", param, value));
-    }
-    let install_status = run_msiexec(command, token)?;
+    let install_status = run_install(
+        &file_location,
+        &log_location,
+        &parameters.parameters,
+        &parameters.install_args,
+        parameters.timeout,
+        token,
+    )?;
     if install_status != parameters.error {
         return Err(MoxidizeError::Other(format!(
             "Expected install error code {} but got {} ({})",
@@ -106,38 +145,68 @@ pub fn execute_install_with_error(
     Ok(())
 }
 
-pub fn cleanup_tracked_installer(installer: &str) -> MoxidizeResult<()> {
+pub fn cleanup_tracked_installer(tracked: &TrackedInstaller) -> MoxidizeResult<()> {
     // Runs synchronously on the main loop during a phase transition, not on a
     // spawn_action background thread — there's nothing external to cancel it,
-    // so a fresh token that's never signalled just leaves MSI_TIMEOUT as the bound.
+    // so a fresh token that's never signalled just leaves the timeout as the bound.
     let token = CancellationToken::new();
-    let (file_location, log_location) = shared::download_for_cleanup(installer, &token)?;
-    let result = uninstall_installer_at_path(&file_location, &log_location, false, &token);
+    let (file_location, log_location) = shared::download_for_cleanup(&tracked.installer, &token)?;
+    let result = uninstall_installer_at_path(
+        &file_location,
+        &log_location,
+        tracked.uninstall_args.as_deref(),
+        false,
+        MSI_TIMEOUT,
+        &token,
+    );
     shared::remove_cleanup_files(&file_location, &log_location);
-    result
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            log::warn!(
+                "Skipping uninstall of '{}': an .exe installer has no uninstall_args",
+                tracked.installer
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
+/// Returns `Ok(false)` when there is nothing to run (an `.exe` without `uninstall_args`).
 fn uninstall_installer_at_path(
     installer_path: &Path,
     log_location: &Path,
+    uninstall_args: Option<&[String]>,
     fail_on_missing: bool,
+    requested_timeout: Duration,
     token: &CancellationToken,
-) -> MoxidizeResult<()> {
-    let mut command = Command::new(r"C:\Windows\System32\msiexec.exe");
-    command
-        .arg("/x")
-        .arg(installer_path)
-        .arg("/qn")
-        .arg("/l*v")
-        .arg(log_location);
-    let status = run_msiexec(command, token)?;
-    ensure_uninstall_status(status, fail_on_missing)
+) -> MoxidizeResult<bool> {
+    let Some((program, args)) =
+        shared::windows_uninstall_command(installer_path, log_location, uninstall_args)?
+    else {
+        return Ok(false);
+    };
+    let timeout = if shared::extension_of(installer_path) == "exe" {
+        requested_timeout.max(MSI_TIMEOUT)
+    } else {
+        MSI_TIMEOUT
+    };
+    let status = run_installer_command(&program, &args, timeout, token)?;
+    ensure_uninstall_status(status, fail_on_missing)?;
+    Ok(true)
 }
 
-fn ensure_msi_success(status: i32) -> MoxidizeResult<()> {
-    match status {
-        0 | 1641 | 3010 => Ok(()),
-        _ => Err(MoxidizeError::Other(parse_msi_result(status).to_string())),
+fn ensure_install_success(installer_path: &Path, status: i32) -> MoxidizeResult<()> {
+    if shared::is_install_success(status) {
+        Ok(())
+    } else if shared::extension_of(installer_path) == "exe" {
+        Err(MoxidizeError::Other(format!(
+            "Installer exited with status {}",
+            status
+        )))
+    } else {
+        Err(MoxidizeError::Other(parse_msi_result(status).to_string()))
     }
 }
 

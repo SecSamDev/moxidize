@@ -12,6 +12,11 @@ use crate::{
 };
 
 pub const REMOTE_SERVER: &str = "remote_server";
+/// How the proxy treats a run's traffic: `off` (forward), `stub` (answer requests an
+/// `HttpMock` rule matches, forward the rest) or `only` (answer everything, no upstream).
+pub const MOCK_MODE: &str = "mock_mode";
+/// Rhai script that tells which of a run's agents sent a proxied request.
+pub const ATTRIBUTION_SCRIPT: &str = "attribution_script";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Hash)]
 pub struct ScenarioParameters {
@@ -209,16 +214,19 @@ impl<'de> Visitor<'de> for TestParameterVisitor {
     {
         Ok(TestParameter::Null)
     }
+    /// YAML `~` and a blank value, and JSON `null`, arrive as a unit.
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(TestParameter::Null)
+    }
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
         A: de::SeqAccess<'de>,
     {
-        let mut vc = Vec::with_capacity(seq.size_hint().unwrap_or(32));
-        loop {
-            let element: TestParameter = match seq.next_element() {
-                Ok(Some(v)) => v,
-                _ => break,
-            };
+        let mut vc = Vec::with_capacity(seq.size_hint().unwrap_or(32).min(1024));
+        while let Some(element) = seq.next_element::<TestParameter>()? {
             vc.push(element);
         }
         Ok(TestParameter::Vec(vc))
@@ -228,11 +236,7 @@ impl<'de> Visitor<'de> for TestParameterVisitor {
         A: de::MapAccess<'de>,
     {
         let mut obj = BTreeMap::new();
-        loop {
-            let (key, value): (String, TestParameter) = match map.next_entry() {
-                Ok(Some(v)) => v,
-                _ => break,
-            };
+        while let Some((key, value)) = map.next_entry::<String, TestParameter>()? {
             obj.insert(key, value);
         }
         Ok(TestParameter::Obj(obj))
@@ -284,83 +288,71 @@ impl<'a> TryFrom<&'a TestParameter> for &'a BTreeMap<String, TestParameter> {
     }
 }
 
+const OUT_OF_RANGE: &str = "Numeric value out of range";
+
 impl TryFrom<&TestParameter> for i32 {
     type Error = &'static str;
     fn try_from(value: &TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::U64(v) => *v as i32,
-            TestParameter::I64(v) => *v as i32,
-            _ => return Err("Invalid numeric value"),
-        })
+        match value {
+            TestParameter::U64(v) => i32::try_from(*v).map_err(|_| OUT_OF_RANGE),
+            TestParameter::I64(v) => i32::try_from(*v).map_err(|_| OUT_OF_RANGE),
+            _ => Err("Invalid numeric value"),
+        }
     }
 }
 impl TryFrom<TestParameter> for i32 {
     type Error = &'static str;
     fn try_from(value: TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::U64(v) => v as i32,
-            TestParameter::I64(v) => v as i32,
-            _ => return Err("Invalid numeric value"),
-        })
+        i32::try_from(&value)
     }
 }
 
 impl TryFrom<&TestParameter> for u64 {
     type Error = &'static str;
     fn try_from(value: &TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::U64(v) => *v as u64,
-            TestParameter::I64(v) => *v as u64,
-            _ => return Err("Invalid numeric value"),
-        })
+        match value {
+            TestParameter::U64(v) => Ok(*v),
+            TestParameter::I64(v) => u64::try_from(*v).map_err(|_| OUT_OF_RANGE),
+            _ => Err("Invalid numeric value"),
+        }
     }
 }
 impl TryFrom<TestParameter> for u64 {
     type Error = &'static str;
     fn try_from(value: TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::U64(v) => v,
-            TestParameter::I64(v) => v as u64,
-            _ => return Err("Invalid numeric value"),
-        })
+        u64::try_from(&value)
+    }
+}
+
+/// A whole number is a valid float: `metric_max_avg_cpu: 1` means `1.0`.
+impl TryFrom<&TestParameter> for f64 {
+    type Error = &'static str;
+    fn try_from(value: &TestParameter) -> Result<Self, Self::Error> {
+        match value {
+            TestParameter::F64(v) => Ok(*v),
+            TestParameter::U64(v) => Ok(*v as f64),
+            TestParameter::I64(v) => Ok(*v as f64),
+            _ => Err("Invalid numeric value"),
+        }
+    }
+}
+impl TryFrom<TestParameter> for f64 {
+    type Error = &'static str;
+    fn try_from(value: TestParameter) -> Result<Self, Self::Error> {
+        f64::try_from(&value)
     }
 }
 
 impl TryFrom<&TestParameter> for f32 {
     type Error = &'static str;
     fn try_from(value: &TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::F64(v) => *v as f32,
-            _ => return Err("Invalid numeric value"),
-        })
+        f64::try_from(value).map(|v| v as f32)
     }
 }
 impl TryFrom<TestParameter> for f32 {
     type Error = &'static str;
     fn try_from(value: TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::F64(v) => v as f32,
-            _ => return Err("Invalid numeric value"),
-        })
-    }
-}
-
-impl TryFrom<&TestParameter> for f64 {
-    type Error = &'static str;
-    fn try_from(value: &TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::F64(v) => *v,
-            _ => return Err("Invalid numeric value"),
-        })
-    }
-}
-impl TryFrom<TestParameter> for f64 {
-    type Error = &'static str;
-    fn try_from(value: TestParameter) -> Result<Self, Self::Error> {
-        Ok(match value {
-            TestParameter::F64(v) => v,
-            _ => return Err("Invalid numeric value"),
-        })
+        f32::try_from(&value)
     }
 }
 
@@ -700,4 +692,70 @@ fn scenario_parameters_merge_overrides_and_retains_base() {
     assert_eq!(shared, "override");
     assert_eq!(only_base, "kept");
     assert_eq!(only_override, "new");
+}
+
+#[cfg(test)]
+mod untrusted_input_tests {
+    use super::*;
+    use serde::de::{value::Error as ValueError, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+    struct FailingSeq;
+    impl<'de> SeqAccess<'de> for FailingSeq {
+        type Error = ValueError;
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            _seed: T,
+        ) -> Result<Option<T::Value>, ValueError> {
+            Err(de::Error::custom("bad element"))
+        }
+    }
+
+    struct FailingMap;
+    impl<'de> MapAccess<'de> for FailingMap {
+        type Error = ValueError;
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            _seed: K,
+        ) -> Result<Option<K::Value>, ValueError> {
+            Err(de::Error::custom("bad entry"))
+        }
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            _seed: V,
+        ) -> Result<V::Value, ValueError> {
+            Err(de::Error::custom("bad entry"))
+        }
+    }
+
+    #[test]
+    fn should_read_a_null_parameter() {
+        let parameter: TestParameter = serde_yaml::from_str("~").unwrap();
+        assert!(matches!(parameter, TestParameter::Null));
+    }
+
+    #[test]
+    fn should_report_a_bad_list_element_instead_of_dropping_the_rest() {
+        assert!(TestParameterVisitor.visit_seq(FailingSeq).is_err());
+    }
+
+    #[test]
+    fn should_report_a_bad_map_entry_instead_of_dropping_the_rest() {
+        assert!(TestParameterVisitor.visit_map(FailingMap).is_err());
+    }
+
+    #[test]
+    fn should_accept_whole_numbers_where_a_float_is_expected() {
+        assert_eq!(f32::try_from(&TestParameter::U64(1)), Ok(1.0));
+        assert_eq!(f64::try_from(&TestParameter::I64(-2)), Ok(-2.0));
+        assert_eq!(f32::try_from(TestParameter::U64(3)), Ok(3.0));
+    }
+
+    #[test]
+    fn should_refuse_numbers_that_do_not_fit_instead_of_wrapping() {
+        assert!(i32::try_from(&TestParameter::U64(u64::MAX)).is_err());
+        assert!(i32::try_from(&TestParameter::I64(i64::MIN)).is_err());
+        assert!(u64::try_from(&TestParameter::I64(-1)).is_err());
+        assert_eq!(i32::try_from(&TestParameter::I64(-1)), Ok(-1));
+        assert_eq!(u64::try_from(&TestParameter::I64(5)), Ok(5));
+    }
 }

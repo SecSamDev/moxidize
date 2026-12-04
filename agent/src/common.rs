@@ -16,7 +16,19 @@ use serde::{Deserialize, Serialize};
 /// the main thread can apply them to AgentState without shared mutable access.
 pub enum StateEffect {
     RecordManagedFile(PathBuf),
-    RecordInstaller(String),
+    RecordInstaller(crate::db::TrackedInstaller),
+    /// Like `RecordInstaller`, and drops the tracked installs this one supersedes
+    /// (same package, or file name in the list) without uninstalling them.
+    RecordUpgrade(crate::db::TrackedInstaller, Vec<String>),
+    /// The id of the VM a `SpawnVm` action provisioned, reported back to the server
+    /// in the task result so it can release the VM when the run ends.
+    RecordSpawnedVm(String),
+    /// A network disruption was applied and is not undone yet.
+    RecordDisruption(crate::db::ActiveDisruption),
+    /// The disruption was undone.
+    ClearDisruption(crate::db::ActiveDisruption),
+    /// Values an action saved for later phases; they go back in the task result.
+    RecordOutputs(std::collections::BTreeMap<String, moxidize_core::tasks::TaskOutput>),
 }
 
 /// Shared flag letting the main loop tell a background action thread to give
@@ -57,6 +69,17 @@ pub struct AgentTaskInternal {
     pub trace_id: String,
     #[serde(default)]
     pub run_id: String,
+    /// The host reboot was requested. The task completes when the agent is back up,
+    /// so it must not request the reboot again while the machine is going down.
+    #[serde(default)]
+    pub reboot_requested: bool,
+    /// Values the action saved for later phases, sent with the result.
+    #[serde(default)]
+    pub outputs: std::collections::BTreeMap<String, moxidize_core::tasks::TaskOutput>,
+    /// Times the action was started. An action that must not run twice (`HttpCall` that is not
+    /// retry-safe) refuses to start again after an agent restart.
+    #[serde(default)]
+    pub attempts: u32,
 }
 
 pub enum StopCommand {
@@ -78,13 +101,28 @@ pub fn get_home() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 pub fn get_home() -> PathBuf {
-    PathBuf::from("/opt/moxidize")
+    PathBuf::from("/var/lib/moxidize-agent")
+}
+
+#[cfg(target_os = "linux")]
+fn create_home(home: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o750)
+        .create(home)
+        .unwrap();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_home(home: &std::path::Path) {
+    std::fs::create_dir_all(home).unwrap();
 }
 
 pub fn set_home() {
     let home = get_home();
     if !home.exists() {
-        std::fs::create_dir_all(&home).unwrap();
+        create_home(&home);
     }
     std::env::set_current_dir(home).expect("Must configure current dir for agent");
 }
@@ -114,6 +152,7 @@ pub fn create_file_in_user_temp(filename: &str) -> PathBuf {
 impl From<AgentTaskInternal> for AgentTaskResult {
     fn from(v: AgentTaskInternal) -> Self {
         AgentTaskResult {
+            outputs: v.outputs,
             scene_id: v.scene_id,
             phase_index: v.phase_index,
             action: v.action,
@@ -201,6 +240,7 @@ impl MetricCalculator {
 impl From<&AgentTaskInternal> for AgentTaskResult {
     fn from(v: &AgentTaskInternal) -> Self {
         AgentTaskResult {
+            outputs: v.outputs.clone(),
             scene_id: v.scene_id,
             phase_index: v.phase_index,
             action: v.action.clone(),

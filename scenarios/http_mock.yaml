@@ -1,0 +1,150 @@
+name: Http Mock
+description: >
+  Moxidize answers the application's requests itself, with rules written here, instead
+  of forwarding them to a real server. Use it for deterministic backend behaviour and
+  for failures a real server cannot produce on demand (5xx, slow replies, a reply that
+  changes between phases). Every mocked exchange is recorded like any other, marked as
+  a mock, so the evidence never passes one off as real backend behaviour. Adapt the
+  endpoints and scripts to your product.
+
+  SETUP: as in `traffic_expectations.yaml` (proxy listener, a certificate the application
+  trusts, one moxidize-agent per machine), except that no upstream is needed.
+
+  MODES (parameter `mock_mode`):
+    stub  a request a rule matches is answered by it, the rest is forwarded upstream
+    only  every request is answered by a rule or refused with 501 `mock_no_match`;
+          nothing is forwarded and no `--remote-server` is needed
+
+  RULES: an `HttpMock` phase installs a rule and is done at once. Rules stay active
+  through later phases until replaced (same action name), removed by `HttpMockClear`,
+  or the run ends. The newest rule that matches answers. Parameters of `HttpMock`:
+    match_method, match_path (glob), match (Rhai, must return true)
+    status, headers, body  or  body_file (a file of the file store)  or  script
+    delay (e.g. 2s), times (answer this many requests, then stop matching)
+  A `script` returns `#{status: 200, headers: #{...}, body: ...}` and sees `method`,
+  `path`, `query`, `headers`, `body` (JSON), `hit` (nth answer of this rule), `state`
+  (a map kept between hits), `agent` (id, hostname, os, arch, ip, tags) and `run`
+  (id, scene, phase). `match` sees the same, so a rule can answer one node differently.
+
+  WHICH NODE SENT IT: by default the source address decides. Behind NAT, a proxy, or
+  with two runs on one address, declare `attribution_script`: it sees the request
+  (`method`, `path`, `query`, `headers`, `body`, `peer_ip`) and returns `()` (not this
+  run's) or `#{agent: <id|hostname|ip>, session: <key>}`. A later request that only
+  carries the session key is recognised by it. Two runs claiming one request is a 409.
+
+  RUN:
+    moxidize-cli run --id "Http Mock" --lab linux
+
+parameters:
+  mock_mode: only
+  wait_duration: 10s
+  # The application registers with its hostname; afterwards it only sends its token.
+  attribution_script: |
+    if path == "/api/register" && body != () {
+      #{agent: body.hostname, session: body.hostname}
+    } else if headers["x-client-id"] != () {
+      #{session: headers["x-client-id"]}
+    }
+
+variables:
+  proxy_host: proxy.lab
+  proxy_port: "8443"
+
+files:
+  - myapp.deb
+  - myapp.msi
+
+actions:
+  # The backend as it behaves normally.
+  - name: BackendHealthy
+    action: HttpMock
+    parameters:
+      match_path: /api/*
+      script: |
+        if path == "/api/register" {
+          #{status: 200, body: #{id: agent.id, token: `tok-${hit}`}}
+        } else {
+          #{status: 200, body: #{ok: true}}
+        }
+
+  # Heartbeats fail twice, then the healthy rule answers again.
+  - name: HeartbeatsFailTwice
+    action: HttpMock
+    parameters:
+      match_method: POST
+      match_path: /api/heartbeat
+      status: 503
+      body: '{"error":"unavailable"}'
+      times: 2
+
+  # Only one node gets a slow backend.
+  - name: SlowBackendForOneNode
+    action: HttpMock
+    parameters:
+      match: 'agent.hostname == "node-01"'
+      match_path: /api/*
+      delay: 3s
+      status: 200
+      body: '{"ok":true}'
+
+  - name: ClearSlowBackend
+    action: HttpMockClear
+    parameters:
+      rules: SlowBackendForOneNode
+
+  - name: ExpectRetriedAfterFailure
+    action: HttpResponse
+    parameters:
+      match_method: POST
+      match_path: /api/heartbeat
+      script: 'status_code == 200'
+      timeout: 120s
+
+  - name: ConfigureApp
+    action: RunScript
+    parameters:
+      linux:
+        shell: sh
+        script: |
+          mkdir -p /etc/myapp
+          echo '{"server":"https://${proxy_host}:${proxy_port}"}' > /etc/myapp/config.json
+
+scene_preparation:
+  phase_timeout: 120s
+  cleanup:
+    actions:
+      - Uninstall
+
+scenes:
+  - name: Healthy backend
+    execution:
+      os: Linux
+    phases:
+      - ConfigureApp
+      - BackendHealthy
+      - Install
+
+  - name: Heartbeats recover
+    execution:
+      os: Linux
+    phases:
+      - HeartbeatsFailTwice
+      - ExpectRetriedAfterFailure
+
+  - name: Slow backend, then back to normal
+    execution:
+      os: Linux
+    phases:
+      - SlowBackendForOneNode
+      - Wait
+      - ClearSlowBackend
+
+laboratories:
+  - id: linux
+    agents:
+      - role: RunExecutor
+        os: Linux
+        required: true
+    overrides:
+      linux:
+        $installer: myapp.deb

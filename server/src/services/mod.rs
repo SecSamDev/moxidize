@@ -1,9 +1,14 @@
+pub mod attribution;
 pub mod auth;
 pub mod capture;
 pub mod credentials;
 pub mod evidence;
 pub mod expectations;
+pub mod mock;
 pub mod production;
+pub mod progress;
+pub mod run_variables;
+pub mod vm_pool;
 use moxidize_core::{
     api::{
         agent::{
@@ -17,6 +22,22 @@ use moxidize_core::{
     scenario::{ScenarioSummary, TestScenario, TestingScenarioSummary},
     tasks::{AgentTask, AgentTaskResult},
 };
+
+/// The outcome of asking the runs' attribution scripts about a request.
+#[derive(Debug, Clone)]
+pub enum Attribution {
+    /// No run's script claimed it.
+    Unclaimed,
+    /// Exactly one run did.
+    Claimed {
+        agent: ConnectAgent,
+        run_id: String,
+        /// `script` (the script named the agent) or `session` (a known session key).
+        method: &'static str,
+    },
+    /// Several runs did: the request cannot be given to one of them.
+    Ambiguous(Vec<String>),
+}
 
 pub trait ServerServices: Send + Sync {
     /// Gets the remote server when intercepting requests
@@ -45,9 +66,52 @@ pub trait ServerServices: Send + Sync {
     /// Gets the next scenario task for an agent
     fn get_next_task_for_agent(&self, agent: &str) -> Option<AgentTask>;
 
+    /// True once after a run the agent took part in has ended and it has had no
+    /// task since: the caller sends it `CleanTask` so it drops what the run kept.
+    fn take_run_cleanup(&self, _agent: &str) -> bool {
+        false
+    }
+
     /// The running run `agent` is taking part in, if any. Used to file its traffic
     /// under that run's evidence bundle.
     fn run_for_agent(&self, _agent: &str) -> Option<String> {
+        None
+    }
+
+    /// Which run and agent sent a request, as the runs' `attribution_script`s say. Only
+    /// runs that declare one take part; the caller falls back to the source address when
+    /// none claims it.
+    fn attribute_request(&self, _peer_ip: &str, _request: &mock::MockRequest) -> Attribution {
+        Attribution::Unclaimed
+    }
+
+    /// Running runs of `agent` that answer requests from mock rules: more than one
+    /// makes the source address ambiguous.
+    fn mock_runs_for_agent(&self, _agent: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The mock decision for a request from `agent` in run `run_id` (its only running
+    /// one when `None`); `None` when the run does not mock. Updates rule counters.
+    fn mock_decision(
+        &self,
+        _agent: &str,
+        _run_id: Option<&str>,
+        _request: &mock::MockRequest,
+    ) -> Option<(mock::MockMode, mock::MockDecision)> {
+        None
+    }
+
+    /// Runs the run's `patch` rules over the upstream `reply` to `request` from `agent`
+    /// (see `mock::patch_reply`). `None` when the run does not mock or no rule matched;
+    /// `Some(Err)` when a rule failed. Updates rule counters.
+    fn mock_patch(
+        &self,
+        _agent: &str,
+        _run_id: Option<&str>,
+        _request: &mock::MockRequest,
+        _reply: &mock::UpstreamReply,
+    ) -> Option<Result<(Vec<String>, mock::UpstreamReply), mock::PatchFailure>> {
         None
     }
 
@@ -93,6 +157,18 @@ pub trait ServerServices: Send + Sync {
     ) -> MoxidizeResult<String> {
         Err(moxidize_core::err::MoxidizeError::Other(
             "profiles are not supported".to_string(),
+        ))
+    }
+
+    /// Like `start_scenario_with_profiles`, with `requires_fresh_machine` ignored for this run.
+    fn start_scenario_ignoring_fresh(
+        &self,
+        _id: String,
+        _lab: Option<String>,
+        _profiles: Vec<String>,
+    ) -> MoxidizeResult<String> {
+        Err(moxidize_core::err::MoxidizeError::Other(
+            "ignore_fresh is not supported".to_string(),
         ))
     }
 

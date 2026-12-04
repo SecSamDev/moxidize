@@ -20,4 +20,20 @@ pub struct RunSummary {
     pub completed_tasks: usize,
     pub pending_tasks: usize,
     pub state: RunState,
+    /// Millisecond timestamp when the run was created (0 from servers that do not send it).
+    #[serde(default)]
+    pub started_at: i64,
+    /// Millisecond timestamp when the run reached Completed/Failed/Aborted; `None` while it
+    /// is running (and from servers that do not send it).
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    /// User who started the run; `None` for version triggers.
+    #[serde(default)]
+    pub started_by: Option<String>,
+    /// Profiles applied to the run.
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// `requires_fresh_machine` was ignored for this run.
+    #[serde(default)]
+    pub ignore_fresh: bool,
 }

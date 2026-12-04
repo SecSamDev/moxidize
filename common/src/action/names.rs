@@ -7,6 +7,18 @@ pub const INSTALL_ERROR: &str = "install_error";
 
 pub const INSTALL_PARAMETERS: &str = "install_parameters";
 
+/// Install: the installer replaces an already installed version (bool, default false).
+pub const INSTALL_UPGRADE: &str = "$upgrade";
+
+/// Install: file names of installers this install supersedes (list of strings).
+pub const INSTALL_REPLACES: &str = "$replaces";
+
+/// Install: command line arguments for a Windows `.exe` installer (list of strings).
+pub const INSTALL_ARGS: &str = "install_args";
+
+/// Install/Uninstall: command line arguments to uninstall a Windows `.exe` installer (list of strings).
+pub const UNINSTALL_ARGS: &str = "uninstall_args";
+
 pub const APP_SERVICE_NAME: &str = "$service";
 
 /// Optional name of the network interface to target. When absent, all interfaces are affected.
@@ -59,6 +71,14 @@ pub const ASSERT_FILE_VALUE: &str = "value";
 pub const SCRIPT_SHELL: &str = "shell";
 /// RunScript: inline script body to execute.
 pub const SCRIPT_BODY: &str = "script";
+/// RunScript: maximum run time as a duration string such as "120s" (default: generous backstop).
+pub const SCRIPT_TIMEOUT: &str = "timeout";
+/// RunScript: write stdout and stderr to the agent log (bool, default false).
+pub const SCRIPT_CAPTURE_OUTPUT: &str = "capture_output";
+/// RunScript: the phase fails when stdout does not contain this text.
+pub const SCRIPT_STDOUT_CONTAINS: &str = "stdout_contains";
+/// RunScript: name under which the captured output is uploaded (lands in the run bundle's uploads/).
+pub const SCRIPT_SAVE_OUTPUT: &str = "save_output";
 
 /// SetRegistryKey: registry hive — "HKLM", "HKCU", "HKCR", "HKU", "HKCC".
 pub const REG_HIVE: &str = "hive";

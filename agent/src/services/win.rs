@@ -49,11 +49,13 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), windows_service::Error> 
         match control_event {
             ServiceControl::Stop => {
                 // Handle stop event and return control back to the system.
-                shutdown_s.send(StopCommand::Stop).unwrap();
+                // The agent may already be shutting down and have dropped the receiver.
+                let _ = shutdown_s.send(StopCommand::Stop);
                 ServiceControlHandlerResult::NoError
             }
-            ServiceControl::Shutdown => {
-                shutdown_s.send(StopCommand::Shutdown).unwrap();
+            // Preshutdown is the system's earlier warning of the same event.
+            ServiceControl::Shutdown | ServiceControl::Preshutdown => {
+                let _ = shutdown_s.send(StopCommand::Shutdown);
                 ServiceControlHandlerResult::NoError
             }
             // All services must accept Interrogate even if it's a no-op.

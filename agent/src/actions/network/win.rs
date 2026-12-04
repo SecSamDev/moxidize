@@ -1,9 +1,8 @@
-use std::{process::Command, thread};
+use std::process::Command;
 
 use moxidize_core::{
     action::network::{NetworkMode, NetworkParameters},
     err::{MoxidizeError, MoxidizeResult},
-    parameters::TestParameters,
 };
 
 const FIREWALL_RULE_PREFIX: &str = "MoxidizeNetworkBlock";
@@ -15,24 +14,9 @@ fn firewall_rule_name(interface: &Option<String>) -> String {
     }
 }
 
-pub fn disrupt_network_start(parameters: &TestParameters) -> MoxidizeResult<()> {
-    let params: NetworkParameters = parameters.try_into()?;
-    apply_disruption(&params)?;
-    if let Some(duration) = params.duration {
-        thread::sleep(duration);
-        restore_connectivity(&params)?;
-    }
-    Ok(())
-}
-
-pub fn disrupt_network_stop(parameters: &TestParameters) -> MoxidizeResult<()> {
-    let params: NetworkParameters = parameters.try_into()?;
-    restore_connectivity(&params)
-}
-
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
+pub(super) fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
     match params.mode {
         NetworkMode::Disable => {
             for iface in resolve_interfaces(&params.interface)? {
@@ -76,7 +60,7 @@ fn apply_disruption(params: &NetworkParameters) -> MoxidizeResult<()> {
     Ok(())
 }
 
-fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
+pub(super) fn restore_connectivity(params: &NetworkParameters) -> MoxidizeResult<()> {
     match params.mode {
         NetworkMode::Disable => {
             for iface in resolve_interfaces(&params.interface)? {
@@ -123,25 +107,7 @@ fn enumerate_interfaces() -> MoxidizeResult<Vec<String>> {
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // The output format is (columns separated by spaces, header on line 2):
-    //   Admin State    State          Type             Interface Name
-    //   -----------------------------------------------------------------------
-    //   Enabled        Connected      Dedicated        Ethernet
-    let mut names = Vec::new();
-    for line in stdout.lines().skip(3) {
-        let cols: Vec<&str> = line.splitn(5, ' ').filter(|s| !s.is_empty()).collect();
-        // Minimum: admin_state, state, type, name
-        if cols.len() < 4 {
-            continue;
-        }
-        let iface_type = cols[2];
-        let iface_name = cols[3..].join(" ");
-        if iface_type.eq_ignore_ascii_case("loopback") {
-            continue;
-        }
-        names.push(iface_name.trim().to_string());
-    }
+    let names = super::netsh::parse_interface_names(&String::from_utf8_lossy(&output.stdout));
     if names.is_empty() {
         return Err(MoxidizeError::Other(
             "No non-loopback network interfaces found".to_string(),

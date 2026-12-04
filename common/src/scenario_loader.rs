@@ -11,12 +11,36 @@
 //! | Field | Rule |
 //! |---|---|
 //! | `parameters`, `variables` | recursive map merge; lists, scalars and null replace |
-//! | `files` | base entries, then the file's entries not already present |
+//! | `files`, `required_variables`, `default_profiles` | base entries, then the file's entries not already present |
 //! | `actions` | by `name`: the file's replaces the base's in place, new ones are appended |
 //! | `machine_profiles` | by key, the file's profile replaces the base's |
 //! | `scene_preparation` | one level: the file's bucket (`before`, `cleanup`, …) replaces the base's |
 //! | `laboratories` | by `id`, the file's lab replaces the base's wholesale |
+//! | `retain_installs` | scalar: the file's value wins, otherwise the base's |
+//! | `phase_groups` | by name: the file's group replaces the base's |
 //! | `name`, `description`, `scenes`, `triggers`, `builds` | the file's own only, never inherited |
+//!
+//! # Phase groups
+//!
+//! A sequence of phases that several scenes share is written once under `phase_groups` and
+//! referenced from a scene's `phases` with `- group: Name`:
+//!
+//! ```yaml
+//! phase_groups:
+//!   Prepare: [Clean, Install, Start]
+//!   Ready: [{ group: Prepare }, Verify]   # groups may use other groups
+//! scenes:
+//!   - name: smoke
+//!     phases:
+//!       - group: Ready
+//!       - { action: Cleanup, ignore_failure: true }
+//! ```
+//!
+//! Groups are expanded on the raw YAML right after the base is merged, so the scenario
+//! that is built (and everything that runs it) only ever sees flat phases. A `group` entry
+//! takes no other keys: flags such as `ignore_failure` or `timeout` go on the phases inside
+//! the group. An unknown group, groups that refer to each other, and groups nested deeper
+//! than [`MAX_GROUP_DEPTH`] are load errors of the file that uses them.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -35,7 +59,7 @@ const BASE_FILE_NAMES: [&str; 2] = ["main.yaml", "main.yml"];
 
 /// Top-level keys of a scenario. Files in a group may not use others: a typo such as
 /// `paramters:` would otherwise be dropped silently.
-const KNOWN_KEYS: [&str; 14] = [
+const KNOWN_KEYS: [&str; 16] = [
     "name",
     "description",
     "variables",
@@ -50,6 +74,8 @@ const KNOWN_KEYS: [&str; 14] = [
     "builds",
     "required_variables",
     "default_profiles",
+    "retain_installs",
+    "phase_groups",
 ];
 
 #[derive(Debug, Clone)]
@@ -170,11 +196,131 @@ pub fn merge_scenario_values(base: &Value, derived: &Value) -> Value {
     merge("parameters", &deep_merge, &mut out);
     merge("variables", &deep_merge, &mut out);
     merge("files", &union_list, &mut out);
+    merge("required_variables", &union_list, &mut out);
+    merge("default_profiles", &union_list, &mut out);
     merge("actions", &|b, d| merge_by_id(b, d, "name"), &mut out);
     merge("machine_profiles", &shallow_merge, &mut out);
     merge("scene_preparation", &shallow_merge, &mut out);
     merge("laboratories", &|b, d| merge_by_id(b, d, "id"), &mut out);
+    merge("retain_installs", &|_, d| d.clone(), &mut out);
+    merge("phase_groups", &shallow_merge, &mut out);
     Value::Mapping(out)
+}
+
+// ── Phase groups ──────────────────────────────────────────────────────────────
+
+/// Deepest chain of groups that use other groups. Guards against runaway definitions.
+pub const MAX_GROUP_DEPTH: usize = 8;
+
+const GROUPS_KEY: &str = "phase_groups";
+const GROUP_REF_KEY: &str = "group";
+
+/// Whether the scenario value defines or uses phase groups. Files that do neither keep
+/// the exact parsing path they always had.
+fn uses_phase_groups(value: &Value) -> bool {
+    if value.get(GROUPS_KEY).is_some() {
+        return true;
+    }
+    value
+        .get("scenes")
+        .and_then(Value::as_sequence)
+        .is_some_and(|scenes| {
+            scenes.iter().any(|scene| {
+                scene
+                    .get("phases")
+                    .and_then(Value::as_sequence)
+                    .is_some_and(|phases| phases.iter().any(|p| p.get(GROUP_REF_KEY).is_some()))
+            })
+        })
+}
+
+/// Replaces every `- group: Name` phase of every scene with the phases of that group and
+/// removes the `phase_groups` key. A value without groups is left as it is.
+pub fn expand_phase_groups(value: &mut Value) -> Result<(), String> {
+    let Value::Mapping(top) = value else {
+        return Ok(());
+    };
+    let defined = top.remove(GROUPS_KEY);
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    match defined {
+        None | Some(Value::Null) => {}
+        Some(Value::Mapping(m)) => {
+            for (name, phases) in m {
+                let Some(name) = name.as_str() else {
+                    return Err("`phase_groups` names must be text".to_string());
+                };
+                match phases {
+                    Value::Sequence(items) => groups.push((name.to_string(), items)),
+                    _ => return Err(format!("phase group `{name}` must be a list of phases")),
+                }
+            }
+        }
+        Some(_) => {
+            return Err("`phase_groups` must be a map of group name to list of phases".to_string())
+        }
+    }
+    let Some(Value::Sequence(scenes)) = top.get_mut("scenes") else {
+        return Ok(());
+    };
+    for scene in scenes.iter_mut() {
+        let Some(Value::Sequence(phases)) = scene.get_mut("phases") else {
+            continue;
+        };
+        let expanded = expand_phase_list(phases, &groups, &mut Vec::new())?;
+        *phases = expanded;
+    }
+    Ok(())
+}
+
+fn expand_phase_list(
+    items: &[Value],
+    groups: &[(String, Vec<Value>)],
+    chain: &mut Vec<String>,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Mapping(map) = item else {
+            out.push(item.clone());
+            continue;
+        };
+        let Some(reference) = map.get(GROUP_REF_KEY) else {
+            out.push(item.clone());
+            continue;
+        };
+        if map.len() > 1 {
+            let others: Vec<&str> = map
+                .keys()
+                .filter_map(Value::as_str)
+                .filter(|k| *k != GROUP_REF_KEY)
+                .collect();
+            return Err(format!(
+                "a `group` phase takes no other keys (found: {}); put flags on the phases inside the group",
+                others.join(", ")
+            ));
+        }
+        let Some(name) = reference.as_str() else {
+            return Err("the name of a `group` phase must be text".to_string());
+        };
+        let Some((_, members)) = groups.iter().find(|(n, _)| n == name) else {
+            return Err(format!("unknown phase group `{name}`"));
+        };
+        if chain.iter().any(|c| c == name) {
+            chain.push(name.to_string());
+            return Err(format!(
+                "phase groups refer to each other: {}",
+                chain.join(" -> ")
+            ));
+        }
+        if chain.len() >= MAX_GROUP_DEPTH {
+            return Err(format!(
+                "phase groups are nested deeper than {MAX_GROUP_DEPTH} levels at `{name}`"
+            ));
+        }
+        chain.push(name.to_string());
+        out.extend(expand_phase_list(members, groups, chain)?);
+        chain.pop();
+    }
+    Ok(out)
 }
 
 /// Fields every `TestScenario` requires even when empty. Files in a group may omit them.
@@ -353,9 +499,17 @@ impl Walker<'_> {
                 return;
             }
         };
-        match serde_yaml::from_str::<TestScenario>(&text) {
+        // A file that uses no phase groups is parsed exactly as before (same errors, with
+        // line numbers); one that does is expanded on its raw YAML first.
+        let parsed = match serde_yaml::from_str::<Value>(&text) {
+            Ok(mut v) if uses_phase_groups(&v) => expand_phase_groups(&mut v)
+                .map_err(|m| m.to_string())
+                .and_then(|_| serde_yaml::from_value::<TestScenario>(v).map_err(|e| e.to_string())),
+            _ => serde_yaml::from_str::<TestScenario>(&text).map_err(|e| e.to_string()),
+        };
+        match parsed {
             Ok(s) => self.push(s, rel, None),
-            Err(e) => self.report.errors.push(err(&rel, e.to_string())),
+            Err(e) => self.report.errors.push(err(&rel, e)),
         }
     }
 
@@ -393,9 +547,11 @@ impl Walker<'_> {
         if base.get("name").is_some() && has_scenes {
             let mut own = base.clone();
             fill_required(&mut own);
-            match serde_yaml::from_value::<TestScenario>(own) {
+            match expand_phase_groups(&mut own).and_then(|_| {
+                serde_yaml::from_value::<TestScenario>(own).map_err(|e| e.to_string())
+            }) {
                 Ok(s) => self.push(s, base_rel.clone(), None),
-                Err(e) => self.report.errors.push(err(&base_rel, e.to_string())),
+                Err(e) => self.report.errors.push(err(&base_rel, e)),
             }
         }
 
@@ -437,9 +593,11 @@ impl Walker<'_> {
                     }
                 }
             }
-            match serde_yaml::from_value::<TestScenario>(merged) {
+            match expand_phase_groups(&mut merged).and_then(|_| {
+                serde_yaml::from_value::<TestScenario>(merged).map_err(|e| e.to_string())
+            }) {
                 Ok(s) => self.push(s, rel, Some(base_rel.clone())),
-                Err(e) => self.report.errors.push(err(&rel, e.to_string())),
+                Err(e) => self.report.errors.push(err(&rel, e)),
             }
         }
     }
@@ -712,6 +870,208 @@ laboratories:
         assert_eq!(s.scenario.laboratories[0].id, "staging");
         assert_eq!(s.scenario.scene_preparation.phase_timeout.as_secs(), 30);
         assert_eq!(s.scenario.scene_preparation.before.actions.len(), 1);
+    }
+
+    // ── phase groups ──
+
+    fn standalone_with(groups: &str, phases: &str) -> String {
+        format!(
+            "name: solo\ndescription: d\nvariables: {{}}\nparameters: {{}}\nactions: []\nscene_preparation: {{}}\n{groups}scenes:\n  - name: s\n    phases: {phases}\n"
+        )
+    }
+
+    fn scene_actions(r: &LoadReport, scenario: &str) -> Vec<Vec<String>> {
+        r.scenarios
+            .iter()
+            .find(|l| l.scenario.name == scenario)
+            .unwrap_or_else(|| panic!("no scenario {scenario}: {:?}", r.errors))
+            .scenario
+            .scenes
+            .iter()
+            .map(|sc| {
+                sc.phases
+                    .iter()
+                    .map(|p| {
+                        let name: &str = p.action().into();
+                        name.to_string()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_standalone_file_expands_groups_in_place_and_keeps_phase_flags() {
+        let d = temp_dir("groups-standalone");
+        write(
+            &d,
+            "a.yaml",
+            &standalone_with(
+                "phase_groups:\n  Prepare: [Clean, Install]\n  Ready: [{ group: Prepare }, Start]\n",
+                "[Before, { group: Ready }, { action: Cleanup, ignore_failure: true }]",
+            ),
+        );
+        let r = load_scenarios(&d);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            scene_actions(&r, "solo"),
+            [["Before", "Clean", "Install", "Start", "Cleanup"]]
+        );
+        let last = r.scenarios[0].scenario.scenes[0].phases.last().unwrap();
+        assert!(last.ignore_failure(), "flags on a plain phase survive");
+    }
+
+    #[test]
+    fn flags_inside_a_group_are_kept_on_the_expanded_phases() {
+        let d = temp_dir("groups-flags");
+        write(
+            &d,
+            "a.yaml",
+            &standalone_with(
+                "phase_groups:\n  Tidy:\n    - { action: Cleanup, ignore_failure: true, timeout: 5m }\n",
+                "[Run, { group: Tidy }]",
+            ),
+        );
+        let r = load_scenarios(&d);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let p = &r.scenarios[0].scenario.scenes[0].phases[1];
+        assert!(p.ignore_failure());
+        assert_eq!(p.timeout().unwrap().as_secs(), 300);
+    }
+
+    #[test]
+    fn groups_come_from_main_and_a_file_can_replace_one_by_name() {
+        let d = temp_dir("groups-base");
+        write(
+            &d,
+            "main.yaml",
+            &format!("phase_groups:\n  Prepare: [Clean, Install]\n  Check: [Verify]\n{MAIN}"),
+        );
+        write(
+            &d,
+            "uses.yaml",
+            "name: uses\nscenes:\n  - name: s\n    phases: [{ group: Prepare }, { group: Check }]\n",
+        );
+        write(
+            &d,
+            "overrides.yaml",
+            "name: overrides\nphase_groups:\n  Check: [VerifyMore, VerifyEvenMore]\nscenes:\n  - name: s\n    phases: [{ group: Prepare }, { group: Check }]\n",
+        );
+        let r = load_scenarios(&d);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(scene_actions(&r, "uses"), [["Clean", "Install", "Verify"]]);
+        assert_eq!(
+            scene_actions(&r, "overrides"),
+            [["Clean", "Install", "VerifyMore", "VerifyEvenMore"]],
+            "the file's group replaces the base's of the same name"
+        );
+    }
+
+    #[test]
+    fn a_group_entry_with_other_keys_an_unknown_group_and_a_cycle_are_load_errors() {
+        let d = temp_dir("groups-errors");
+        write(
+            &d,
+            "flags.yaml",
+            &standalone_with(
+                "phase_groups:\n  G: [A]\n",
+                "[{ group: G, ignore_failure: true }]",
+            ),
+        );
+        write(
+            &d,
+            "unknown.yaml",
+            &standalone_with("phase_groups:\n  G: [A]\n", "[{ group: Missing }]"),
+        );
+        write(
+            &d,
+            "cycle.yaml",
+            &standalone_with(
+                "phase_groups:\n  A: [{ group: B }]\n  B: [{ group: A }]\n",
+                "[{ group: A }]",
+            ),
+        );
+        write(
+            &d,
+            "notlist.yaml",
+            &standalone_with("phase_groups:\n  G: nope\n", "[{ group: G }]"),
+        );
+        let r = load_scenarios(&d);
+        assert!(r.scenarios.is_empty(), "{:?}", names(&r));
+        assert!(error_for(&r, "flags.yaml").contains("no other keys"));
+        assert!(error_for(&r, "flags.yaml").contains("ignore_failure"));
+        assert!(error_for(&r, "unknown.yaml").contains("unknown phase group `Missing`"));
+        assert!(error_for(&r, "cycle.yaml").contains("A -> B -> A"));
+        assert!(error_for(&r, "notlist.yaml").contains("must be a list"));
+    }
+
+    #[test]
+    fn groups_nested_deeper_than_the_limit_are_refused_and_the_limit_itself_works() {
+        let chain = |levels: usize| {
+            let mut g = String::from("phase_groups:\n");
+            for i in 0..levels {
+                let next = if i + 1 < levels {
+                    format!("{{ group: G{} }}", i + 1)
+                } else {
+                    "Leaf".to_string()
+                };
+                g.push_str(&format!("  G{i}: [{next}]\n"));
+            }
+            g
+        };
+        let d = temp_dir("groups-depth");
+        write(
+            &d,
+            "ok.yaml",
+            &standalone_with(&chain(MAX_GROUP_DEPTH), "[{ group: G0 }]"),
+        );
+        write(
+            &d,
+            "deep.yaml",
+            &standalone_with(&chain(MAX_GROUP_DEPTH + 1), "[{ group: G0 }]"),
+        );
+        let r = load_scenarios(&d);
+        assert_eq!(scene_actions(&r, "solo"), [["Leaf"]]);
+        assert!(error_for(&r, "deep.yaml").contains("nested deeper"));
+    }
+
+    #[test]
+    fn a_value_without_groups_is_left_untouched() {
+        let mut v =
+            yaml("name: x\nscenes:\n  - name: s\n    phases: [A, { action: B, critical: true }]\n");
+        let before = v.clone();
+        expand_phase_groups(&mut v).unwrap();
+        assert_eq!(v, before);
+        assert!(!uses_phase_groups(&before));
+    }
+
+    #[test]
+    fn retain_installs_is_a_known_key_inherited_from_main() {
+        let d = temp_dir("retain");
+        write(&d, "main.yaml", &format!("retain_installs: true\n{MAIN}"));
+        write(
+            &d,
+            "inherits.yaml",
+            "name: inherits\nscenes:\n  - name: s\n    phases: [Install]\n",
+        );
+        write(
+            &d,
+            "overrides.yaml",
+            "name: overrides\nretain_installs: false\nscenes:\n  - name: s\n    phases: [Install]\n    execution:\n      retain_installs: true\n",
+        );
+        let r = load_scenarios(&d);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let get = |n: &str| {
+            &r.scenarios
+                .iter()
+                .find(|s| s.scenario.name == n)
+                .unwrap()
+                .scenario
+        };
+        assert!(get("inherits").retain_installs);
+        let own = get("overrides");
+        assert!(!own.retain_installs, "the file's own value wins");
+        assert_eq!(own.scenes[0].execution.retain_installs, Some(true));
     }
 
     #[test]
@@ -991,5 +1351,25 @@ laboratories:
             checked >= 9,
             "expected the shipped samples, found {checked}"
         );
+    }
+}
+
+#[cfg(test)]
+mod inherited_list_tests {
+    use super::*;
+
+    fn yaml(text: &str) -> Value {
+        serde_yaml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn default_profiles_and_required_variables_are_combined_with_the_base() {
+        let base = yaml("default_profiles: [env]\nrequired_variables: [a]\n");
+        let derived = yaml("default_profiles: [extra]\n");
+
+        let merged = merge_scenario_values(&base, &derived);
+
+        assert_eq!(merged["default_profiles"], yaml("[env, extra]"));
+        assert_eq!(merged["required_variables"], yaml("[a]"));
     }
 }

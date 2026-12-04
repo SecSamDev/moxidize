@@ -10,6 +10,9 @@ fn main() {
         Command::BuildAgent(args) => {
             build::build_agent(args);
         }
+        Command::BuildAgentInstaller(args) => {
+            build::build_agent_installer(args);
+        }
         Command::BuildInstaller(args) => {
             build::build_installer(args);
         }

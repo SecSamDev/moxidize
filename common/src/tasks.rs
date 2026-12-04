@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     action::{CustomAction, TestActionType},
     api::agent::{AgentRole, Os},
@@ -61,6 +63,20 @@ pub struct AgentTask {
     pub required_agent_id: Option<String>,
     #[serde(default)]
     pub binding_key: String,
+    /// The variables of the environment this copy's machine matched (broadcast copies only),
+    /// laid over the run's variables when the task is dispatched.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machine_variables: BTreeMap<String, String>,
+    /// The scene lets each machine of a fresh broadcast run on its own (`per_machine`).
+    #[serde(default)]
+    pub per_machine: bool,
+    /// The scene's cap on machines running at once (`max_parallel`).
+    #[serde(default)]
+    pub max_parallel: Option<u32>,
+    /// This copy is a machine's lane: it advances with that machine's own cursor, not the run's.
+    /// Set when the task is cloned for its machine on a VM pool.
+    #[serde(default)]
+    pub lane: bool,
     #[serde(default)]
     pub execution_strategy: SceneExecutionStrategy,
     #[serde(default)]
@@ -75,6 +91,9 @@ pub struct AgentTask {
     /// finds nothing left to clean (an uninstall of what is already gone) is not a defect.
     #[serde(default)]
     pub ignore_failure: bool,
+    /// The scene this task belongs to keeps its tracked installs when it ends.
+    #[serde(default)]
+    pub retain_installs: bool,
     pub action: TestActionType,
     pub parameters: TestParameters,
     /// Resolved scenario context for the run this task belongs to.
@@ -84,8 +103,21 @@ pub struct AgentTask {
     pub scenario_context: Option<TaskScenarioContext>,
 }
 
+/// A value an action saved for the rest of the run. Always text, because `${name}` expansion
+/// only substitutes text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutput {
+    pub value: String,
+    /// Never print or archive the value; only a fingerprint.
+    #[serde(default)]
+    pub secret: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentTaskResult {
+    /// Values the action saved for later phases (`HttpCall` `capture`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, TaskOutput>,
     pub id: u32,
     #[serde(default)]
     pub run_id: String,
@@ -104,6 +136,7 @@ pub struct AgentTaskResult {
 impl From<AgentTask> for AgentTaskResult {
     fn from(v: AgentTask) -> Self {
         AgentTaskResult {
+ outputs: Default::default(),
             scene_id: v.scene_id,
             phase_index: v.phase_index,
             id: v.id,

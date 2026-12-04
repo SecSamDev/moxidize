@@ -7,6 +7,8 @@ mod cli;
 mod output;
 mod transport;
 mod tui;
+mod validate;
+mod wait;
 
 use cli::Cli;
 
@@ -14,6 +16,22 @@ fn main() -> io::Result<()> {
     let cli = Cli::parse();
 
     if let Some(command) = cli.command {
+        if let crate::cli::Commands::Validate {
+            dir,
+            profiles,
+            phases,
+        } = &command
+        {
+            // Offline: never connects to or authenticates against a server.
+            if *phases {
+                std::process::exit(validate::run_phases_command(dir));
+            }
+            std::process::exit(validate::run_validate_command(
+                dir,
+                profiles.as_deref(),
+                cli.json,
+            ));
+        }
         if let crate::cli::Commands::Login { username, password } = command {
             if let Err(e) = crate::cli::run_login_command(username, password) {
                 eprintln!("login failed: {e}");

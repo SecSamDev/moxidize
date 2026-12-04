@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use moxidize_core::{
-    api::agent::SoftwareVersion, parameters::TestParameter, scenario::EnvironmentSelector,
+    api::agent::SoftwareVersion,
+    parameters::TestParameter,
+    scenario::{EnvironmentSelector, SceneMachineEnvironment},
+    tasks::AgentTask,
 };
 
 use crate::{
@@ -9,41 +12,29 @@ use crate::{
     utils::now_milliseconds,
 };
 
-use super::matching::{build_calculated_scenario, is_server_action};
+use super::{
+    lifecycle::unique_run_id,
+    matching::{build_calculated_scenario, hostname_matches_pattern, is_server_action},
+};
 
-pub(super) fn wildcard_match(value: &str, pattern: &str) -> bool {
-    let h = value.as_bytes();
-    let p = pattern.as_bytes();
-    let mut hi = 0;
-    let mut pi = 0;
-    let mut star_pi: Option<usize> = None;
-    let mut match_hi = 0;
-
-    while hi < h.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&h[hi])) {
-            hi += 1;
-            pi += 1;
-            continue;
-        }
-        if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            match_hi = hi;
-            pi += 1;
-            continue;
-        }
-        if let Some(star) = star_pi {
-            pi = star + 1;
-            match_hi += 1;
-            hi = match_hi;
-            continue;
-        }
-        return false;
+/// Makes every machine the task may run on carry all of `tags`, keeping whatever
+/// environments the scenario already restricts it to.
+fn require_tags(task: &mut AgentTask, tags: &[String]) {
+    if task.target_environments.is_empty() {
+        task.target_environments
+            .push(SceneMachineEnvironment::default());
     }
-
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
+    for environment in &mut task.target_environments {
+        for tag in tags {
+            if !environment
+                .tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+            {
+                environment.tags.push(tag.clone());
+            }
+        }
     }
-    pi == p.len()
 }
 
 fn is_within_trigger_cooldown(
@@ -122,6 +113,7 @@ pub(super) fn maybe_activate_next_triggered_scenario(
     db: &mut Database,
     log_dir: Option<&std::path::Path>,
     profiles: &moxidize_core::profile::ProfileSet,
+    pool: Option<&crate::services::vm_pool::PoolConfig>,
 ) {
     if db.pending_trigger_runs.is_empty() {
         return;
@@ -131,10 +123,11 @@ pub(super) fn maybe_activate_next_triggered_scenario(
         Some(v) => v.clone(),
         None => {
             log::error!(
-                "Triggered run for scenario '{}' cannot start: scenario not found (removed by hot-reload?). Re-queuing.",
+                "Triggered run for scenario '{}' cannot start: scenario not found (removed by hot-reload?). Moving it to the back of the queue.",
                 next.scenario
             );
-            db.pending_trigger_runs.insert(0, next);
+            // Not back to the front: it would hold up every trigger queued behind it.
+            db.pending_trigger_runs.push(next);
             return;
         }
     };
@@ -210,7 +203,7 @@ pub(super) fn maybe_activate_next_triggered_scenario(
             return;
         }
     }
-    let mut calculated = build_calculated_scenario(&scenario, &db.agents, None);
+    let mut calculated = build_calculated_scenario(&scenario, db, None, pool);
     for task in calculated.tasks.iter_mut() {
         if is_server_action(&task.action) {
             continue;
@@ -221,12 +214,18 @@ pub(super) fn maybe_activate_next_triggered_scenario(
         if let Some(role) = next.required_role.clone() {
             task.required_role = role;
         }
+        if !next.required_tags.is_empty() {
+            require_tags(task, &next.required_tags);
+        }
     }
-    let run_id = if next.run_id.is_empty() {
-        format!("trigger-{}", now_milliseconds())
-    } else {
-        next.run_id.clone()
-    };
+    let run_id = unique_run_id(
+        db,
+        &if next.run_id.is_empty() {
+            format!("trigger-{}", now_milliseconds())
+        } else {
+            next.run_id.clone()
+        },
+    );
     // Same bookkeeping as a manual start: without it the run never times out, its
     // server-evaluated expectations never start and its builds are never queued.
     let pending_queue: BTreeSet<(u32, u32, u32)> = calculated
@@ -275,14 +274,14 @@ pub(super) fn evaluate_version_triggers(db: &mut Database, versions: &[SoftwareV
                     && !trigger
                         .version_allowlist
                         .iter()
-                        .any(|pattern| wildcard_match(&version.version, pattern.trim()))
+                        .any(|pattern| hostname_matches_pattern(&version.version, pattern.trim()))
                 {
                     continue;
                 }
 
                 let mut resolved_envs: Vec<EnvironmentSelector> = Vec::new();
                 for rule in &trigger.environment_matrix {
-                    if wildcard_match(&version.version, rule.version_pattern.trim()) {
+                    if hostname_matches_pattern(&version.version, rule.version_pattern.trim()) {
                         for env in &rule.environments {
                             if !env.name.trim().is_empty() {
                                 resolved_envs.push(env.clone());

@@ -3,7 +3,9 @@ description: >
   Runs the same install/service/uninstall test across every supported platform
   in a single scenario execution using the broadcast strategy.
   Windows 7/10/11 × x86/x64 and any connected Linux agents are all targeted.
-  Each machine gets a fresh VM so results are isolated per configuration.
+  Each machine gets a fresh VM so results are isolated per configuration: that
+  needs the server's snapshot VM pool (MOXIDIZE_PROXMOX_*); without one, run it
+  with --ignore-fresh on regular agents (a fresh broadcast is refused otherwise).
 
 parameters:
   windows:
@@ -80,7 +82,8 @@ scenes:
     description: >
       Broadcast across all Windows versions and architectures.
       Each machine independently installs, verifies the service, and uninstalls.
-      A fresh VM is provisioned for each target so tests do not share state.
+      With the server's VM pool each target is a pool VM rolled back for the scene;
+      without a pool use --ignore-fresh.
     execution:
       targets: all_windows
       requires_fresh_machine: true

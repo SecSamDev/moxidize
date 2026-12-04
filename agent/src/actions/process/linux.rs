@@ -42,11 +42,29 @@ fn build_pkill_args(params: &ProcessKillParameters) -> MoxidizeResult<Vec<String
             "DisruptProcessKill: unknown signal '{signal}' — expected one of {ALLOWED_SIGNALS:?}"
         )));
     }
-    Ok(vec![
-        "-x".to_string(),
-        format!("-{normalized}"),
-        params.process_name.clone(),
-    ])
+    let name = &params.process_name;
+    // `-x` compares against the kernel's process name, which is cut at 15 characters:
+    // a longer name would never match. For those, match the start of the command line.
+    let (mode, pattern) = if name.chars().count() <= COMM_MAX_LEN {
+        ("-x", name.clone())
+    } else {
+        ("-f", format!("(^|/){}( |$)", regex_escape(name)))
+    };
+    Ok(vec![mode.to_string(), format!("-{normalized}"), pattern])
+}
+
+/// Longest process name the kernel keeps (`TASK_COMM_LEN` minus the terminator).
+const COMM_MAX_LEN: usize = 15;
+
+fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn run_pkill(args: &[String], token: &CancellationToken) -> MoxidizeResult<()> {
@@ -103,6 +121,32 @@ mod tests {
         let args = build_pkill_args(&params).expect("should build args");
 
         assert_eq!(args, vec!["-x", "-SIGTERM", "nginx"]);
+    }
+
+    #[test]
+    fn should_match_long_process_names_by_an_anchored_command_line_pattern() {
+        // The kernel keeps only 15 characters of a process name, so `-x` could never
+        // match this one.
+        let params = ProcessKillParameters {
+            process_name: "my-long-service.name".to_string(),
+            signal: None,
+        };
+
+        let args = build_pkill_args(&params).expect("should build args");
+
+        assert_eq!(
+            args,
+            vec!["-f", "-SIGKILL", "(^|/)my-long-service\\.name( |$)"]
+        );
+    }
+
+    #[test]
+    fn should_keep_exact_matching_for_names_the_kernel_can_hold() {
+        let params = ProcessKillParameters {
+            process_name: "exactly15chars!".to_string(),
+            signal: None,
+        };
+        assert_eq!(build_pkill_args(&params).unwrap()[0], "-x");
     }
 
     #[test]

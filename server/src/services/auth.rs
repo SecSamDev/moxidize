@@ -230,7 +230,7 @@ impl TokenStore for InMemoryTokenStore {
             .collect();
         match serde_json::to_string(&snapshot) {
             Ok(json) => {
-                if let Err(e) = crate::paths::write_private(path, json.as_bytes()) {
+                if let Err(e) = crate::paths::write_private_atomic(path, json.as_bytes()) {
                     log::error!("Cannot save token store to {}: {}", path.display(), e);
                 } else {
                     log::info!("Saved {} token(s) to {}", snapshot.len(), path.display());

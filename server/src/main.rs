@@ -125,6 +125,39 @@ async fn main() -> std::io::Result<()> {
     if let Some(path) = &server_cfg.proxy.capture_file {
         log::info!("Recording proxied traffic to {}", path.display());
     }
+    // Built before anything listens: a bad CA file must stop the start, not a lease.
+    let vm_pool_backend = match &server_cfg.vm_pool {
+        Some(pool) => match services::vm_pool::proxmox::ProxmoxClient::from_config(pool) {
+            Ok(client) => {
+                log::info!(
+                    "VM pool for fresh machines: node {} at {}, snapshot '{}', agent timeout {} s, maximum lease {}, VMs {}",
+                    pool.node,
+                    pool.url,
+                    pool.snapshot,
+                    pool.agent_timeout.as_secs(),
+                    pool.max_lease
+                        .map(|d| format!("{} s", d.as_secs()))
+                        .unwrap_or_else(|| "none".to_string()),
+                    pool.vms
+                        .iter()
+                        .map(|v| format!("{}:{}", v.vmid, v.hostname))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if pool.tls == config::PoolTls::Insecure {
+                    log::warn!(
+                        "MOXIDIZE_PROXMOX_INSECURE is on: the hypervisor's certificate is not checked"
+                    );
+                }
+                Some(Arc::new(client) as Arc<dyn services::vm_pool::VmBackend>)
+            }
+            Err(e) => {
+                log::error!("VM pool configuration error: {}", e);
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
 
     log::info!(
         "Listening on: {}:{}",
@@ -138,6 +171,15 @@ async fn main() -> std::io::Result<()> {
     );
     let database = read_database();
     let db = database.clone();
+    let saver = repository::saver::Saver::spawn(
+        &database,
+        paths::get().database_dir.clone(),
+        repository::saver::SAVE_WINDOW,
+    );
+    database
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .attach_saver(saver.signal());
     let log_server = LogServer::new().start();
     log::info!("Started logserver");
     let agent_registry: state::AgentRegistry = Arc::new(Mutex::new(BTreeMap::new()));
@@ -194,6 +236,7 @@ async fn main() -> std::io::Result<()> {
         &cfg,
         creds,
         &proxy_for_main,
+        vm_pool_backend,
     );
     let state_main = shared_state.clone();
     let server = HttpServer::new(move || {
@@ -245,8 +288,13 @@ async fn main() -> std::io::Result<()> {
         if n > 0 {
             log::info!("Archived {} run(s) at shutdown", n);
         }
+        // Lines of runs still going are queued for the writer thread too.
+        store.flush_traffic();
     }
+    // The archive pass above may have changed the database: ask for one last write
+    // and have the saver flush it without waiting out its window.
     db.lock().unwrap_or_else(|p| p.into_inner()).save();
+    saver.shutdown();
     token_store.save().await;
     Ok(())
 }
@@ -260,6 +308,7 @@ pub fn create_server_state(
     cfg: &config::ServerConfig,
     credentials: Arc<RwLock<services::credentials::CredentialStore>>,
     proxy: &state::ProxyRuntime,
+    vm_pool_backend: Option<Arc<dyn services::vm_pool::VmBackend>>,
 ) -> ServerState {
     if let Err(e) = std::fs::create_dir_all(&cfg.log_dir) {
         log::warn!(
@@ -273,7 +322,16 @@ pub fn create_server_state(
         proxy.evidence.clone(),
         Some(cfg.log_dir.clone()),
     )
-    .with_workspace_dir(paths::get().workspace_dir.clone());
+    .with_workspace_dir(paths::get().workspace_dir.clone())
+    .with_run_timeout_secs(cfg.run_timeout_secs);
+    let services = match (&cfg.vm_pool, vm_pool_backend) {
+        (Some(pool), Some(backend)) => {
+            let services = services.with_vm_pool(Arc::new(pool.clone()));
+            services.spawn_vm_pool_driver(backend);
+            services
+        }
+        _ => services,
+    };
     services.load_profiles_from(&cfg.profiles_dir);
     ServerState {
         services: Arc::new(services),

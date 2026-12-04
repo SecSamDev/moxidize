@@ -31,6 +31,29 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+/// An optional duration written as text (`30s`, `10m`); absent or null is `None`.
+pub fn deserialize_opt_duration<'de, D>(d: D) -> Result<Option<Duration>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(text) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Duration::try_from(&crate::parameters::TestParameter::Text(text.clone()))
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom(format!("invalid duration `{text}`")))
+}
+
+pub fn serialize_opt_duration<S>(v: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match v {
+        None => serializer.serialize_none(),
+        Some(d) => serializer.serialize_some(&format!("{}ms", d.as_millis())),
+    }
+}
+
 pub fn default_timeout() -> Duration {
     Duration::from_secs(30)
 }
@@ -39,10 +62,7 @@ pub fn deserialize_duration<'de, D>(d: D) -> Result<Duration, D::Error>
 where
     D: Deserializer<'de>,
 {
-    match d.deserialize_str(StrDurationVisitor) {
-        Ok(v) => Ok(v),
-        Err(_) => Ok(default_timeout()),
-    }
+    d.deserialize_str(StrDurationVisitor)
 }
 
 pub fn serialize_duration<S>(v: &Duration, serializer: S) -> Result<S::Ok, S::Error>
@@ -70,42 +90,50 @@ impl<'de> Visitor<'de> for StrDurationVisitor {
     where
         E: serde::de::Error,
     {
-        string_to_duration(v).ok_or(serde::de::Error::custom(
-            "Not a valid Duration string. Format 30s, 30m",
-        ))
+        // YAML hands a blank value (`timeout:`) over as an empty string.
+        if v.trim().is_empty() {
+            return Ok(default_timeout());
+        }
+        string_to_duration(v).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "{v:?} is not a valid duration; use a whole number with s, m, h or ms (30s, 5m)"
+            ))
+        })
+    }
+
+    /// A blank value (`timeout:`) leaves the duration unset.
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(default_timeout())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(default_timeout())
     }
 }
 
+/// Parses `30`, `30s`, `5m`, `1h` or `500ms`. `None` for anything else, including a
+/// number that does not fit: a duration is never guessed.
 pub fn string_to_duration(v: &str) -> Option<Duration> {
     let v = v.trim();
-    if let Some(ms_str) = v.strip_suffix("ms") {
-        return ms_str.trim().parse::<u64>().ok().map(Duration::from_millis);
+    if let Some(millis) = v.strip_suffix("ms") {
+        return millis.trim().parse::<u64>().ok().map(Duration::from_millis);
     }
-    if v.len() == 1 {
-        let chr1 = v.chars().next()?;
-        if !chr1.is_numeric() {
-            return None;
-        }
-        return Some(Duration::from_secs(chr1.to_digit(10)? as u64));
-    }
-    let last_char = v.chars().rev().next()?;
-    let (modifier, duration) = if last_char.is_numeric() {
-        (1, v.parse::<u64>().unwrap_or(1))
-    } else {
-        (
-            modifier_from_letter(last_char),
-            v[..v.len() - 1].parse::<u64>().unwrap_or(1),
-        )
+    // Each unit letter is one byte, so slicing it off cannot split a character.
+    let (digits, seconds_per_unit) = match v.chars().last()? {
+        's' => (&v[..v.len() - 1], 1),
+        'm' => (&v[..v.len() - 1], 60),
+        'h' => (&v[..v.len() - 1], 3600),
+        last if last.is_ascii_digit() => (v, 1),
+        _ => return None,
     };
-    Some(Duration::from_secs(duration * modifier))
-}
-fn modifier_from_letter(letter: char) -> u64 {
-    match letter {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        _ => 1,
-    }
+    let count = digits.trim().parse::<u64>().ok()?;
+    count.checked_mul(seconds_per_unit).map(Duration::from_secs)
 }
 
 #[test]
@@ -125,8 +153,40 @@ fn should_parse_duration() {
     );
     // single-digit numeric char
     assert_eq!(Duration::from_secs(5), string_to_duration("5").unwrap());
-    // unknown suffix defaults modifier to 1 (treated as seconds)
-    assert_eq!(Duration::from_secs(3), string_to_duration("3x").unwrap());
+    // an unknown suffix is refused, not read as seconds
+    assert!(string_to_duration("3x").is_none());
     // empty string returns None
     assert!(string_to_duration("").is_none());
+}
+
+#[test]
+fn should_reject_durations_it_cannot_read_instead_of_guessing() {
+    for bad in [
+        "5é",
+        "abc",
+        "1d",
+        "x",
+        "ms",
+        "-5s",
+        "99999999999999999999s",
+        "18446744073709551615h",
+    ] {
+        assert_eq!(string_to_duration(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn should_report_a_bad_phase_timeout_instead_of_using_30s() {
+    let scene = serde_yaml::from_str::<crate::scenario::TestScene>(
+        "name: s\nphases: []\nphase_timeout: 5é\n",
+    );
+    assert!(scene.is_err());
+}
+
+#[test]
+fn should_use_the_default_when_a_duration_is_left_blank() {
+    let scene =
+        serde_yaml::from_str::<crate::scenario::TestScene>("name: s\nphases: []\nphase_timeout:\n")
+            .unwrap();
+    assert_eq!(scene.phase_timeout, default_timeout());
 }

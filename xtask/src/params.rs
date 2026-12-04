@@ -6,6 +6,8 @@ pub enum Command {
     BuildAgent(BuildParameters),
     /// Build installer with all
     BuildFull(BuildParameters),
+    /// Build only the agent and its deb/rpm packages (Linux)
+    BuildAgentInstaller(BuildParameters),
     BuildServer(BuildParameters),
     BuildInstaller(BuildParameters),
     BuildUser(BuildParameters),
@@ -107,6 +109,9 @@ pub struct BuildParameters {
     /// Set by the agent build entry points (not a CLI flag): target Windows 7
     #[clap(skip)]
     pub legacy_windows: bool,
+    /// Linux only: target `*-unknown-linux-musl` (fully static binary, runs on any distro/glibc)
+    #[clap(default_value = "false", long)]
+    pub musl: bool,
     /// No windows service
     #[clap(default_value = "false", long)]
     pub no_service: bool,

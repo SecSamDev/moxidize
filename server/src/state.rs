@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
 };
@@ -12,7 +12,7 @@ use crate::{
     config::ProxyConfig,
     services::{
         auth::TokenStore,
-        capture::{CaptureSink, JsonlCaptureSink},
+        capture::{redact::KnownSecrets, CaptureSink, JsonlCaptureSink},
         credentials::CredentialStore,
         evidence::EvidenceStore,
         ServerServices,
@@ -31,6 +31,10 @@ impl TryDispatchSender {
     pub fn send(&self) {
         (self.0)()
     }
+    /// Whether both handles push to the same connection.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Registry of connected agent actors, keyed by agent ID.
@@ -43,9 +47,9 @@ pub struct ProxyRuntime {
     pub config: Arc<ProxyConfig>,
     pub client: reqwest::Client,
     pub capture: Option<Arc<dyn CaptureSink>>,
-    /// Secret values learned from redacted headers/keys during this run. Every later
-    /// capture is scrubbed of them, wherever they turn up.
-    pub known_secrets: Arc<Mutex<BTreeSet<String>>>,
+    /// Secret values learned from redacted headers/keys, per run and bounded. Every later
+    /// capture of the run is scrubbed of them, wherever they turn up.
+    pub known_secrets: Arc<Mutex<KnownSecrets>>,
     /// Per-run evidence bundles. Exchanges of an agent that is in a run are also filed
     /// under that run, whether or not the global capture file is on.
     pub evidence: Option<Arc<EvidenceStore>>,
@@ -100,7 +104,7 @@ impl ProxyRuntime {
             config: Arc::new(config),
             client,
             capture,
-            known_secrets: Arc::new(Mutex::new(BTreeSet::new())),
+            known_secrets: Arc::new(Mutex::new(KnownSecrets::default())),
             evidence: None,
             seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })

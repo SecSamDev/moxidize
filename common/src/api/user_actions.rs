@@ -26,6 +26,8 @@ pub enum UserAction {
     QuickRun(QuickRunConfig),
     StopScenario,
     StopRun(String),
+    /// Stop every run still `Running` after this many seconds that the caller may stop.
+    StopStaleRuns(u64),
     ListRuns,
     CreateScenario(CreateScenario),
     EnumerateScenarios,
@@ -56,6 +58,9 @@ pub struct StartScenario {
     /// Profiles applied after the scenario's `default_profiles`; later ones win.
     #[serde(default)]
     pub profiles: Vec<String>,
+    /// Run the scenes that ask for a fresh machine on whatever agent is available.
+    #[serde(default)]
+    pub ignore_fresh: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -78,6 +83,9 @@ pub struct QuickRunConfig {
     /// the scenario-level `remote_server` and the `REMOTE_SERVER` environment variable.
     #[serde(default)]
     pub remote_server_url: Option<String>,
+    /// Run the scenes that ask for a fresh machine on whatever agent is available.
+    #[serde(default)]
+    pub ignore_fresh: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -96,6 +104,8 @@ pub enum UserActionResponse {
     QuickRunStarted(MoxidizeResult<String>),
     StopScenario(MoxidizeResult<()>),
     StopRun(MoxidizeResult<()>),
+    /// Ids of the runs stopped.
+    StopStaleRuns(MoxidizeResult<Vec<String>>),
     ListRuns(Vec<RunSummary>),
     CreateScenario(MoxidizeResult<()>),
     EnumerateScenarios(Vec<ScenarioSummary>),
@@ -106,6 +116,9 @@ pub enum UserActionResponse {
     Report(TestingReport),
     ResyncTestingScenario(MoxidizeResult<()>),
     ReloadScenarios(crate::api::ReloadOutcome),
+    /// The server could not carry out the action (a report or reload that failed, or an
+    /// action the caller's role does not allow).
+    Error(String),
     #[default]
     None,
 }
@@ -116,6 +129,7 @@ fn should_serialize_and_deserialize() {
         id: "scenario 1".into(),
         lab: None,
         profiles: Vec::new(),
+        ignore_fresh: false,
     });
     let txt = serde_json::to_string(&action).unwrap();
     println!("{}", txt);

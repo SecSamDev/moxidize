@@ -13,6 +13,7 @@ use crate::{
 use self::names::TASK_TIMEOUT;
 
 pub mod download;
+pub mod http;
 pub mod execute;
 pub mod install;
 pub mod metrics;
@@ -56,6 +57,10 @@ pub enum TestActionType {
     HttpRequest,
     /// Wait for the agent to make an HTTP request and apply a script to the response
     HttpResponse,
+    /// Install a rule the proxy answers matching requests with, instead of the upstream
+    HttpMock,
+    /// Remove mock rules installed by `HttpMock` (some by name, or all)
+    HttpMockClear,
     /// Downloads a file
     Download,
     /// Uploads all new lines of a text file
@@ -88,6 +93,8 @@ pub enum TestActionType {
     SetRegistryKey,
     /// Kill a running process by name, optionally with a specific signal
     DisruptProcessKill,
+    /// Make one HTTP request from the agent, check the answer and save values from it
+    HttpCall,
     #[default]
     Null,
     Custom(String),
@@ -126,6 +133,8 @@ impl<'a> From<&'a TestActionType> for &'a str {
             TestActionType::Null => "Null",
             TestActionType::HttpRequest => "HttpRequest",
             TestActionType::HttpResponse => "HttpResponse",
+            TestActionType::HttpMock => "HttpMock",
+            TestActionType::HttpMockClear => "HttpMockClear",
             TestActionType::WatchLog => "WatchLog",
             TestActionType::WatchLogStop => "WatchLogStop",
             TestActionType::UploadArtifact => "UploadArtifact",
@@ -141,6 +150,7 @@ impl<'a> From<&'a TestActionType> for &'a str {
             TestActionType::RunScript => "RunScript",
             TestActionType::SetRegistryKey => "SetRegistryKey",
             TestActionType::DisruptProcessKill => "DisruptProcessKill",
+            TestActionType::HttpCall => "HttpCall",
             TestActionType::Custom(v) => v.as_str(),
         }
     }
@@ -208,12 +218,15 @@ impl From<&str> for TestActionType {
             "RunScript" => TestActionType::RunScript,
             "SetRegistryKey" => TestActionType::SetRegistryKey,
             "DisruptProcessKill" => TestActionType::DisruptProcessKill,
+            "HttpCall" => TestActionType::HttpCall,
             "Download" => TestActionType::Download,
             "Null" => TestActionType::Null,
             "Wait" => TestActionType::Wait,
             "ServiceIsRunning" => TestActionType::ServiceIsRunning,
             "HttpRequest" => TestActionType::HttpRequest,
             "HttpResponse" => TestActionType::HttpResponse,
+            "HttpMock" => TestActionType::HttpMock,
+            "HttpMockClear" => TestActionType::HttpMockClear,
             "WatchLog" => TestActionType::WatchLog,
             "WatchLogStop" => TestActionType::WatchLogStop,
             "UploadArtifact" => TestActionType::UploadArtifact,

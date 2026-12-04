@@ -15,6 +15,8 @@ parameters:
   source_url: https://artifacts.internal/myapp/main.tar.gz
   windows:
     $service: myapp
+    # Uninstall identifies the package by the installer that was installed.
+    $installer: C:\ProgramData\moxidize\downloads\MyApp-dev.msi
     application_folders:
       - C:\Program Files\myapp
       - C:\ProgramData\myapp
@@ -22,6 +24,7 @@ parameters:
       SERVER: 10.0.0.1:443
   linux:
     $service: myapp
+    $installer: /tmp/moxidize/downloads/myapp-dev.deb
     application_folders:
       - /opt/myapp
       - /etc/myapp

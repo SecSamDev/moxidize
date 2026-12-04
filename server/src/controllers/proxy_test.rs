@@ -1,6 +1,7 @@
 use crate::services::{
     expectations::{ExpectationResult, ObservedExchange},
-    ServerServices,
+    mock::{MockDecision, MockMode, MockRequest, PatchFailure, UpstreamReply},
+    Attribution, ServerServices,
 };
 use moxidize_core::{
     api::{agent::ConnectAgent, TestingReport},
@@ -28,6 +29,17 @@ pub struct MockServerServices {
     pub known_ips: Option<Vec<String>>,
     /// Calls to `get_next_task_for_agent`, which reserves real work as a side effect.
     pub next_task_calls: Arc<AtomicUsize>,
+    /// What `mock_decision` answers with.
+    pub mock: Option<(MockMode, MockDecision)>,
+    /// What `mock_patch` answers with (and the upstream replies it was asked about).
+    pub patch: Option<Result<(Vec<String>, UpstreamReply), PatchFailure>>,
+    pub patched_input: Arc<Mutex<Vec<UpstreamReply>>>,
+    /// What `attribute_request` answers with.
+    pub attribution: Option<Attribution>,
+    /// Running mocking runs the agent is in.
+    pub mock_runs: Vec<String>,
+    /// The run id the proxy passed to `mock_decision`.
+    pub mock_asked_run: Arc<Mutex<Option<Option<String>>>>,
 }
 
 impl MockServerServices {
@@ -41,6 +53,12 @@ impl MockServerServices {
             run_id: None,
             known_ips: None,
             next_task_calls: Arc::new(AtomicUsize::new(0)),
+            mock: None,
+            patch: None,
+            patched_input: Arc::new(Mutex::new(Vec::new())),
+            attribution: None,
+            mock_runs: Vec::new(),
+            mock_asked_run: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -95,6 +113,31 @@ impl ServerServices for MockServerServices {
         None
     }
 
+    fn attribute_request(&self, _peer_ip: &str, _request: &MockRequest) -> Attribution {
+        self.attribution.clone().unwrap_or(Attribution::Unclaimed)
+    }
+    fn mock_runs_for_agent(&self, _agent: &str) -> Vec<String> {
+        self.mock_runs.clone()
+    }
+    fn mock_decision(
+        &self,
+        _agent: &str,
+        run_id: Option<&str>,
+        _request: &MockRequest,
+    ) -> Option<(MockMode, MockDecision)> {
+        *self.mock_asked_run.lock().unwrap() = Some(run_id.map(str::to_string));
+        self.mock.clone()
+    }
+    fn mock_patch(
+        &self,
+        _agent: &str,
+        _run_id: Option<&str>,
+        _request: &MockRequest,
+        reply: &UpstreamReply,
+    ) -> Option<Result<(Vec<String>, UpstreamReply), PatchFailure>> {
+        self.patched_input.lock().unwrap().push(reply.clone());
+        self.patch.clone()
+    }
     fn run_for_agent(&self, _agent: &str) -> Option<String> {
         self.run_id.clone()
     }
@@ -786,6 +829,74 @@ mod integration_tests {
     }
 
     #[actix_web::test]
+    async fn should_answer_502_when_the_upstream_body_exceeds_the_limit() {
+        let upstream = raw_upstream(http_response(
+            "200 OK",
+            &[("Content-Type", "application/octet-stream")],
+            &vec![b'x'; 4096],
+        ));
+        let svc = MockServerServices::new_with_remote(format!("http://{}", upstream.addr));
+        let mut cfg = upstream.config();
+        cfg.max_body_bytes = 1024;
+        let (app, sink) = build_app!(svc, cfg);
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 502);
+        assert_eq!(last(&sink).error.unwrap().kind, "body_too_large");
+    }
+
+    #[actix_web::test]
+    async fn should_redact_secrets_in_the_query_and_in_form_bodies() {
+        let upstream = raw_upstream(http_response("200 OK", &[], b"ok"));
+        let svc = MockServerServices::new_with_remote(format!("http://{}", upstream.addr));
+        let (app, sink) = build_app!(svc, upstream.config());
+
+        let req = test::TestRequest::post()
+            .uri("/login?user=ana&token=query-secret-1")
+            .insert_header(("content-type", "application/x-www-form-urlencoded"))
+            .set_payload("a=1&password=form-secret-22")
+            .to_request();
+        test::call_service(&app, req).await;
+
+        let rec = last(&sink);
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(!text.contains("query-secret-1"), "{text}");
+        assert!(!text.contains("form-secret-22"), "{text}");
+        assert!(rec
+            .request
+            .query
+            .unwrap()
+            .starts_with("user=ana&token=<redacted"));
+        assert!(rec.redactions.iter().any(|r| r == "request.query"));
+    }
+
+    #[actix_web::test]
+    async fn should_scrub_a_known_secret_from_the_path_of_a_later_exchange() {
+        let upstream = raw_upstream(http_response("200 OK", &[], b"ok"));
+        let svc = MockServerServices::new_with_remote(format!("http://{}", upstream.addr));
+        let (app, sink) = build_app!(svc, upstream.config());
+
+        let first = test::TestRequest::get()
+            .uri("/a")
+            .insert_header(("x-api-key", "path-secret-999"))
+            .to_request();
+        test::call_service(&app, first).await;
+        let second = test::TestRequest::get()
+            .uri("/files/path-secret-999/download")
+            .to_request();
+        test::call_service(&app, second).await;
+
+        let rec = last(&sink);
+        assert!(
+            !rec.request.path.contains("path-secret-999"),
+            "{}",
+            rec.request.path
+        );
+        assert!(rec.redactions.iter().any(|r| r == "request.path"));
+    }
+
+    #[actix_web::test]
     async fn headers_are_forwarded_once_and_hop_by_hop_headers_are_stripped() {
         let upstream = raw_upstream(http_response(
             "200 OK",
@@ -1397,5 +1508,276 @@ mod integration_tests {
         let _ = test::call_service(&app, req).await;
 
         assert!(last(&sink).client_id.is_none());
+    }
+
+    // ── Mock mode ──────────────────────────────────────────────────────────────
+
+    use crate::services::mock::MockReply;
+
+    fn mock_reply(status: u16, body: &str) -> MockDecision {
+        MockDecision::Reply(MockReply {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+            delay: Duration::from_millis(0),
+            rule: "down".into(),
+            hit: 3,
+        })
+    }
+
+    #[actix_web::test]
+    async fn a_mock_rule_answers_without_contacting_the_upstream() {
+        let server = MockServer::start_async().await;
+        let m = json_server_mock(&server, GET, "/api/x", r#"{"from":"upstream"}"#);
+        let mut svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        svc.mock = Some((MockMode::Stub, mock_reply(503, r#"{"error":"down"}"#)));
+        svc.run_id = Some("run-1".into());
+        let (app, sink) = build_app!(svc.clone(), allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(
+            resp.headers()
+                .get("x-moxidize-mock")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "down"
+        );
+        assert_eq!(
+            test::read_body(resp).await,
+            r#"{"error":"down"}"#.as_bytes()
+        );
+        m.assert_hits(0);
+        let rec = last(&sink);
+        let mock = rec.mock.expect("the capture says it was a mock");
+        assert_eq!((mock.rule.as_str(), mock.hit), ("down", 3));
+        assert!(rec.upstream.is_none() && rec.error.is_none());
+        assert_eq!(rec.response.unwrap().status, 503);
+        // Expectations still see the exchange.
+        assert_eq!(svc.observed().len(), 1);
+        assert_eq!(svc.observed()[0].1.status, 503);
+    }
+
+    #[actix_web::test]
+    async fn a_patch_rule_edits_the_upstream_reply_the_client_receives() {
+        let server = MockServer::start_async().await;
+        let m = json_server_mock(&server, GET, "/api/x", r#"{"comm_config":{"sleep":3600}}"#);
+        let mut svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        svc.patch = Some(Ok((
+            vec!["fast".into()],
+            UpstreamReply {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"comm_config":{"sleep":60}}"#.to_vec(),
+            },
+        )));
+        let (app, sink) = build_app!(svc.clone(), allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-moxidize-patched")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "fast"
+        );
+        assert_eq!(
+            test::read_body(resp).await,
+            r#"{"comm_config":{"sleep":60}}"#.as_bytes()
+        );
+        m.assert_hits(1); // still forwarded
+        let seen = svc.patched_input.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body, br#"{"comm_config":{"sleep":3600}}"#.to_vec());
+        let rec = last(&sink);
+        assert_eq!(
+            rec.patched.expect("the capture says it was patched").rules,
+            ["fast"]
+        );
+        assert!(rec.mock.is_none() && rec.upstream.is_some());
+    }
+
+    #[actix_web::test]
+    async fn a_failing_patch_rule_answers_an_error_instead_of_the_unedited_reply() {
+        let server = MockServer::start_async().await;
+        json_server_mock(&server, GET, "/api/x", r#"{"a":1}"#);
+        let mut svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        svc.patch = Some(Err(PatchFailure {
+            rule: "broken".into(),
+            message: "boom".into(),
+        }));
+        let (app, sink) = build_app!(svc, allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 500);
+        let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+        assert!(
+            body.contains("mock_script_error") && body.contains("broken"),
+            "{body}"
+        );
+        assert!(last(&sink).error.is_some());
+    }
+
+    #[actix_web::test]
+    async fn without_a_matching_patch_the_reply_is_untouched() {
+        let server = MockServer::start_async().await;
+        json_server_mock(&server, GET, "/api/x", r#"{"a":1}"#);
+        let svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        let (app, sink) = build_app!(svc, allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert!(resp.headers().get("x-moxidize-patched").is_none());
+        assert_eq!(test::read_body(resp).await, r#"{"a":1}"#.as_bytes());
+        assert!(last(&sink).patched.is_none());
+    }
+
+    #[actix_web::test]
+    async fn stub_mode_forwards_what_no_rule_matches() {
+        let server = MockServer::start_async().await;
+        let m = json_server_mock(&server, GET, "/api/x", r#"{"from":"upstream"}"#);
+        let mut svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        svc.mock = Some((MockMode::Stub, MockDecision::NoMatch));
+        let (app, sink) = build_app!(svc, allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(
+            test::read_body(resp).await,
+            r#"{"from":"upstream"}"#.as_bytes()
+        );
+        m.assert_hits(1);
+        assert!(last(&sink).mock.is_none());
+    }
+
+    #[actix_web::test]
+    async fn only_mode_refuses_what_no_rule_matches_even_with_an_upstream() {
+        let server = MockServer::start_async().await;
+        let m = json_server_mock(&server, GET, "/api/x", "{}");
+        let mut svc = MockServerServices::new_with_remote(format!("http://{}", server.address()));
+        svc.mock = Some((MockMode::Only, MockDecision::NoMatch));
+        let (app, sink) = build_app!(svc, allow(&server));
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 501);
+        m.assert_hits(0);
+        assert_eq!(last(&sink).error.unwrap().kind, "mock_no_match");
+    }
+
+    #[actix_web::test]
+    async fn only_mode_needs_no_upstream_at_all() {
+        let mut svc = MockServerServices::new();
+        svc.mock = Some((MockMode::Only, mock_reply(200, r#"{"ok":true}"#)));
+        let (app, _sink) = build_app!(svc, ProxyConfig::default());
+
+        let resp =
+            test::call_service(&app, test::TestRequest::get().uri("/api/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(test::read_body(resp).await, r#"{"ok":true}"#.as_bytes());
+    }
+
+    #[actix_web::test]
+    async fn a_failing_rule_is_a_recorded_500_naming_the_rule() {
+        let mut svc = MockServerServices::new();
+        svc.mock = Some((
+            MockMode::Stub,
+            MockDecision::Failed {
+                rule: "bad".into(),
+                message: "boom".into(),
+            },
+        ));
+        let (app, sink) = build_app!(svc, ProxyConfig::default());
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 500);
+        let rec = last(&sink);
+        let err = rec.error.unwrap();
+        assert_eq!(err.kind, "mock_script_error");
+        assert!(err.message.contains("bad") && err.message.contains("boom"));
+    }
+
+    #[actix_web::test]
+    async fn a_claimed_request_goes_to_the_claiming_run_and_is_recorded_as_such() {
+        let mut svc = MockServerServices::new();
+        svc.attribution = Some(Attribution::Claimed {
+            agent: ConnectAgent {
+                id: "agent-9".into(),
+                ..Default::default()
+            },
+            run_id: "run-b".into(),
+            method: "session",
+        });
+        svc.mock = Some((MockMode::Only, mock_reply(200, "{}")));
+        // The source address would have said another agent, in two runs.
+        svc.mock_runs = vec!["run-a".into(), "run-b".into()];
+        let (app, sink) = build_app!(svc.clone(), ProxyConfig::default());
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            *svc.mock_asked_run.lock().unwrap(),
+            Some(Some("run-b".to_string())),
+            "mock rules of the claiming run answer"
+        );
+        let rec = last(&sink);
+        assert_eq!(rec.moxidize_agent.as_deref(), Some("agent-9"));
+        let att = rec.attribution.unwrap();
+        assert_eq!(att.method, "session");
+        assert_eq!(att.run_id.as_deref(), Some("run-b"));
+        assert_eq!(att.agent, "agent-9");
+    }
+
+    #[actix_web::test]
+    async fn two_claiming_runs_is_a_409_and_nothing_is_answered() {
+        let mut svc = MockServerServices::new();
+        svc.attribution = Some(Attribution::Ambiguous(vec!["run-a".into(), "run-b".into()]));
+        svc.mock = Some((MockMode::Only, mock_reply(200, "{}")));
+        let (app, sink) = build_app!(svc.clone(), ProxyConfig::default());
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 409);
+        assert!(svc.mock_asked_run.lock().unwrap().is_none());
+        assert_eq!(last(&sink).error.unwrap().kind, "ambiguous_attribution");
+    }
+
+    #[actix_web::test]
+    async fn the_source_address_is_ambiguous_when_the_agent_is_in_several_mocking_runs() {
+        let mut svc = MockServerServices::new();
+        svc.mock_runs = vec!["run-a".into(), "run-b".into()];
+        svc.mock = Some((MockMode::Only, mock_reply(200, "{}")));
+        let (app, sink) = build_app!(svc, ProxyConfig::default());
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(resp.status().as_u16(), 409);
+        assert_eq!(last(&sink).error.unwrap().kind, "ambiguous_attribution");
+    }
+
+    #[actix_web::test]
+    async fn the_source_address_attribution_is_recorded_as_ip() {
+        let mut svc = MockServerServices::new();
+        svc.mock = Some((MockMode::Only, mock_reply(200, "{}")));
+        let (app, sink) = build_app!(svc, ProxyConfig::default());
+
+        let _ = test::call_service(&app, test::TestRequest::get().uri("/x").to_request()).await;
+
+        assert_eq!(last(&sink).attribution.unwrap().method, "ip");
     }
 }

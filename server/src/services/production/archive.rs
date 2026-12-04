@@ -11,7 +11,7 @@ use super::ProductionService;
 use crate::{
     repository::memory::{Database, RunState},
     services::{
-        capture::redact::{redact_json, scrub_json, DEFAULT_REDACT_JSON_KEYS},
+        capture::redact::{redact_json_credentials, scrub_json, DEFAULT_REDACT_JSON_KEYS},
         evidence::{compute_stats, traffic_markdown, EvidenceStore, RunIndexEntry},
     },
     utils::now_milliseconds,
@@ -27,14 +27,15 @@ fn is_terminal(state: &RunState) -> bool {
 /// Values of credential-like keys anywhere in the run (profile variables, scenario
 /// parameters, overrides), for scrubbing text that is not structured: an application
 /// often prints the key it was given in its own log.
-fn run_secrets(run: &crate::repository::memory::ActiveRun) -> Vec<String> {
+pub(super) fn run_secrets(run: &crate::repository::memory::ActiveRun) -> Vec<String> {
     let mut value = serde_json::to_value(run).unwrap_or_default();
     let keys: Vec<String> = DEFAULT_REDACT_JSON_KEYS
         .iter()
         .map(|s| s.to_string())
         .collect();
     let (mut paths, mut secrets) = (Vec::new(), Vec::new());
-    redact_json(&mut value, &keys, "run", &mut paths, &mut secrets);
+    redact_json_credentials(&mut value, &keys, "run", &mut paths, &mut secrets);
+    secrets.extend(crate::services::run_variables::secret_values(run));
     secrets
         .into_iter()
         .filter(|s| s.chars().count() >= crate::services::capture::redact::MIN_SCRUB_LEN)
@@ -43,14 +44,15 @@ fn run_secrets(run: &crate::repository::memory::ActiveRun) -> Vec<String> {
 
 /// The run as JSON with secrets replaced by fingerprints: scenario parameters often
 /// carry an API key, and bundles get shared.
-fn redacted_run_json(run: &crate::repository::memory::ActiveRun) -> Vec<u8> {
+pub(super) fn redacted_run_json(run: &crate::repository::memory::ActiveRun) -> Vec<u8> {
     let mut value = serde_json::to_value(run).unwrap_or_default();
     let keys: Vec<String> = DEFAULT_REDACT_JSON_KEYS
         .iter()
         .map(|s| s.to_string())
         .collect();
     let (mut paths, mut secrets) = (Vec::new(), Vec::new());
-    redact_json(&mut value, &keys, "run", &mut paths, &mut secrets);
+    redact_json_credentials(&mut value, &keys, "run", &mut paths, &mut secrets);
+    secrets.extend(crate::services::run_variables::secret_values(run));
     // A secret repeated under another key (a variable holding the same value).
     let secrets: Vec<String> = secrets
         .into_iter()
@@ -312,17 +314,25 @@ fn upload_entries(uploads: &Path, run_id: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn archive_run(
-    db: &mut Database,
-    store: &EvidenceStore,
-    run_id: &str,
-    logs: Option<&Path>,
-) -> Result<(), String> {
+/// What a run's bundle needs from the database, copied out so the files can be written
+/// after the lock is released.
+pub(super) struct PreparedArchive {
+    run_id: String,
+    report: moxidize_core::api::TestingReport,
+    run_json: Vec<u8>,
+    /// Credential values to scrub from log excerpts.
+    secrets: Vec<String>,
+    log_start: BTreeMap<String, u64>,
+    duration_ms: i64,
+    /// The index entry as far as the database knows it; the traffic adds the rest.
+    entry: RunIndexEntry,
+}
+
+/// The part of archiving that reads the database. Cheap: no file is touched.
+fn prepare_archive(db: &Database, run_id: &str) -> Result<PreparedArchive, String> {
     let report = ProductionService::build_report(db, Some(run_id))
         .map_err(|e: MoxidizeError| e.to_string())?;
     let run = db.runs.get(run_id).ok_or("run vanished")?;
-    let traffic = store.read_traffic(run_id);
-    let stats = compute_stats(&traffic);
 
     let mut agents: Vec<String> = run
         .state
@@ -336,24 +346,7 @@ fn archive_run(
             agents.push(agent.clone());
         }
     }
-    for a in stats.agents.keys() {
-        if !agents.contains(a) {
-            agents.push(a.clone());
-        }
-    }
-    agents.sort();
 
-    let report_md = format!("{}\n{}", report.report, traffic_markdown(&stats));
-    let report_json = serde_json::to_vec_pretty(&serde_json::json!({
-        "report": report.data,
-        "traffic": stats,
-    }))
-    .map_err(|e| e.to_string())?;
-    let files: Vec<(String, Vec<u8>)> = vec![
-        ("run.json".to_string(), redacted_run_json(run)),
-        ("report.md".to_string(), report_md.into_bytes()),
-        ("report.json".to_string(), report_json),
-    ];
     let (mut tasks_passed, mut tasks_failed) = (0, 0);
     for r in report
         .data
@@ -397,6 +390,7 @@ fn archive_run(
             .as_ref()
             .map(|t| format!("{} {}", t.software, t.version)),
         started_by: run.started_by.clone(),
+        ignore_fresh: run.ignore_fresh,
         created_ms: run.created_at,
         duration_ms,
         scenes_total: report.data.scenes.len(),
@@ -421,16 +415,56 @@ fn archive_run(
             .map(|s| (s.name.clone(), s.status.clone()))
             .collect(),
     };
-    let mut files = files;
-    if let Some(dir) = logs {
-        files.extend(log_excerpts(
-            dir,
-            &entry.agents,
-            &run.log_start,
-            &run_secrets(run),
-        ));
+    Ok(PreparedArchive {
+        run_id: run_id.to_string(),
+        run_json: redacted_run_json(run),
+        secrets: run_secrets(run),
+        log_start: run.log_start.clone(),
+        duration_ms,
+        report,
+        entry,
+    })
+}
+
+/// The part of archiving that reads and writes files. Takes no lock.
+pub(super) fn write_bundle(
+    store: &EvidenceStore,
+    prepared: PreparedArchive,
+    logs: Option<&Path>,
+) -> Result<(), String> {
+    let PreparedArchive {
+        run_id,
+        report,
+        run_json,
+        secrets,
+        log_start,
+        duration_ms,
+        mut entry,
+    } = prepared;
+    let traffic = store.read_traffic(&run_id);
+    let stats = compute_stats(&traffic);
+    for a in stats.agents.keys() {
+        if !entry.agents.contains(a) {
+            entry.agents.push(a.clone());
+        }
     }
-    files.extend(upload_entries(&crate::paths::get().uploads_dir, run_id));
+    entry.agents.sort();
+
+    let report_md = format!("{}\n{}", report.report, traffic_markdown(&stats));
+    let report_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "report": report.data,
+        "traffic": stats,
+    }))
+    .map_err(|e| e.to_string())?;
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("run.json".to_string(), run_json),
+        ("report.md".to_string(), report_md.into_bytes()),
+        ("report.json".to_string(), report_json),
+    ];
+    if let Some(dir) = logs {
+        files.extend(log_excerpts(dir, &entry.agents, &log_start, &secrets));
+    }
+    files.extend(upload_entries(&crate::paths::get().uploads_dir, &run_id));
     files.push((
         "junit.xml".to_string(),
         junit_xml(&report.data, duration_ms).into_bytes(),
@@ -448,7 +482,73 @@ fn archive_run(
         .map_err(|e| e.to_string())
 }
 
-/// Archives every finished run that has no bundle yet. Returns how many were written.
+/// Takes the finished runs that have no bundle and are not being written, and marks
+/// them `archiving` so no other pass takes them too.
+pub(super) fn claim_pending(db: &mut Database) -> Vec<PreparedArchive> {
+    let pending: Vec<String> = db
+        .runs
+        .iter()
+        .filter(|(_, r)| !r.archived && !r.archiving && is_terminal(&r.run_state))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut claimed = Vec::new();
+    for run_id in pending {
+        match prepare_archive(db, &run_id) {
+            Ok(prepared) => {
+                if let Some(run) = db.runs.get_mut(&run_id) {
+                    run.archiving = true;
+                }
+                claimed.push(prepared);
+            }
+            Err(e) => log::error!("Cannot archive run {}: {} (will retry)", run_id, e),
+        }
+    }
+    claimed
+}
+
+/// Records how each claimed run went: written ones are `archived`, failed ones go back
+/// to the pool for the next pass. Returns how many were written.
+fn settle(db: &mut Database, outcomes: Vec<(String, Result<(), String>)>) -> usize {
+    let mut written = 0;
+    for (run_id, outcome) in outcomes {
+        let run = db.runs.get_mut(&run_id);
+        match outcome {
+            Ok(()) => {
+                if let Some(run) = run {
+                    run.archived = true;
+                    run.archiving = false;
+                }
+                written += 1;
+                log::info!("Archived run {}", run_id);
+            }
+            Err(e) => {
+                if let Some(run) = run {
+                    run.archiving = false;
+                }
+                log::error!("Cannot archive run {}: {} (will retry)", run_id, e);
+            }
+        }
+    }
+    written
+}
+
+/// Archives every finished run that has no bundle yet, writing the files with the
+/// database lock released: it is taken to claim the runs and again to record the
+/// outcome. Returns how many were written.
+pub(super) fn archive_pending<W>(db: &Mutex<Database>, write: W) -> usize
+where
+    W: Fn(PreparedArchive) -> Result<(), String>,
+{
+    let claimed = claim_pending(&mut db.lock().unwrap_or_else(|p| p.into_inner()));
+    let outcomes = claimed
+        .into_iter()
+        .map(|prepared| (prepared.run_id.clone(), write(prepared)))
+        .collect();
+    settle(&mut db.lock().unwrap_or_else(|p| p.into_inner()), outcomes)
+}
+
+/// Archives while the caller keeps the lock (a stopped run, where the caller holds it
+/// anyway). The tick and shutdown use `archive_pending`.
 pub(super) fn archive_finished_runs(db: &mut Database, store: &EvidenceStore) -> usize {
     archive_finished_runs_with_logs(db, store, None)
 }
@@ -458,30 +558,11 @@ pub(super) fn archive_finished_runs_with_logs(
     store: &EvidenceStore,
     logs: Option<&Path>,
 ) -> usize {
-    let pending: Vec<String> = db
-        .runs
-        .iter()
-        .filter(|(_, r)| !r.archived && is_terminal(&r.run_state))
-        .map(|(id, _)| id.clone())
+    let outcomes = claim_pending(db)
+        .into_iter()
+        .map(|prepared| (prepared.run_id.clone(), write_bundle(store, prepared, logs)))
         .collect();
-    let mut written = 0;
-    for run_id in pending {
-        match archive_run(db, store, &run_id, logs) {
-            Ok(()) => {
-                if let Some(run) = db.runs.get_mut(&run_id) {
-                    run.archived = true;
-                }
-                written += 1;
-                log::info!(
-                    "Archived run {} to {}",
-                    run_id,
-                    store.run_dir(&run_id).display()
-                );
-            }
-            Err(e) => log::error!("Cannot archive run {}: {} (will retry)", run_id, e),
-        }
-    }
-    written
+    settle(db, outcomes)
 }
 
 /// For shutdown: archive whatever finished since the last tick.
@@ -490,8 +571,7 @@ pub fn archive_all_finished(
     store: &EvidenceStore,
     logs: Option<&Path>,
 ) -> usize {
-    let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-    archive_finished_runs_with_logs(&mut db, store, logs)
+    archive_pending(db, |prepared| write_bundle(store, prepared, logs))
 }
 
 #[cfg(test)]
@@ -547,8 +627,12 @@ scenes:
     }
 
     fn finished_run(tag: &str) -> Fx {
+        finished_run_of(tag, SCENARIO)
+    }
+
+    fn finished_run_of(tag: &str, yaml: &str) -> Fx {
         let db = Arc::new(Mutex::new(Database::default()));
-        let scenario: TestScenario = serde_yaml::from_str(SCENARIO).unwrap();
+        let scenario: TestScenario = serde_yaml::from_str(yaml).unwrap();
         db.lock()
             .unwrap()
             .scenarios
@@ -591,6 +675,50 @@ scenes:
             response_json: Some(json!({})),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn should_not_hold_the_db_lock_while_a_bundle_is_written() {
+        let f = finished_run("lock-free");
+        f.service.observe_exchange("a1", heartbeat(1));
+        let lock_was_free = std::cell::Cell::new(None);
+        let written = archive_pending(&f.db, |prepared| {
+            lock_was_free.set(Some(f.db.try_lock().is_ok()));
+            write_bundle(&f.store, prepared, None)
+        });
+        assert_eq!(written, 1);
+        assert_eq!(
+            lock_was_free.get(),
+            Some(true),
+            "the database lock was held while the bundle was written"
+        );
+        assert!(f.db.lock().unwrap().runs[&f.run_id].archived);
+        assert!(f.store.is_archived(&f.run_id));
+    }
+
+    #[test]
+    fn a_run_being_archived_is_not_claimed_twice() {
+        let f = finished_run("claimed-once");
+        f.service.observe_exchange("a1", heartbeat(1));
+        let mut db = f.db.lock().unwrap();
+        assert_eq!(claim_pending(&mut db).len(), 1);
+        assert_eq!(
+            claim_pending(&mut db).len(),
+            0,
+            "claimed again while archiving"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_on_the_next_pass() {
+        let f = finished_run("retry");
+        f.service.observe_exchange("a1", heartbeat(1));
+        assert_eq!(archive_pending(&f.db, |_| Err("disk full".into())), 0);
+        assert!(!f.db.lock().unwrap().runs[&f.run_id].archived);
+        assert_eq!(
+            archive_pending(&f.db, |prepared| write_bundle(&f.store, prepared, None)),
+            1
+        );
     }
 
     #[test]
@@ -662,6 +790,68 @@ scenes:
         assert!(run_json.contains("<redacted sha256:"));
         let sums = std::fs::read_to_string(f.store.run_dir(&f.run_id).join("SHA256SUMS")).unwrap();
         assert!(sums.contains("run.json") && sums.contains("report.md"));
+    }
+
+    #[test]
+    fn a_credential_expanded_into_an_expectation_stays_redacted_everywhere() {
+        const WITH_VARIABLE: &str = r#"
+name: bundle
+description: test
+variables:
+  api_key: super-secret-api-key
+parameters: {}
+actions:
+  - name: ExpectKey
+    action: HttpResponse
+    parameters:
+      script: 'status_code == 200 && body.key == "${api_key}"'
+      match_path: /api/config
+      timeout: 30s
+files: []
+scene_preparation: {}
+scenes:
+  - name: observe
+    phases:
+      - ExpectKey
+"#;
+        let f = finished_run_of("expanded-secret", WITH_VARIABLE);
+        f.service.observe_exchange("a1", heartbeat(1));
+        {
+            let mut db = f.db.lock().unwrap();
+            // The value really was expanded into the task, so the check below is not vacuous.
+            let task = db.runs[&f.run_id]
+                .scenario
+                .tasks
+                .iter()
+                .find(|t| t.action == moxidize_core::action::TestActionType::HttpResponse)
+                .unwrap();
+            assert!(format!("{:?}", task.parameters).contains("super-secret-api-key"));
+            // The 30 s window starts when the phase opens, which under load can be well
+            // after the run was created, so measure from now rather than from creation.
+            let now = now_milliseconds();
+            let traffic = crate::services::production::traffic::TrafficBuffer::default();
+            let evaluate = crate::services::production::server_tasks::evaluate_open_expectations;
+            evaluate(&mut db, &traffic, now);
+            evaluate(&mut db, &traffic, now + 31_000);
+            archive_finished_runs(&mut db, &f.store);
+        }
+        let dir = f.store.run_dir(&f.run_id);
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).to_string();
+                assert!(
+                    !text.contains("super-secret-api-key"),
+                    "secret leaked into {}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4, "bundle files were not written");
+        let run_json = std::fs::read_to_string(dir.join("run.json")).unwrap();
+        assert!(run_json.contains("<redacted sha256:"));
     }
 
     #[test]

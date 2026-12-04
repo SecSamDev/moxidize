@@ -90,6 +90,23 @@ pub enum Commands {
         )]
         expires_in_secs: Option<i64>,
     },
+    /// Check scenario (and profile) files offline: no server, no login. Exit code 0 when
+    /// there are no errors, 1 otherwise; `--json` prints the result as JSON.
+    Validate {
+        #[arg(value_name = "DIR", help = "Directory with the scenario files")]
+        dir: std::path::PathBuf,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Directory with profile files to check too"
+        )]
+        profiles: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            help = "Print every scene's flat phase list (phase groups expanded) instead of validating, to compare two versions of the scenario files with diff"
+        )]
+        phases: bool,
+    },
     ListAgents,
     RemoveAgent {
         #[arg(long)]
@@ -110,6 +127,11 @@ pub enum Commands {
             help = "Profile to apply (repeatable; later ones win)"
         )]
         profile: Vec<String>,
+        #[arg(
+            long,
+            help = "Ignore requires_fresh_machine on every scene, for this run only"
+        )]
+        ignore_fresh: bool,
     },
     StartScenarioAllLabs {
         #[arg(long)]
@@ -150,12 +172,40 @@ pub enum Commands {
             (overrides the scenario's remote_server). Use http://host:port for plain HTTP"
         )]
         remote_server: Option<String>,
+        #[arg(
+            long,
+            help = "Wait until the run finishes. Exit code 0 when it passes, 1 when it fails or is aborted, 2 on --timeout"
+        )]
+        wait: bool,
+        #[arg(
+            long,
+            help = "Ignore requires_fresh_machine on every scene, for this run only (static agents without a VM pool)"
+        )]
+        ignore_fresh: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "3600s",
+            help = "With --wait: give up after this long, e.g. 90s, 30m, 2h"
+        )]
+        timeout: String,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "With --wait: write the run's junit.xml here (one file per run, numbered, when several labs are given)"
+        )]
+        junit: Option<std::path::PathBuf>,
     },
     StopScenario,
     ListRuns,
     StopRun {
         #[arg(long)]
         id: String,
+    },
+    /// Stop the runs still `Running` after N seconds (only those you may stop)
+    StopStale {
+        #[arg(long, default_value_t = 3600)]
+        older_than_secs: u64,
     },
     Reload,
     CreateScenario {
@@ -663,7 +713,13 @@ pub fn run_create_api_key_command(
         println!("Created API key (role={}):", response.role);
         println!("{}", response.api_key);
         println!();
-        println!("Use it via:");
+        println!("Use it with this CLI (CI jobs):");
+        println!(
+            "  export {}='{}'",
+            crate::auth::API_KEY_ENV,
+            response.api_key
+        );
+        println!("or as an agent credential:");
         println!("  export MOXIDIZE_TOKEN='{}'", response.api_key);
         println!("or place it in the agent's token file (see agent/src/auth.rs — MOXIDIZE_TOKEN takes precedence).");
     }
@@ -704,7 +760,7 @@ pub fn run_create_agent_token_command(
         println!("On the target machine, either:");
         println!("  export MOXIDIZE_TOKEN='{}'", response.agent_token);
         println!("or write it to the agent's token file (agent/src/auth.rs — MOXIDIZE_TOKEN takes precedence):");
-        println!("  Linux:   /opt/moxidize/agent.token");
+        println!("  Linux:   /var/lib/moxidize-agent/agent.token");
         println!("  Windows: C:\\ProgramData\\Moxidize\\agent.token");
     }
     Ok(())
@@ -783,7 +839,12 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
             run_single_action(client, UserAction::EnumerateTestingScenarios, as_json)
         }
         Commands::ListProfiles => run_single_action(client, UserAction::EnumerateProfiles, as_json),
-        Commands::StartScenario { id, lab, profile } => {
+        Commands::StartScenario {
+            id,
+            lab,
+            profile,
+            ignore_fresh,
+        } => {
             if require_non_empty("--id", &id) {
                 run_single_action(
                     client,
@@ -791,6 +852,7 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                         id,
                         lab,
                         profiles: profile,
+                        ignore_fresh,
                     }),
                     as_json,
                 );
@@ -809,7 +871,27 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
             param,
             var,
             remote_server,
+            wait,
+            ignore_fresh,
+            timeout,
+            junit,
         } => {
+            if !wait && junit.is_some() {
+                eprintln!("Error: --junit needs --wait");
+                std::process::exit(1);
+            }
+            let wait_limit = if wait {
+                match crate::wait::parse_timeout(&timeout) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+            let mut started: Vec<String> = Vec::new();
             if remote_server
                 .as_deref()
                 .map(|s| s.trim().is_empty())
@@ -847,8 +929,9 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                         variable_overrides: variable_overrides.clone(),
                         profiles: profile.clone(),
                         remote_server_url: remote_server.clone(),
+                        ignore_fresh,
                     };
-                    run_single_action(client, UserAction::QuickRun(config), as_json);
+                    run_quick(client, config, as_json, wait, &mut started);
                 }
             } else {
                 let config = QuickRunConfig {
@@ -859,16 +942,25 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
                     variable_overrides: variable_overrides,
                     profiles: profile,
                     remote_server_url: remote_server,
+                    ignore_fresh,
                 };
-                run_single_action(client, UserAction::QuickRun(config), as_json)
+                run_quick(client, config, as_json, wait, &mut started);
+            }
+            if let Some(limit) = wait_limit {
+                let code = crate::wait::wait_for_runs(&started, limit, junit.as_deref(), as_json);
+                std::process::exit(code);
             }
         }
+        Commands::Validate { .. } => unreachable!("validate runs offline in main"),
         Commands::StopScenario => run_single_action(client, UserAction::StopScenario, as_json),
         Commands::ListRuns => run_single_action(client, UserAction::ListRuns, as_json),
         Commands::StopRun { id } => {
             if require_non_empty("--id", &id) {
                 run_single_action(client, UserAction::StopRun(id), as_json);
             }
+        }
+        Commands::StopStale { older_than_secs } => {
+            run_single_action(client, UserAction::StopStaleRuns(older_than_secs), as_json)
         }
         Commands::Reload => run_single_action(client, UserAction::ReloadScenarios, as_json),
         Commands::CreateScenario { id, base_id } => {
@@ -945,6 +1037,33 @@ pub fn run_cli_command(client: &mut WsClient, command: Commands, as_json: bool) 
     }
 }
 
+/// Starts a quick run; with `wait`, collects the run id instead of only printing it.
+fn run_quick(
+    client: &mut WsClient,
+    config: QuickRunConfig,
+    as_json: bool,
+    wait: bool,
+    started: &mut Vec<String>,
+) {
+    if !wait {
+        run_single_action(client, UserAction::QuickRun(config), as_json);
+        return;
+    }
+    match exchange_action(client, UserAction::QuickRun(config), as_json) {
+        Some(UserActionResponse::QuickRunStarted(Ok(id))) => {
+            if !as_json {
+                println!("Quick run started (run_id={id})");
+            }
+            started.push(id);
+        }
+        Some(other) => {
+            print_response(other, as_json);
+            std::process::exit(1);
+        }
+        None => std::process::exit(1),
+    }
+}
+
 fn utc_time_str() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -976,9 +1095,20 @@ fn parse_kv_pairs(pairs: Vec<String>) -> std::collections::BTreeMap<String, Stri
 }
 
 fn run_single_action(client: &mut WsClient, action: UserAction, as_json: bool) {
+    if let Some(response) = exchange_action(client, action, as_json) {
+        print_response(response, as_json);
+    }
+}
+
+/// Sends `action` and returns the server's answer without printing it; errors are printed.
+fn exchange_action(
+    client: &mut WsClient,
+    action: UserAction,
+    as_json: bool,
+) -> Option<UserActionResponse> {
     if !send_action(client, &action) {
         eprintln!("failed to send command");
-        return;
+        return None;
     }
 
     // Spawn a background thread that prints dots to stderr every 2 s so the
@@ -1025,8 +1155,11 @@ fn run_single_action(client: &mut WsClient, action: UserAction, as_json: bool) {
     }
 
     match outcome {
-        Ok(response) => print_response(response, as_json),
-        Err(e) => eprintln!("{e}"),
+        Ok(response) => Some(response),
+        Err(e) => {
+            eprintln!("{e}");
+            None
+        }
     }
 }
 
@@ -1246,12 +1379,25 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         },
         UserActionResponse::StopScenario(v) => println!("Stop scenario {}", result_to_string(v)),
         UserActionResponse::StopRun(v) => println!("Stop run {}", result_to_string(v)),
+        UserActionResponse::StopStaleRuns(v) => match v {
+            Ok(ids) => println!("Stopped {} stale run(s): {}", ids.len(), ids.join(", ")),
+            Err(e) => println!("Stop stale runs ERR: {e}"),
+        },
         UserActionResponse::ListRuns(v) => {
             println!("Runs:");
             for item in v {
                 println!(
-                    "- {} scenario={} state={:?} {}/{} tasks",
-                    item.run_id, item.scenario, item.state, item.completed_tasks, item.total_tasks
+                    "- {} scenario={} state={:?} {}/{} tasks profiles={}",
+                    item.run_id,
+                    item.scenario,
+                    item.state,
+                    item.completed_tasks,
+                    item.total_tasks,
+                    if item.profiles.is_empty() {
+                        "-".to_string()
+                    } else {
+                        item.profiles.join("+")
+                    }
                 );
             }
         }
@@ -1268,6 +1414,7 @@ fn print_response(response: UserActionResponse, as_json: bool) {
         UserActionResponse::Logs(v) => println!("[{}] {}", v.agent, v.msg),
         UserActionResponse::AppLogs(v) => println!("[{}] {}", v.file, v.msg),
         UserActionResponse::AgentCompletion(v) => println!("completion {}/{}", v.0, v.1),
+        UserActionResponse::Error(e) => eprintln!("server error: {e}"),
         UserActionResponse::None => {}
     }
 }
@@ -1419,6 +1566,46 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn run_wait_flags_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "moxidize-cli",
+            "run",
+            "--id",
+            "s",
+            "--wait",
+            "--timeout",
+            "30m",
+            "--junit",
+            "j.xml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Run {
+                wait,
+                timeout,
+                junit,
+                ..
+            }) => {
+                assert!(wait);
+                assert_eq!(timeout, "30m");
+                assert_eq!(junit.as_deref(), Some(std::path::Path::new("j.xml")));
+            }
+            _ => panic!("expected run"),
+        }
+        match Cli::try_parse_from(["moxidize-cli", "run", "--id", "s"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Run { wait, timeout, .. }) => {
+                assert!(!wait);
+                assert_eq!(timeout, "3600s");
+            }
+            _ => panic!("expected run"),
+        }
     }
 
     #[test]

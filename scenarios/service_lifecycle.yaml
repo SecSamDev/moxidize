@@ -5,6 +5,10 @@ description: >
   are captured after each restart to detect regressions over time.
 
 parameters:
+  # Thresholds for StartMetricsForService / StopMetricsForService; tune to your application.
+  metric_sample_freq: 1s
+  metric_max_avg_cpu: 0.5
+  metric_max_avg_ram: 524288000   # 500 MB
   windows:
     $installer: MyApp.msi
     $service: myapp

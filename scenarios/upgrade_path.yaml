@@ -17,6 +17,8 @@ parameters:
     installer_v1: MyApp-1.1.0.msi
     # v2 installer — the release being validated
     installer_v2: MyApp-1.2.0.msi
+    # Uninstall identifies the package by the installed installer (a lab overrides it with its v2).
+    $installer: MyApp-1.2.0.msi
     install_parameters:
       SERVER: 10.0.0.1:443
     application_folders:
@@ -26,6 +28,7 @@ parameters:
     $service: myapp
     installer_v1: myapp-1.1.0.deb
     installer_v2: myapp-1.2.0.deb
+    $installer: myapp-1.2.0.deb
     install_parameters:
       SERVER: 10.0.0.1:443
     application_folders:
@@ -123,9 +126,11 @@ laboratories:
       windows:
         installer_v1: MyApp-1.1.0.msi
         installer_v2: MyApp-1.1.0.msi
+        $installer: MyApp-1.1.0.msi
       linux:
         installer_v1: myapp-1.1.0.deb
         installer_v2: myapp-1.1.0.deb
+        $installer: myapp-1.1.0.deb
     agents:
       - role: RunExecutor
         required: true

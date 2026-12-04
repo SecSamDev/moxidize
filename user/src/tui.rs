@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, LinkedList},
+    collections::{BTreeMap, BTreeSet, LinkedList},
     io,
     io::stdout,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -13,11 +13,12 @@ use crossterm::{
 use moxidize_core::{
     api::{
         agent::AgentStatus,
-        run::RunSummary,
+        run::{RunState, RunSummary},
         user_actions::{
             CreateScenario, LogSubscription, QuickRunConfig, StartScenario, UserAction,
             UserActionResponse,
         },
+        ProfileSummary,
     },
     scenario::{ScenarioSummary, ScenarioSyncStatus, TestingScenarioSummary},
 };
@@ -82,6 +83,16 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         description: "Stops a run <run_id> (uses the selected run on the Runs tab if omitted)",
         tabs: &[AppTab::Runs],
     },
+    PaletteCommand {
+        name: "stop_stale",
+        description: "Stops runs still Running after [secs] seconds (default 3600; only those you may stop)",
+        tabs: &[AppTab::Runs],
+    },
+    PaletteCommand {
+        name: "profiles_clear",
+        description: "Clears the profiles armed for the next start / quick run",
+        tabs: &[AppTab::Profiles],
+    },
     PaletteCommand { name: "list_scenarios", description: "List all file scenarios", tabs: &[AppTab::Scenarios] },
     PaletteCommand { name: "list_test_scenarios", description: "List all testing scenarios", tabs: &[AppTab::Scenarios] },
     PaletteCommand { name: "reload_scenarios", description: "Hot-reloads scenario YAML files", tabs: &[AppTab::Scenarios] },
@@ -128,7 +139,22 @@ const ASCII_ART: &str = r#"
         \/              \/         \/           \/     \/
 "#;
 
-const TAB_TITLES: &[&str] = &["Dashboard", "Agents", "Runs", "Scenarios", "Logs", "Admin"];
+const TAB_TITLES: &[&str] = &[
+    "Dashboard",
+    "Agents",
+    "Runs",
+    "Scenarios",
+    "Logs",
+    "Admin",
+    "Profiles",
+];
+/// Age beyond which `X` on the Runs tab treats a `Running` run as stale.
+const STALE_RUN_SECS: u64 = 3600;
+/// Rows moved by PageUp/PageDown on the Runs tab.
+const RUNS_PAGE: usize = 10;
+/// Lines / columns moved per PageUp, PageDown, Left and Right in the report view.
+const REPORT_PAGE: usize = 20;
+const REPORT_HSTEP: usize = 8;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
@@ -140,6 +166,42 @@ enum AppTab {
     Scenarios,
     Logs,
     Admin,
+    Profiles,
+}
+
+/// Which runs the Runs tab lists.
+#[derive(PartialEq, Eq, Default, Clone, Copy)]
+enum RunFilter {
+    #[default]
+    All,
+    Running,
+    Finished,
+}
+
+impl RunFilter {
+    fn next(self) -> Self {
+        match self {
+            RunFilter::All => RunFilter::Running,
+            RunFilter::Running => RunFilter::Finished,
+            RunFilter::Finished => RunFilter::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RunFilter::All => "all",
+            RunFilter::Running => "running",
+            RunFilter::Finished => "finished",
+        }
+    }
+
+    fn matches(self, state: &RunState) -> bool {
+        match self {
+            RunFilter::All => true,
+            RunFilter::Running => *state == RunState::Running,
+            RunFilter::Finished => *state != RunState::Running,
+        }
+    }
 }
 
 impl AppTab {
@@ -151,6 +213,7 @@ impl AppTab {
             AppTab::Scenarios => 3,
             AppTab::Logs => 4,
             AppTab::Admin => 5,
+            AppTab::Profiles => 6,
         }
     }
 
@@ -161,7 +224,8 @@ impl AppTab {
             2 => AppTab::Runs,
             3 => AppTab::Scenarios,
             4 => AppTab::Logs,
-            _ => AppTab::Admin,
+            5 => AppTab::Admin,
+            _ => AppTab::Profiles,
         }
     }
 
@@ -205,6 +269,13 @@ struct UserApp {
     scenarios_focus: ScenarioListFocus,
     agents_i: usize,
     runs_i: usize,
+    /// Scroll offset of the Runs table; render takes `&self`, hence the `RefCell`.
+    runs_table: std::cell::RefCell<TableState>,
+    /// Report of the selected run, shown full screen over the tabs.
+    report_view: Option<ReportView>,
+    /// Set while the report asked for with Enter on the Runs tab is in flight.
+    report_pending: bool,
+    profiles_i: usize,
     scenarios_i: usize,
     agent_logs_i: usize,
     app_logs_i: usize,
@@ -212,6 +283,12 @@ struct UserApp {
     client: WsClient,
     agents: Vec<AgentStatus>,
     runs: Vec<RunSummary>,
+    runs_filter: RunFilter,
+    profiles: Vec<ProfileSummary>,
+    /// Profiles armed on the Profiles tab; applied to the next start / quick run.
+    armed_profiles: BTreeSet<String>,
+    /// Set while `X` waits for `y` before stopping the stale runs (age threshold, seconds).
+    confirm_stale: Option<u64>,
     scenarios: Vec<ScenarioSummary>,
     testing_scenarios: Vec<TestingScenarioSummary>,
     app_logs: LinkedList<[String; 2]>,
@@ -232,6 +309,43 @@ struct UserApp {
     /// create_agent_token / create_enrollment_token) — these are blocking HTTP
     /// calls, so they run on a spawned thread instead of the render/input loop.
     pending_admin_job: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+/// A run's report, scrolled line by line (and sideways: report tables are wide).
+struct ReportView {
+    id: String,
+    markdown: String,
+    lines: Vec<String>,
+    top: usize,
+    left: usize,
+}
+
+impl ReportView {
+    fn new(id: String, markdown: String) -> Self {
+        let lines = markdown.lines().map(str::to_string).collect();
+        Self {
+            id,
+            markdown,
+            lines,
+            top: 0,
+            left: 0,
+        }
+    }
+
+    fn scroll(&mut self, code: KeyCode) {
+        let last = self.lines.len().saturating_sub(1);
+        match code {
+            KeyCode::Up => self.top = self.top.saturating_sub(1),
+            KeyCode::Down => self.top = (self.top + 1).min(last),
+            KeyCode::PageUp => self.top = self.top.saturating_sub(REPORT_PAGE),
+            KeyCode::PageDown => self.top = (self.top + REPORT_PAGE).min(last),
+            KeyCode::Home => self.top = 0,
+            KeyCode::End => self.top = last,
+            KeyCode::Left => self.left = self.left.saturating_sub(REPORT_HSTEP),
+            KeyCode::Right => self.left += REPORT_HSTEP,
+            _ => {}
+        }
+    }
 }
 
 enum CommandState {
@@ -293,6 +407,14 @@ impl UserApp {
             command_state: CommandState::None,
             agents_i: 0,
             runs_i: 0,
+            runs_table: Default::default(),
+            report_view: None,
+            report_pending: false,
+            profiles_i: 0,
+            runs_filter: RunFilter::All,
+            profiles: Vec::new(),
+            armed_profiles: BTreeSet::new(),
+            confirm_stale: None,
             scenarios_i: 0,
             agent_logs_i: 0,
             app_logs_i: 0,
@@ -324,6 +446,18 @@ impl UserApp {
         self.send(&UserAction::ListRuns);
         self.send(&UserAction::EnumerateScenarios);
         self.send(&UserAction::EnumerateTestingScenarios);
+        self.send(&UserAction::EnumerateProfiles);
+    }
+
+    /// The runs the Runs tab shows: filtered, running first, then by finish time (newest first).
+    fn visible_runs(&self) -> Vec<&RunSummary> {
+        let mut runs: Vec<&RunSummary> = self
+            .runs
+            .iter()
+            .filter(|r| self.runs_filter.matches(&r.state))
+            .collect();
+        sort_runs(&mut runs);
+        runs
     }
 
     /// The command name typed so far (everything before the first space) and
@@ -368,6 +502,7 @@ impl UserApp {
             AppTab::Scenarios => self.render_scenarios(frame, outer_layout[1]),
             AppTab::Logs => self.render_logs(frame, outer_layout[1]),
             AppTab::Admin => self.render_admin(frame, outer_layout[1]),
+            AppTab::Profiles => self.render_profiles(frame, outer_layout[1]),
         }
 
         self.render_console(frame, outer_layout[2]);
@@ -379,6 +514,30 @@ impl UserApp {
         if self.palette_open {
             self.render_palette(frame);
         }
+        if let Some(view) = &self.report_view {
+            self.render_report(frame, view);
+        }
+    }
+
+    fn render_report(&self, frame: &mut Frame, view: &ReportView) {
+        let area = frame.size();
+        frame.render_widget(Clear, area);
+        let title = format!(
+            " Results of {} [{}/{}] \u{2191}\u{2193}/PgUp/PgDn/Home/End scroll  \u{2190}\u{2192} pan  s:save  Esc:close ",
+            view.id,
+            (view.top + 1).min(view.lines.len()),
+            view.lines.len()
+        );
+        let text = view.lines.join("\n");
+        frame.render_widget(
+            Paragraph::new(text)
+                .scroll((
+                    view.top.min(u16::MAX as usize) as u16,
+                    view.left.min(u16::MAX as usize) as u16,
+                ))
+                .block(Block::bordered().title(title).style(border_style())),
+            area,
+        );
     }
 
     fn render_tab_bar(&self, frame: &mut Frame, area: Rect) {
@@ -486,11 +645,30 @@ impl UserApp {
     }
 
     fn render_runs(&self, frame: &mut Frame, area: Rect) {
-        let rows = self.runs.iter().enumerate().map(|(i, r)| {
+        let now = now_ms();
+        let visible = self.visible_runs();
+        let rows = visible.iter().enumerate().map(|(i, r)| {
+            let age = if r.started_at > 0 {
+                format_age(now - r.started_at)
+            } else {
+                "-".to_string()
+            };
+            let ended = match r.completed_at {
+                Some(t) if t > 0 => format_age(now - t),
+                _ => "-".to_string(),
+            };
+            let profiles = if r.profiles.is_empty() {
+                "-".to_string()
+            } else {
+                r.profiles.join("+")
+            };
             let row = Row::new(vec![
                 Cell::from(r.run_id.clone()),
                 Cell::from(r.scenario.clone()),
                 Cell::from(format!("{:?}", r.state)),
+                Cell::from(age),
+                Cell::from(ended),
+                Cell::from(profiles),
                 Cell::from(progress_bar(r.completed_tasks, r.total_tasks)),
             ]);
             if i == self.runs_i {
@@ -500,16 +678,130 @@ impl UserApp {
             }
         });
         let widths = [
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
+            Constraint::Percentage(20),
+            Constraint::Percentage(16),
+            Constraint::Percentage(9),
+            Constraint::Percentage(8),
+            Constraint::Percentage(8),
             Constraint::Percentage(15),
-            Constraint::Percentage(35),
+            Constraint::Percentage(24),
         ];
+        let title = format!(
+            " Runs [{}: {}/{}] Enter:results f:filter x:stop X:stop stale >{}m ",
+            self.runs_filter.label(),
+            visible.len(),
+            self.runs.len(),
+            STALE_RUN_SECS / 60
+        );
+        let table = Table::new(rows, widths)
+            .header(
+                Row::new(vec![
+                    "Run ID", "Scenario", "State", "Age", "Ended", "Profiles", "Progress",
+                ])
+                .bold(),
+            )
+            .block(Block::bordered().title(title).style(border_style()));
+        let mut state = self.runs_table.borrow_mut();
+        state.select(if visible.is_empty() {
+            None
+        } else {
+            Some(self.runs_i.min(visible.len() - 1))
+        });
+        frame.render_stateful_widget(table, area, &mut state);
+        // Border (2) and header (1) take three lines of the area.
+        if visible.len() > usize::from(area.height.saturating_sub(3)) {
+            let mut bar = ScrollbarState::new(visible.len()).position(self.runs_i);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                area.inner(&Margin {
+                    vertical: 1,
+                    horizontal: 0,
+                }),
+                &mut bar,
+            );
+        }
+    }
+
+    fn render_profiles(&self, frame: &mut Frame, area: Rect) {
+        let split = Layout::new(
+            Direction::Horizontal,
+            [Constraint::Percentage(40), Constraint::Percentage(60)],
+        )
+        .split(area);
+        let rows = self.profiles.iter().enumerate().map(|(i, p)| {
+            let mark = if self.armed_profiles.contains(&p.name) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let row = Row::new(vec![
+                Cell::from(mark),
+                Cell::from(p.name.clone()),
+                Cell::from(truncate_text(&p.description, 60)),
+            ]);
+            if i == self.profiles_i {
+                row.light_yellow()
+            } else {
+                row.white()
+            }
+        });
+        let title = format!(
+            " Profiles [armed: {}] space:toggle c:clear ",
+            if self.armed_profiles.is_empty() {
+                "none".to_string()
+            } else {
+                self.armed_profiles
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("+")
+            }
+        );
         frame.render_widget(
-            Table::new(rows, widths)
-                .header(Row::new(vec!["Run ID", "Scenario", "State", "Progress"]).bold())
-                .block(Block::bordered().title(" Runs ").style(border_style())),
-            area,
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(4),
+                    Constraint::Percentage(35),
+                    Constraint::Percentage(65),
+                ],
+            )
+            .header(Row::new(vec!["", "Name", "Description"]).bold())
+            .block(Block::bordered().title(title).style(border_style())),
+            split[0],
+        );
+
+        let detail = match self.profiles.get(self.profiles_i) {
+            None => "No profiles (the server offers none, or they have not loaded yet).".into(),
+            Some(p) => {
+                let mut out = format!("{}\n{}\n", p.name, p.description);
+                if p.extends.is_empty() {
+                    out.push_str("\nExtends: -\n");
+                } else {
+                    out.push_str(&format!("\nExtends: {}\n", p.extends.join(" -> ")));
+                }
+                out.push_str("\nVariables:\n");
+                if p.variables.is_empty() {
+                    out.push_str("  -\n");
+                }
+                for (k, v) in &p.variables {
+                    out.push_str(&format!("  {k} = {v}\n"));
+                }
+                out.push_str("\nParameters (names only):\n");
+                if p.parameters.is_empty() {
+                    out.push_str("  -\n");
+                }
+                for name in &p.parameters {
+                    out.push_str(&format!("  {name}\n"));
+                }
+                out
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(detail)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" Detail ").style(border_style())),
+            split[1],
         );
     }
 
@@ -833,11 +1125,14 @@ impl UserApp {
                           q           Quit\n\
                           ?           Toggle this help\n\
                           /           Open command line\n\
-                          1-6         Jump to a tab\n\
+                          1-7         Jump to a tab\n\
                           Tab/S-Tab   Cycle tabs\n\
                           \u{2191} / \u{2193}       Scroll active tab's list / logs\n\
                           \u{2190} / \u{2192}       Switch Agent/App logs focus (Logs tab)\n\
                           Enter       Run selection / confirm input\n\
+                          Enter       Runs: results of the selected run\n\
+                          f / x / X   Runs: filter / stop selected / stop stale\n\
+                          space / c   Profiles: arm for next start / clear\n\
                           Esc         Close palette / cancel input\n\
                           Backspace   Delete character";
         frame.render_widget(
@@ -916,6 +1211,10 @@ impl UserApp {
             self.show_help = false;
             return;
         }
+        if self.report_view.is_some() {
+            self.handle_report_key(code);
+            return;
+        }
         if self.palette_open {
             self.handle_palette_key(code);
             return;
@@ -924,7 +1223,41 @@ impl UserApp {
             self.handle_input_key(code);
             return;
         }
+        if let Some(secs) = self.confirm_stale.take() {
+            if code == KeyCode::Char('y') {
+                self.send(&UserAction::StopStaleRuns(secs));
+            } else {
+                self.show_text("[Cancelled]".into());
+            }
+            return;
+        }
         match code {
+            KeyCode::Char('f') if self.tab == AppTab::Runs => {
+                self.runs_filter = self.runs_filter.next();
+                self.runs_i = 0;
+            }
+            KeyCode::Char('x') if self.tab == AppTab::Runs => match self.contextual_run_id() {
+                Some(id) => self.stop_run(id),
+                None => self.show_text("No run selected".into()),
+            },
+            KeyCode::Char('X') if self.tab == AppTab::Runs => self.ask_stop_stale(STALE_RUN_SECS),
+            KeyCode::Enter if self.tab == AppTab::Runs => match self.contextual_run_id() {
+                Some(id) => {
+                    self.report_pending = true;
+                    self.show_text(format!("Loading results of {id}..."));
+                    self.send(&UserAction::Report(Some(id)));
+                }
+                None => self.show_text("No run selected".into()),
+            },
+            KeyCode::Char(' ') | KeyCode::Enter if self.tab == AppTab::Profiles => {
+                if let Some(p) = self.profiles.get(self.profiles_i) {
+                    let name = p.name.clone();
+                    if !self.armed_profiles.remove(&name) {
+                        self.armed_profiles.insert(name);
+                    }
+                }
+            }
+            KeyCode::Char('c') if self.tab == AppTab::Profiles => self.armed_profiles.clear(),
             KeyCode::Char('q') => self.exit = true,
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('/') => self.open_palette(),
@@ -934,10 +1267,22 @@ impl UserApp {
             KeyCode::Char('4') => self.tab = AppTab::Scenarios,
             KeyCode::Char('5') => self.tab = AppTab::Logs,
             KeyCode::Char('6') => self.tab = AppTab::Admin,
+            KeyCode::Char('7') => self.tab = AppTab::Profiles,
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.prev(),
             KeyCode::Up => self.scroll_active(true),
             KeyCode::Down => self.scroll_active(false),
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+                if self.tab == AppTab::Runs =>
+            {
+                let last = self.visible_runs().len().saturating_sub(1);
+                self.runs_i = match code {
+                    KeyCode::PageUp => self.runs_i.saturating_sub(RUNS_PAGE),
+                    KeyCode::PageDown => (self.runs_i + RUNS_PAGE).min(last),
+                    KeyCode::Home => 0,
+                    _ => last,
+                };
+            }
             KeyCode::Left | KeyCode::Right => {
                 if self.tab == AppTab::Logs {
                     self.logs_focus = match self.logs_focus {
@@ -953,6 +1298,23 @@ impl UserApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_report_key(&mut self, code: KeyCode) {
+        let Some(view) = self.report_view.as_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.report_view = None,
+            KeyCode::Char('s') => {
+                let text = match persist_report(&view.id, &view.markdown) {
+                    Ok(file_name) => format!("Generated report {file_name}"),
+                    Err(e) => format!("failed to save report: {e}"),
+                };
+                self.show_text(text);
+            }
+            other => view.scroll(other),
         }
     }
 
@@ -1028,7 +1390,11 @@ impl UserApp {
     fn scroll_active(&mut self, up: bool) {
         match self.tab {
             AppTab::Agents => scroll_index(&mut self.agents_i, self.agents.len(), up),
-            AppTab::Runs => scroll_index(&mut self.runs_i, self.runs.len(), up),
+            AppTab::Runs => {
+                let len = self.visible_runs().len();
+                scroll_index(&mut self.runs_i, len, up)
+            }
+            AppTab::Profiles => scroll_index(&mut self.profiles_i, self.profiles.len(), up),
             AppTab::Scenarios => match self.scenarios_focus {
                 ScenarioListFocus::File => {
                     scroll_index(&mut self.scenarios_i, self.scenarios.len(), up)
@@ -1058,7 +1424,9 @@ impl UserApp {
         if self.tab != AppTab::Runs {
             return None;
         }
-        self.runs.get(self.runs_i).map(|r| r.run_id.clone())
+        self.visible_runs()
+            .get(self.runs_i)
+            .map(|r| r.run_id.clone())
     }
 
     fn contextual_scenario_id(&self) -> Option<String> {
@@ -1206,6 +1574,7 @@ impl UserApp {
             "refresh" => {
                 self.send(&UserAction::EnumerateAgents);
                 self.send(&UserAction::ListRuns);
+                self.send(&UserAction::EnumerateProfiles);
             }
             "list_agents" => self.send(&UserAction::EnumerateAgents),
             "agent_logs_all" => self.start_all_agent_logs(),
@@ -1258,6 +1627,13 @@ impl UserApp {
                 None => self.init_quick_run(),
             },
             "stop_scenario" => self.stop_sceanario(),
+            "stop_stale" => {
+                let secs = first_arg()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(STALE_RUN_SECS);
+                self.send(&UserAction::StopStaleRuns(secs));
+            }
+            "profiles_clear" => self.armed_profiles.clear(),
             "stop_run" => match first_arg().or_else(|| self.contextual_run_id()) {
                 Some(id) => self.stop_run(id),
                 None => self.init_stop_run(),
@@ -1304,6 +1680,7 @@ impl UserApp {
             }
             "report" => {
                 let run_id = first_arg().or_else(|| self.contextual_run_id());
+                self.report_pending = false;
                 self.send(&UserAction::Report(run_id));
             }
             "exit" => self.exit = true,
@@ -1373,6 +1750,13 @@ impl UserApp {
                 UserActionResponse::StopRun(v) => {
                     self.show_text(format!("Stop run {}", result_to_string(v)));
                 }
+                UserActionResponse::StopStaleRuns(v) => {
+                    match v {
+                        Ok(ids) => self.show_text(format!("Stopped {} stale run(s)", ids.len())),
+                        Err(e) => self.show_text(format!("Stop stale runs ERR: {e}")),
+                    }
+                    self.send(&UserAction::ListRuns);
+                }
                 UserActionResponse::ListRuns(v) => {
                     self.runs = v;
                     return;
@@ -1383,12 +1767,18 @@ impl UserApp {
                 UserActionResponse::RemoveAgent(v) => {
                     self.show_text(format!("Remove agent {}", result_to_string(v)));
                 }
-                // The TUI does not list profiles yet; use `list-profiles`.
-                UserActionResponse::EnumerateProfiles(_) => {}
+                UserActionResponse::EnumerateProfiles(v) => {
+                    self.armed_profiles
+                        .retain(|name| v.iter().any(|p| &p.name == name));
+                    self.profiles = v;
+                    self.profiles_i = self.profiles_i.min(self.profiles.len().saturating_sub(1));
+                    return;
+                }
                 UserActionResponse::EnumerateScenarios(v) => {
                     self.scenarios = v;
                     return;
                 }
+                UserActionResponse::Error(e) => self.show_text(format!("Server error: {e}")),
                 UserActionResponse::ReloadScenarios(outcome) => {
                     self.show_text(crate::cli::format_reload_outcome(&outcome));
                     self.send(&UserAction::EnumerateScenarios);
@@ -1400,6 +1790,11 @@ impl UserApp {
                 UserActionResponse::ResyncTestingScenario(v) => {
                     self.show_text(format!("Resync scenario {}", result_to_string(v)));
                     self.send(&UserAction::EnumerateTestingScenarios);
+                }
+                UserActionResponse::Report(rprt) if self.report_pending => {
+                    self.report_pending = false;
+                    self.report_view = Some(ReportView::new(rprt.id, rprt.report));
+                    return;
                 }
                 UserActionResponse::Report(rprt) => {
                     match persist_report(&rprt.id, &rprt.report) {
@@ -1554,7 +1949,8 @@ impl UserApp {
         self.send(&UserAction::StartScenario(StartScenario {
             id,
             lab: None,
-            profiles: Vec::new(),
+            profiles: self.armed_profiles.iter().cloned().collect(),
+            ..Default::default()
         }));
     }
 
@@ -1572,12 +1968,27 @@ impl UserApp {
             scenario_id: Some(scenario_id),
             parameter_overrides,
             variable_overrides,
+            profiles: self.armed_profiles.iter().cloned().collect(),
             ..Default::default()
         }));
     }
 
     fn stop_sceanario(&mut self) {
         self.send(&UserAction::StopScenario);
+    }
+
+    fn ask_stop_stale(&mut self, secs: u64) {
+        let stale = self
+            .runs
+            .iter()
+            .filter(|r| r.state == RunState::Running && r.started_at > 0)
+            .filter(|r| now_ms() - r.started_at >= (secs as i64) * 1_000)
+            .count();
+        self.show_text(format!(
+            "Stop {stale} run(s) Running for over {}m (those you may stop)? Press y to confirm",
+            secs / 60
+        ));
+        self.confirm_stale = Some(secs);
     }
 
     fn stop_run(&mut self, run_id: String) {
@@ -1635,6 +2046,16 @@ fn format_api_key_error(e: &crate::transport::ApiKeyError) -> String {
     }
 }
 
+/// Running runs first (newest start first), then finished runs by finish time, newest first.
+/// A finished run without `completed_at` (older server) falls back to its start time.
+fn sort_runs(runs: &mut [&RunSummary]) {
+    let key = |r: &RunSummary| match r.state {
+        RunState::Running => (1, r.started_at, r.started_at),
+        _ => (0, r.completed_at.unwrap_or(r.started_at), r.started_at),
+    };
+    runs.sort_by(|a, b| key(b).cmp(&key(a)));
+}
+
 fn scroll_index(i: &mut usize, len: usize, up: bool) {
     if len == 0 {
         *i = 0;
@@ -1690,6 +2111,19 @@ fn format_last_seen(connected: bool, last_seen_ms: Option<i64>, now: i64) -> Str
                 format!("{}d ago", secs / 86_400)
             }
         }
+    }
+}
+
+fn format_age(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
     }
 }
 
@@ -1771,8 +2205,26 @@ mod tests {
     }
 
     #[test]
-    fn should_wrap_from_admin_back_to_dashboard() {
-        assert_eq!(AppTab::Admin.next(), AppTab::Dashboard);
+    fn should_wrap_from_profiles_back_to_dashboard() {
+        assert_eq!(AppTab::Admin.next(), AppTab::Profiles);
+        assert_eq!(AppTab::Profiles.next(), AppTab::Dashboard);
+    }
+
+    #[test]
+    fn run_filter_separates_running_from_finished() {
+        assert!(RunFilter::Running.matches(&RunState::Running));
+        assert!(!RunFilter::Running.matches(&RunState::Aborted));
+        assert!(RunFilter::Finished.matches(&RunState::Failed));
+        assert!(!RunFilter::Finished.matches(&RunState::Running));
+        assert!(RunFilter::All.matches(&RunState::Completed));
+    }
+
+    #[test]
+    fn age_is_formatted_compactly() {
+        assert_eq!(format_age(45_000), "45s");
+        assert_eq!(format_age(5 * 60_000), "5m");
+        assert_eq!(format_age(3 * 3_600_000 + 12 * 60_000), "3h12m");
+        assert_eq!(format_age(2 * 86_400_000 + 5 * 3_600_000), "2d5h");
     }
 
     #[test]
@@ -1785,5 +2237,51 @@ mod tests {
     fn should_default_to_tester_role_when_arg_absent() {
         let role = parse_api_key_role(None);
         assert_eq!(role.as_wire_str(), "tester");
+    }
+
+    fn run(id: &str, state: RunState, started: i64, completed: Option<i64>) -> RunSummary {
+        RunSummary {
+            run_id: id.into(),
+            state,
+            started_at: started,
+            completed_at: completed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runs_sort_running_first_then_by_finish_time() {
+        let runs = vec![
+            run("old-finished-late", RunState::Completed, 10, Some(500)),
+            run("running", RunState::Running, 20, None),
+            run("new-finished-early", RunState::Failed, 400, Some(100)),
+            run("legacy", RunState::Aborted, 300, None),
+        ];
+        let mut refs: Vec<&RunSummary> = runs.iter().collect();
+        sort_runs(&mut refs);
+        let ids: Vec<&str> = refs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "running",
+                "old-finished-late",
+                "legacy",
+                "new-finished-early"
+            ]
+        );
+    }
+
+    #[test]
+    fn report_view_scrolls_within_its_lines() {
+        let mut v = ReportView::new("r".into(), "a\nb\nc".into());
+        v.scroll(KeyCode::End);
+        assert_eq!(v.top, 2);
+        v.scroll(KeyCode::PageDown);
+        assert_eq!(v.top, 2);
+        v.scroll(KeyCode::Home);
+        v.scroll(KeyCode::Up);
+        assert_eq!(v.top, 0);
+        v.scroll(KeyCode::Right);
+        assert_eq!(v.left, REPORT_HSTEP);
     }
 }

@@ -11,10 +11,13 @@ const MAX_PER_AGENT: usize = 2_000;
 #[derive(Default)]
 pub struct TrafficBuffer {
     per_agent: HashMap<String, VecDeque<ObservedExchange>>,
+    last_uid: u64,
 }
 
 impl TrafficBuffer {
-    pub fn push(&mut self, agent: &str, exchange: ObservedExchange) {
+    pub fn push(&mut self, agent: &str, mut exchange: ObservedExchange) {
+        self.last_uid += 1;
+        exchange.uid = self.last_uid;
         let q = self.per_agent.entry(agent.to_string()).or_default();
         if q.len() >= MAX_PER_AGENT {
             q.pop_front();
@@ -68,6 +71,22 @@ mod tests {
             10,
             "oldest were dropped"
         );
+    }
+
+    #[test]
+    fn every_exchange_gets_its_own_nonzero_id() {
+        let mut b = TrafficBuffer::default();
+        b.push("a", ex(7, 1));
+        b.push("b", ex(7, 1));
+        b.push("a", ex(7, 1));
+        let ids: Vec<u64> = ["a", "b"]
+            .iter()
+            .flat_map(|agent| b.since(agent, 0).map(|e| e.uid))
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|&id| id != 0));
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), 3);
     }
 
     #[test]

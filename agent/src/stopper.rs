@@ -43,6 +43,11 @@ pub fn wait_for_service_signal(
     if let Some(v) = receiver {
         state.set_log_receiver(v);
     }
+    // A disruption the previous run of the agent did not get to undo.
+    let stuck = crate::actions::network::restore_recorded(state.db.take_disruptions());
+    for disruption in stuck {
+        state.db.record_disruption(disruption);
+    }
     let mut notified_start = false;
     //on_start_service(&mut state);
     'out: loop {
@@ -77,6 +82,8 @@ pub fn wait_for_service_signal(
             }
         }
     }
+    state.cancel_pending_build();
+    state.vm_worker.cancel_all();
     state.db.save();
     log::info!("Stopping MoxidizeAgent");
 }
@@ -94,9 +101,20 @@ fn agent_loop(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungs
     send_logs(state, client)?;
     read_messages(state, client)?;
     do_work(state, client)?;
+    if let Some(result) = state.poll_build() {
+        log::info!(
+            "Build '{}' finished (success: {})",
+            result.name,
+            result.success
+        );
+        client.send(agent_request_to_message(&AgentRequest::BuildResult(result)))?;
+    }
     // Drain any state effects (e.g. managed files, installer names) produced by
     // background action threads during this loop iteration.
     state.drain_state_effects();
+    if let Some(report) = state.vm_worker.take_unsent_report() {
+        client.send(agent_request_to_message(&AgentRequest::VmStatus(report)))?;
+    }
     // Flush deferred writes (config updates, phase tracking) accumulated this iteration.
     state.db.flush_if_dirty();
     Ok(())
@@ -353,7 +371,16 @@ fn enroll_agent(state: &AgentState, enroll_token: &str) -> Result<String, Moxidi
         .header("Agent-Os", Into::<&str>::into(registration.os.clone()))
         .header("Agent-Role", Into::<&str>::into(registration.role.clone()))
         .send()
-        .map_err(|e| MoxidizeError::Io(format!("Enrollment request failed: {}", e)))?;
+        .map_err(|e| {
+            // reqwest's Display hides the cause (TLS verify, DNS, refused...): walk the chain.
+            let mut msg = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                msg.push_str(&format!(": {}", cause));
+                source = cause.source();
+            }
+            MoxidizeError::Io(format!("Enrollment request failed: {}", msg))
+        })?;
 
     let response = response
         .error_for_status()
@@ -383,11 +410,13 @@ fn on_start_service(state: &mut AgentState, client: &mut WsClient) -> Option<boo
     let mut task: AgentTaskResult = task.to_owned().into();
     task.end = now;
     task.result = Ok(());
-    state.db.clean_current_task();
+    // Clear the task only once the server has the result: if the send fails the
+    // completion is retried instead of lost. The server drops a duplicate result.
     if let Err(err) = client.send(agent_request_to_message(&AgentRequest::CompleteTask(task))) {
         log::error!("Cannot notify of completed task: {:?}", err);
         Some(false)
     } else {
+        state.db.clean_current_task();
         Some(true)
     }
 }
@@ -453,6 +482,8 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
                     state.db.set_global_variables(ctx.variables.clone());
                 }
                 cleanup_for_scene_transition(state, Some(&task));
+                // Installs a previous run kept do not outlive that run.
+                uninstall_tracked(state.db.take_retained(Some(&task.run_id)));
                 state.begin_scene_for_task(&task);
                 log::info!(
                     "[trace:{}] Next action ({}): {:?}",
@@ -460,14 +491,15 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
                     task.id,
                     task.action
                 );
-                state.db.set_current_task(Some(task));
+                state.start_task(Some(task));
             }
             AgentResponse::CleanTask => {
                 // Abort any background action thread spawned by C1 before clearing task state,
                 // so its result is not mistakenly consumed as belonging to the next task.
                 state.clear_pending_action();
                 cleanup_for_scene_transition(state, None);
-                state.db.set_current_task(None);
+                uninstall_tracked(state.db.take_retained(None));
+                state.start_task(None);
             }
             AgentResponse::Parameters(v) => {
                 state.db.set_global_parameters(v);
@@ -487,18 +519,35 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
             }
             AgentResponse::BuildTask(task) => {
                 log::info!("Received build task: {}", task.name);
-                let result = build_actions::execute_build(&task, state);
-                client.send(agent_request_to_message(&AgentRequest::BuildResult(result)))?;
+                if state.has_pending_build() {
+                    let result = moxidize_core::api::agent::BuildResult {
+                        name: task.name.clone(),
+                        success: false,
+                        error: Some("this agent is already running a build".into()),
+                        artifact_url: None,
+                    };
+                    client.send(agent_request_to_message(&AgentRequest::BuildResult(result)))?;
+                } else {
+                    let command = build_actions::resolve_build_command(&task.build_command, state);
+                    let name = task.name.clone();
+                    state.spawn_build(name, move |token| {
+                        build_actions::execute_build(&task, &command, &token)
+                    });
+                }
             }
             AgentResponse::VmDeprovision(req) => {
                 log::info!("Server requested deprovision of VM: {}", req.vm_id);
-                if let Ok(hv) = crate::hypervisor::detect_hypervisor() {
-                    if let Err(e) = hv.deprovision(&req.vm_id) {
-                        log::warn!("Deprovision of {} failed: {}", req.vm_id, e);
+                match crate::hypervisor::detect_hypervisor() {
+                    Ok(hv) => {
+                        let vm_id = req.vm_id.clone();
+                        state.vm_worker.spawn_operation(
+                            hv,
+                            format!("Deprovision of {vm_id}"),
+                            move |hv, token| hv.deprovision(&vm_id, token),
+                        );
                     }
+                    Err(e) => log::warn!("Deprovision of {} skipped: {}", req.vm_id, e),
                 }
-                // Report updated status after deprovision
-                send_vm_status(state, client)?;
             }
             AgentResponse::VmRestore(req) => {
                 log::info!(
@@ -506,18 +555,16 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
                     req.vm_id,
                     req.snapshot_name
                 );
-                if let Ok(hv) = crate::hypervisor::detect_hypervisor() {
-                    if let Err(e) = handle_vm_restore(&req, hv.as_ref()) {
-                        log::warn!(
-                            "Restore of {} to snapshot {} failed: {}",
-                            req.vm_id,
-                            req.snapshot_name,
-                            e
-                        );
+                match crate::hypervisor::detect_hypervisor() {
+                    Ok(hv) => {
+                        let what =
+                            format!("Restore of {} to snapshot {}", req.vm_id, req.snapshot_name);
+                        state.vm_worker.spawn_operation(hv, what, move |hv, token| {
+                            handle_vm_restore(&req, hv, token)
+                        });
                     }
+                    Err(e) => log::warn!("Restore of {} skipped: {}", req.vm_id, e),
                 }
-                // Report updated status after restore
-                send_vm_status(state, client)?;
             }
             AgentResponse::Wait => {
                 log::info!("No task to execute. Waiting...");
@@ -526,7 +573,7 @@ fn read_messages(state: &mut AgentState, client: &mut WsClient) -> Result<(), tu
                 if state.db.get_role_config().role
                     == moxidize_core::api::agent::AgentRole::VmSpawner
                 {
-                    let _ = send_vm_status(state, client);
+                    request_vm_status(state);
                 }
                 // Short sleep — server pushes tasks immediately when available.
                 std::thread::sleep(Duration::from_secs(3));
@@ -548,7 +595,23 @@ fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungsten
         }
         Some(v) => v.clone(),
     };
-    if task.start == 0 {
+    match next_step(&task) {
+        TaskStep::Execute => {}
+        TaskStep::ResendResult => return send_completed_task(state, client, task),
+        TaskStep::AwaitReboot => return Ok(()),
+        TaskStep::RebootTimedOut => {
+            task.end = Some(now_milliseconds());
+            task.result = Some(Err(MoxidizeError::Other(format!(
+                "Error executing task {}: the host did not restart within the limit",
+                task.id
+            ))));
+            return send_completed_task(state, client, task);
+        }
+    }
+    // Only the first poll changes what is on disk (`start`); saving on every later
+    // poll would rewrite an identical file on each loop.
+    let first_poll = task.start == 0;
+    if first_poll {
         task.start = now_milliseconds();
         // M6: Update the shared atomic so WatchLog watcher threads attribute new log
         // lines to the current task, not the task that started the watcher.
@@ -586,16 +649,34 @@ fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungsten
                     task.id
                 ))));
             } else {
-                state.db.update_current_task(task);
+                if first_poll {
+                    state.db.update_current_task(task);
+                }
                 return Ok(());
             }
         }
         Ok(ActionResult::Completed(Ok(_))) => {
-            // RestartHost: don't report completion — the agent will send it after reboot.
+            // RestartHost: don't report completion — the agent will send it after
+            // reboot. Remember the request so the command is not run again while the
+            // machine is going down.
             if task.action == moxidize_core::action::TestActionType::RestartHost {
+                task.reboot_requested = true;
                 state.db.update_current_task(task);
                 return Ok(());
             }
+            if task.action == moxidize_core::action::TestActionType::SpawnVm {
+                // The thread reports the VM id just before it finishes, possibly after
+                // this iteration's drain, so drain again before reading it.
+                state.drain_state_effects();
+                if let Some(vm_id) = state.take_spawned_vm() {
+                    task.parameters.insert(
+                        "vm_id",
+                        moxidize_core::parameters::TestParameter::Text(vm_id),
+                    );
+                }
+            }
+            state.drain_state_effects();
+            task.outputs.extend(state.take_task_outputs());
             task.end = Some(now_milliseconds());
             task.result = Some(Ok(()));
         }
@@ -603,7 +684,8 @@ fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungsten
             // L1: Cap retries so a tight failure loop can't run indefinitely.
             const MAX_TRIES: u32 = 10;
             let tries = state.increase_task_try();
-            let permanent = err.is_permanent();
+            // An action that retries on its own (`HttpCall`) returns final errors.
+            let permanent = err.is_permanent() || state.no_retry();
             let too_many_tries = tries >= MAX_TRIES;
             if permanent || task_reached_max_duration(&task) || too_many_tries {
                 if permanent {
@@ -621,6 +703,9 @@ fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungsten
                 } else {
                     log::info!("Error executing task {} ({tries}): {:?}", task.id, err);
                 }
+                // Values saved before the failure still reach the server (cleanup needs them).
+                state.drain_state_effects();
+                task.outputs.extend(state.take_task_outputs());
                 task.end = Some(now_milliseconds());
                 task.result = Some(Err(MoxidizeError::Other(format!(
                     "Error executing task {} ({tries}): {:?}",
@@ -634,28 +719,69 @@ fn do_work(state: &mut AgentState, client: &mut WsClient) -> Result<(), tungsten
                     tries,
                     err
                 );
-                state.db.update_current_task(task);
+                if first_poll {
+                    state.db.update_current_task(task);
+                }
                 return Ok(());
             }
         }
     };
     if task.result.is_some() {
-        let msg = format!(
-            "[trace:{}] Sent completed task ({}) {:?}",
-            task.trace_id, task.id, task.action
-        );
-        client.send(agent_request_to_message(&AgentRequest::CompleteTask(
-            task.into(),
-        )))?;
-        state.db.clean_current_task();
-        state
-            .current_task_id
-            .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        log::info!("{}", msg);
+        send_completed_task(state, client, task)
     } else {
         state.db.update_current_task(task);
+        Ok(())
     }
+}
+
+/// Reports a finished task. The result is saved before the send and the task is only
+/// cleared after it, so a failed send resends the stored result on the next loop
+/// instead of running the action again. The server drops a duplicate result.
+fn send_completed_task(
+    state: &mut AgentState,
+    client: &mut WsClient,
+    task: AgentTaskInternal,
+) -> Result<(), tungstenite::Error> {
+    state.db.update_current_task(task.clone());
+    state.db.save();
+    let msg = format!(
+        "[trace:{}] Sent completed task ({}) {:?}",
+        task.trace_id, task.id, task.action
+    );
+    client.send(agent_request_to_message(&AgentRequest::CompleteTask(
+        task.into(),
+    )))?;
+    state.db.clean_current_task();
+    state
+        .current_task_id
+        .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+    log::info!("{}", msg);
     Ok(())
+}
+
+/// What the loop does with the current task this iteration.
+#[derive(Debug, PartialEq, Eq)]
+enum TaskStep {
+    /// Run (or keep polling) the action.
+    Execute,
+    /// The action already finished; only the report to the server is missing.
+    ResendResult,
+    /// The host reboot was requested; wait for the machine to go down.
+    AwaitReboot,
+    /// The host reboot was requested but the machine never went down in time.
+    RebootTimedOut,
+}
+
+fn next_step(task: &AgentTaskInternal) -> TaskStep {
+    if task.result.is_some() {
+        TaskStep::ResendResult
+    } else if !task.reboot_requested {
+        TaskStep::Execute
+    } else if task_reached_max_duration(task) {
+        TaskStep::RebootTimedOut
+    } else {
+        TaskStep::AwaitReboot
+    }
 }
 
 fn task_reached_max_duration(task: &AgentTaskInternal) -> bool {
@@ -686,19 +812,15 @@ fn cleanup_for_scene_transition(
         "Cleaning tracked state for scene {}",
         scene_execution.key.scene_id
     );
-    for tracked in scene_execution.installers {
-        log::info!(
-            "Uninstalling '{}' as part of scene cleanup",
-            tracked.installer
-        );
-        match cleanup_tracked_installer(&tracked.installer) {
-            Ok(()) => log::info!("Uninstalled '{}' (scene cleanup)", tracked.installer),
-            Err(err) => log::warn!(
-                "Best-effort uninstall failed for {}: {}",
-                tracked.installer,
-                err
-            ),
-        }
+    if scene_execution.retain {
+        // The scene keeps its installs: they outlive it until the run ends.
+        let run_id = scene_execution.key.run_id.clone();
+        let stale = state
+            .db
+            .retain_installers(&run_id, scene_execution.installers);
+        uninstall_tracked(stale);
+    } else {
+        uninstall_tracked(scene_execution.installers);
     }
     for managed_file in scene_execution.managed_files {
         if !managed_file.exists() {
@@ -710,6 +832,23 @@ fn cleanup_for_scene_transition(
                 managed_file.display(),
                 err
             );
+        }
+    }
+}
+
+fn uninstall_tracked(installers: Vec<crate::db::TrackedInstaller>) {
+    for tracked in installers {
+        log::info!(
+            "Uninstalling '{}' as part of scene cleanup",
+            tracked.installer
+        );
+        match cleanup_tracked_installer(&tracked) {
+            Ok(()) => log::info!("Uninstalled '{}' (scene cleanup)", tracked.installer),
+            Err(err) => log::warn!(
+                "Best-effort uninstall failed for {}: {}",
+                tracked.installer,
+                err
+            ),
         }
     }
 }
@@ -727,30 +866,20 @@ fn agent_request_to_message(action: &AgentRequest) -> tungstenite::Message {
 fn handle_vm_restore(
     req: &moxidize_core::api::agent::VmRestoreRequest,
     hv: &dyn crate::hypervisor::Hypervisor,
+    token: &crate::common::CancellationToken,
 ) -> moxidize_core::err::MoxidizeResult<()> {
-    hv.restore(&req.vm_id, &req.snapshot_name)
+    hv.restore(&req.vm_id, &req.snapshot_name, token)
 }
 
-fn send_vm_status(state: &AgentState, client: &mut WsClient) -> Result<(), tungstenite::Error> {
-    use moxidize_core::api::agent::{ActiveVm, VmStatusReport};
-    let (active_vms, max_capacity) = match crate::hypervisor::detect_hypervisor() {
-        Ok(hv) => {
-            let vms: Vec<ActiveVm> = hv
-                .list_vms()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|info| ActiveVm::from(info))
-                .collect();
-            let cap = hv.max_capacity();
-            (vms, cap)
-        }
-        Err(_) => (vec![], 0),
-    };
-    let report = VmStatusReport {
-        active_vms,
-        max_capacity,
-    };
-    client.send(agent_request_to_message(&AgentRequest::VmStatus(report)))
+/// Starts reading the VM pool on a worker thread; the loop sends the report once it is
+/// queued. Without a hypervisor the agent reports an empty pool with no capacity.
+fn request_vm_status(state: &AgentState) {
+    match crate::hypervisor::detect_hypervisor() {
+        Ok(hv) => state.vm_worker.request_refresh(hv),
+        Err(_) => state
+            .vm_worker
+            .queue_report(moxidize_core::api::agent::VmStatusReport::default()),
+    }
 }
 
 fn message_to_agent_response(message: Message) -> Option<AgentResponse> {
@@ -792,10 +921,18 @@ mod tests {
             fn list_vms(&self) -> MoxidizeResult<Vec<VmInfo>> {
                 Ok(vec![])
             }
-            fn provision(&self, _template_id: &str) -> MoxidizeResult<VmInfo> {
+            fn provision(
+                &self,
+                _template_id: &str,
+                _token: &crate::common::CancellationToken,
+            ) -> MoxidizeResult<VmInfo> {
                 Err(MoxidizeError::Other("not used in this test".into()))
             }
-            fn deprovision(&self, _vm_id: &str) -> MoxidizeResult<()> {
+            fn deprovision(
+                &self,
+                _vm_id: &str,
+                _token: &crate::common::CancellationToken,
+            ) -> MoxidizeResult<()> {
                 Ok(())
             }
             fn vm_status(&self, _vm_id: &str) -> MoxidizeResult<VmStatus> {
@@ -807,10 +944,20 @@ mod tests {
             fn max_capacity(&self) -> u32 {
                 0
             }
-            fn snapshot(&self, _vm_id: &str, _snapshot_name: &str) -> MoxidizeResult<()> {
+            fn snapshot(
+                &self,
+                _vm_id: &str,
+                _snapshot_name: &str,
+                _token: &crate::common::CancellationToken,
+            ) -> MoxidizeResult<()> {
                 Ok(())
             }
-            fn restore(&self, vm_id: &str, snapshot_name: &str) -> MoxidizeResult<()> {
+            fn restore(
+                &self,
+                vm_id: &str,
+                snapshot_name: &str,
+                _token: &crate::common::CancellationToken,
+            ) -> MoxidizeResult<()> {
                 self.restore_calls
                     .lock()
                     .unwrap()
@@ -825,7 +972,7 @@ mod tests {
             snapshot_name: "golden".into(),
         };
 
-        let result = handle_vm_restore(&req, &hv);
+        let result = handle_vm_restore(&req, &hv, &crate::common::CancellationToken::new());
 
         assert!(result.is_ok());
         assert_eq!(
@@ -853,5 +1000,49 @@ mod tests {
             elapsed,
             timeout
         );
+    }
+}
+
+#[cfg(test)]
+mod task_step_tests {
+    use super::*;
+
+    fn task() -> AgentTaskInternal {
+        AgentTaskInternal {
+            start: now_milliseconds(),
+            limit: 60_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn should_execute_a_task_that_has_no_result_yet() {
+        assert_eq!(next_step(&task()), TaskStep::Execute);
+    }
+
+    #[test]
+    fn should_resend_a_stored_result_instead_of_executing_again() {
+        let mut task = task();
+        task.result = Some(Ok(()));
+
+        assert_eq!(next_step(&task), TaskStep::ResendResult);
+    }
+
+    #[test]
+    fn should_wait_for_the_host_to_restart_instead_of_running_the_reboot_again() {
+        let mut task = task();
+        task.reboot_requested = true;
+
+        assert_eq!(next_step(&task), TaskStep::AwaitReboot);
+    }
+
+    #[test]
+    fn should_fail_a_reboot_task_that_outlives_its_limit() {
+        let mut task = task();
+        task.reboot_requested = true;
+        task.start = 1;
+        task.limit = 1;
+
+        assert_eq!(next_step(&task), TaskStep::RebootTimedOut);
     }
 }

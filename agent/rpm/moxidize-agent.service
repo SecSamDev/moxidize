@@ -5,8 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/opt/moxidize/moxidize-agent
-WorkingDirectory=/opt/moxidize
+ExecStart=/usr/bin/moxidize-agent
+# No WorkingDirectory=/StateDirectory=: StateDirectory needs systemd 235 (EL7 has 219) and a
+# missing WorkingDirectory fails with 200/CHDIR. The agent creates and enters its home itself.
 Restart=on-failure
 RestartSec=5
 

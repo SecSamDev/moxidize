@@ -12,6 +12,7 @@ mod services;
 pub(crate) mod state;
 pub(crate) mod stopper;
 pub(crate) mod sys_info;
+pub(crate) mod vm_worker;
 pub(crate) mod watchdog;
 
 fn main() {

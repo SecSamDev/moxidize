@@ -18,7 +18,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Mutex,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -74,6 +77,9 @@ pub struct RunIndexEntry {
     pub started_by: Option<String>,
     #[serde(default)]
     pub created_ms: i64,
+    /// `requires_fresh_machine` was ignored for this run.
+    #[serde(default)]
+    pub ignore_fresh: bool,
     #[serde(default)]
     pub duration_ms: i64,
     #[serde(default)]
@@ -249,17 +255,88 @@ pub fn traffic_markdown(stats: &TrafficStats) -> String {
     out
 }
 
+/// How many capture lines may wait for the writer before callers wait for it.
+const TRAFFIC_QUEUE: usize = 4096;
+
+enum TrafficMsg {
+    Line {
+        run: String,
+        agent: String,
+        bytes: Vec<u8>,
+    },
+    /// Release the run's open files.
+    Close(String),
+    /// Answered once everything queued before it is on disk.
+    Barrier(SyncSender<()>),
+}
+
 pub struct EvidenceStore {
     root: PathBuf,
-    traffic: Mutex<HashMap<(String, String), File>>,
+    /// Capture lines go to a writer thread: the proxy handlers run on async workers
+    /// and must not wait for the disk.
+    traffic: SyncSender<TrafficMsg>,
+    /// Held while `index.jsonl` (and the HTML built from it) is appended to or rewritten,
+    /// so an archive and a prune cannot overwrite each other's change.
+    index: Mutex<()>,
+}
+
+/// Owns the per-run traffic files; ends when the store (the only sender) is dropped,
+/// after writing what is still queued.
+fn write_traffic(root: PathBuf, queue: Receiver<TrafficMsg>) {
+    let mut files: HashMap<(String, String), File> = HashMap::new();
+    for msg in queue {
+        match msg {
+            TrafficMsg::Line { run, agent, bytes } => {
+                if let Err(e) = append_line(&root, &mut files, run.clone(), agent, &bytes) {
+                    log::error!("cannot write traffic for run {run}: {e}");
+                }
+            }
+            TrafficMsg::Close(run) => files.retain(|(r, _), _| r != &run),
+            TrafficMsg::Barrier(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+fn append_line(
+    root: &Path,
+    files: &mut HashMap<(String, String), File>,
+    run: String,
+    agent: String,
+    line: &[u8],
+) -> io::Result<()> {
+    let key = (run, agent);
+    if !files.contains_key(&key) {
+        let dir = root.join(&key.0).join("traffic");
+        fs::create_dir_all(&dir)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{}.jsonl", key.1)))?;
+        files.insert(key.clone(), f);
+    }
+    let f = files.get_mut(&key).expect("just inserted");
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line);
+    buf.push(b'\n');
+    // Flushed per line, so a crash loses at most the line being written.
+    f.write_all(&buf)?;
+    f.flush()
 }
 
 impl EvidenceStore {
     pub fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
+        let (traffic, queue) = sync_channel(TRAFFIC_QUEUE);
+        let writer_root = root.to_path_buf();
+        std::thread::Builder::new()
+            .name("evidence-traffic".into())
+            .spawn(move || write_traffic(writer_root, queue))?;
         Ok(Self {
             root: root.to_path_buf(),
-            traffic: Mutex::new(HashMap::new()),
+            traffic,
+            index: Mutex::new(()),
         })
     }
 
@@ -271,38 +348,39 @@ impl EvidenceStore {
         self.root.join(safe_component(run_id))
     }
 
-    /// Appends one capture line to the run's file for `agent`. The file is flushed per
-    /// line, so a crash loses at most the line being written.
+    /// Queues one capture line for the run's file for `agent` and returns without
+    /// waiting for the disk (a failed write is logged by the writer). It waits only when
+    /// the writer is `TRAFFIC_QUEUE` lines behind.
     pub fn append_traffic(&self, run_id: &str, agent: &str, line: &[u8]) -> io::Result<()> {
-        let key = (safe_component(run_id), safe_component(agent));
-        let mut files = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
-        if !files.contains_key(&key) {
-            let dir = self.root.join(&key.0).join("traffic");
-            fs::create_dir_all(&dir)?;
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(format!("{}.jsonl", key.1)))?;
-            files.insert(key.clone(), f);
+        self.send(TrafficMsg::Line {
+            run: safe_component(run_id),
+            agent: safe_component(agent),
+            bytes: line.to_vec(),
+        })
+    }
+
+    fn send(&self, msg: TrafficMsg) -> io::Result<()> {
+        self.traffic
+            .send(msg)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the traffic writer stopped"))
+    }
+
+    /// Blocks until every line queued so far is on disk.
+    pub fn flush_traffic(&self) {
+        let (done, wait) = sync_channel(0);
+        if self.send(TrafficMsg::Barrier(done)).is_ok() {
+            let _ = wait.recv();
         }
-        let f = files.get_mut(&key).expect("just inserted");
-        let mut buf = line.to_vec();
-        buf.push(b'\n');
-        f.write_all(&buf)?;
-        f.flush()
     }
 
     /// Releases the run's open traffic files. Called when the run is archived.
     pub fn close_run(&self, run_id: &str) {
-        let run = safe_component(run_id);
-        self.traffic
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|(r, _), _| r != &run);
+        let _ = self.send(TrafficMsg::Close(safe_component(run_id)));
     }
 
     /// The run's traffic files as `(agent, content)`.
     pub fn read_traffic(&self, run_id: &str) -> Vec<(String, Vec<u8>)> {
+        self.flush_traffic();
         let dir = self.run_dir(run_id).join("traffic");
         let Ok(rd) = fs::read_dir(&dir) else {
             return Vec::new();
@@ -341,7 +419,9 @@ impl EvidenceStore {
     ) -> io::Result<()> {
         let dir = self.run_dir(&entry.run_id);
         fs::create_dir_all(dir.join("traffic"))?;
+        // Lines queued before the run ended must be in the bundle and its checksums.
         self.close_run(&entry.run_id);
+        self.flush_traffic();
         let mut all: Vec<(String, Vec<u8>)> = files.to_vec();
         all.push((
             "traffic/stats.json".into(),
@@ -369,6 +449,7 @@ impl EvidenceStore {
         fs::write(dir.join("SHA256SUMS"), sums)?;
 
         entry.exchanges = stats.total;
+        let _index_guard = self.index.lock().unwrap_or_else(|p| p.into_inner());
         let mut index = OpenOptions::new()
             .create(true)
             .append(true)
@@ -417,7 +498,11 @@ impl EvidenceStore {
 
     /// Deletes bundles archived more than `days` ago and drops them from the index.
     pub fn prune_older_than(&self, days: u64, now_ms: i64) -> usize {
-        let cutoff = now_ms - (days as i64) * 86_400_000;
+        let retention_ms = i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400_000);
+        let cutoff = now_ms.saturating_sub(retention_ms);
+        let _index_guard = self.index.lock().unwrap_or_else(|p| p.into_inner());
         let all = self.list();
         let (keep, drop): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.archived_ms >= cutoff);
         for e in &drop {
@@ -453,7 +538,7 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<(
 mod tests {
     use super::*;
     use crate::domains::capture::{CaptureRequest, CaptureResponse, CAPTURE_SCHEMA};
-    use std::io::Read;
+    use std::{io::Read, sync::Arc, time::Duration};
 
     fn temp_root(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -490,6 +575,9 @@ mod tests {
             }),
             error: None,
             rhai: vec![],
+            mock: None,
+            patched: None,
+            attribution: None,
             redactions: vec![],
         }
     }
@@ -710,6 +798,129 @@ mod tests {
             store.export_tar_gz("nope").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    fn archive_entry(store: &EvidenceStore, id: &str, at: i64) {
+        let e = RunIndexEntry {
+            run_id: id.into(),
+            archived_ms: at,
+            ..Default::default()
+        };
+        store
+            .archive(
+                e,
+                &[("report.md".into(), b"x".to_vec())],
+                &TrafficStats::default(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn should_not_prune_while_an_archive_is_updating_the_index() {
+        let store = Arc::new(EvidenceStore::open(&temp_root("index-lock")).unwrap());
+        archive_entry(&store, "old", 1_000);
+        let held = store.index.lock().unwrap();
+        let pruner = {
+            let store = store.clone();
+            std::thread::spawn(move || store.prune_older_than(1, 10 * 86_400_000))
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !pruner.is_finished(),
+            "prune rewrote the index while another writer held it"
+        );
+        drop(held);
+        assert_eq!(pruner.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn should_not_archive_while_a_prune_is_rewriting_the_index() {
+        let store = Arc::new(EvidenceStore::open(&temp_root("index-lock-archive")).unwrap());
+        let held = store.index.lock().unwrap();
+        let archiver = {
+            let store = store.clone();
+            std::thread::spawn(move || archive_entry(&store, "new", 5_000))
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !archiver.is_finished(),
+            "archive appended to the index while another writer held it"
+        );
+        drop(held);
+        archiver.join().unwrap();
+        assert_eq!(store.list().len(), 1);
+    }
+
+    #[test]
+    fn a_retention_too_long_to_count_prunes_nothing() {
+        let store = EvidenceStore::open(&temp_root("retention-overflow")).unwrap();
+        archive_entry(&store, "kept", 1_000);
+        for days in [u64::MAX, u64::MAX / 2, i64::MAX as u64] {
+            assert_eq!(store.prune_older_than(days, 5_000_000_000), 0, "{days}");
+        }
+        assert!(store.is_archived("kept"));
+    }
+
+    #[test]
+    fn traffic_appended_from_several_threads_stays_whole_and_ordered_per_thread() {
+        let store = Arc::new(EvidenceStore::open(&temp_root("traffic-threads")).unwrap());
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for n in 0..50 {
+                        let line = format!("{{\"thread\":{t},\"n\":{n}}}");
+                        store.append_traffic("run", "a1", line.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let traffic = store.read_traffic("run");
+        assert_eq!(traffic.len(), 1);
+        let text = String::from_utf8(traffic[0].1.clone()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a torn line"))
+            .collect();
+        assert_eq!(lines.len(), 200);
+        for t in 0..4 {
+            let seen: Vec<i64> = lines
+                .iter()
+                .filter(|l| l["thread"] == t)
+                .map(|l| l["n"].as_i64().unwrap())
+                .collect();
+            assert_eq!(seen, (0..50).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_traffic_file_that_cannot_be_written_does_not_fail_the_caller_or_stop_the_writer() {
+        let root = temp_root("traffic-unwritable");
+        let store = EvidenceStore::open(&root).unwrap();
+        // A file where the run's directory must go.
+        fs::write(root.join("blocked"), b"not a directory").unwrap();
+        store.append_traffic("blocked", "a1", b"{}").unwrap();
+        store
+            .append_traffic("fine", "a1", b"{\"ok\":true}")
+            .unwrap();
+        let traffic = store.read_traffic("fine");
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(traffic[0].1, b"{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn archiving_a_run_includes_traffic_appended_just_before() {
+        let store = EvidenceStore::open(&temp_root("traffic-before-archive")).unwrap();
+        store.append_traffic("run-9", "a1", b"{\"n\":1}").unwrap();
+        store.append_traffic("run-9", "a1", b"{\"n\":2}").unwrap();
+        archive_entry(&store, "run-9", 1);
+        let file = fs::read_to_string(store.run_dir("run-9").join("traffic/a1.jsonl")).unwrap();
+        assert_eq!(file.lines().count(), 2);
+        let sums = fs::read_to_string(store.run_dir("run-9").join("SHA256SUMS")).unwrap();
+        assert!(sums.contains("traffic/a1.jsonl"));
     }
 
     #[test]

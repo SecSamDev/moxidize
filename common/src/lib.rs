@@ -6,6 +6,7 @@ pub mod parameters;
 pub mod phase;
 pub mod profile;
 pub mod scenario;
+pub mod scenario_check;
 pub mod scenario_loader;
 pub mod tasks;
 pub mod variables;

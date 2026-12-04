@@ -9,7 +9,7 @@ default-members = ["agent", "common"]
 
 [workspace.package]
 name = "moxidize"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Samuel Garces<samuel.garces@protonmail.com>"]
 edition = "2021"
 repository = "https://github.com/SecSamDev/moxidize.git"
@@ -22,6 +22,13 @@ serde = { version = "1", features = ["derive"]}
 serde_json = { version = "1" }
 serde_yaml = "0"
 tungstenite = { version = "0.21.0", features = ["__rustls-tls"]}
-reqwest = {version = "0.11.26", default-features=false, features = ["rustls-tls", "rustls-tls-manual-roots", "blocking", "json"]}
+reqwest = {version = "0.12", default-features=false, features = ["rustls-tls", "rustls-tls-manual-roots", "blocking", "json"]}
 rustls = {version = "0.22", default-features = false, features = ["tls12", "ring"]}
 rustls-pemfile = "2"
+
+# Build-speed/disk tuning (dev only; release untouched)
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
